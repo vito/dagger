@@ -1012,6 +1012,7 @@ func configureProgressOptions() {
 	opts.DotShowInternal = dotShowInternal
 	opts.UsingCloudEngine = strings.HasPrefix(configuredRunnerHost(), engine.CloudRunnerHostPrefix)
 	opts.OnInterrupt = func() { interrupts.interrupt() }
+	opts.RerunCommand = rerunCommands.lookup
 }
 
 // canOpenShellOnError reports whether the CLI can hand the terminal to a shell
