@@ -1039,6 +1039,18 @@ func (c *Cache) BindSessionResource(_ context.Context, sessionID string, clientI
 		c.sessionMu.Unlock()
 		return fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 	}
+	if b := c.sessionResourcesBySession[sessionID][handle]; b != nil && b.staged {
+		c.sessionMu.Unlock()
+		return fmt.Errorf("session resource %q is reserved for initialization", handle)
+	}
+	c.bindSessionResourceLocked(sessionID, clientID, handle, value)
+	c.addSessionHandlesLocked(sessionID, handle)
+	c.sessionMu.Unlock()
+	return nil
+}
+
+// Caller holds sessionMu and has checked admission and exclusivity.
+func (c *Cache) bindSessionResourceLocked(sessionID, clientID string, handle SessionResourceHandle, value any) *sessionResourceBindings {
 	if c.sessionResourcesBySession == nil {
 		c.sessionResourcesBySession = make(map[string]map[SessionResourceHandle]*sessionResourceBindings)
 	}
@@ -1055,10 +1067,7 @@ func (c *Cache) BindSessionResource(_ context.Context, sessionID string, clientI
 	}
 	bindings.byClientID[clientID] = value
 	bindings.latestClientID = clientID
-	c.addSessionHandleLocked(sessionID, handle)
-	c.sessionMu.Unlock()
-
-	return nil
+	return bindings
 }
 
 // boundSessionHandle returns the handle that only sessionID holds, which
@@ -1075,24 +1084,34 @@ func (c *Cache) boundSessionHandle(sessionID string) (SessionResourceHandle, err
 	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
 		return "", fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 	}
-	c.addSessionHandleLocked(sessionID, handle)
+	c.addSessionHandlesLocked(sessionID, handle)
 	return handle, nil
 }
 
-// addSessionHandleLocked records that sessionID holds handle. Requires
-// sessionMu.
-func (c *Cache) addSessionHandleLocked(sessionID string, handle SessionResourceHandle) {
+// addSessionHandlesLocked records a batch of handles with at most one copy.
+// Requires sessionMu.
+func (c *Cache) addSessionHandlesLocked(sessionID string, additions ...SessionResourceHandle) {
 	if c.sessionHandlesBySession == nil {
 		c.sessionHandlesBySession = make(map[string]*set.TreeSet[SessionResourceHandle])
 	}
 	// A published handle set is never modified: the lookup filter reads it
 	// after dropping sessionMu. A new handle replaces the set with a copy.
-	if handles := c.sessionHandlesBySession[sessionID]; handles == nil || !handles.Contains(handle) {
-		next := set.NewTreeSet(compareSessionResourceHandles)
-		if handles != nil {
-			next = handles.Copy()
+	handles := c.sessionHandlesBySession[sessionID]
+	var next *set.TreeSet[SessionResourceHandle]
+	for _, handle := range additions {
+		if handles != nil && handles.Contains(handle) {
+			continue
+		}
+		if next == nil {
+			if handles == nil {
+				next = set.NewTreeSet(compareSessionResourceHandles)
+			} else {
+				next = handles.Copy()
+			}
 		}
 		next.Insert(handle)
+	}
+	if next != nil {
 		c.sessionHandlesBySession[sessionID] = next
 	}
 }
@@ -3397,6 +3416,7 @@ type lazyEvalAttempt struct {
 }
 
 type sessionResourceBindings struct {
+	staged         bool // held exclusively by an initializer until Commit or Abort
 	latestClientID string
 	byClientID     map[string]any
 }

@@ -369,20 +369,16 @@ func RestoreBatteryAgents(ctx context.Context, raw json.RawMessage, get func(con
 	// An aborted attempt's results can remain physically cached. Never grant
 	// that incarnation again, not even on a retry of the same image.
 	ns := agentcontrol.Namespace{Trace: trace.SpanContextFromContext(ctx).TraceID().String(), Incarnation: uuid.NewString(), Session: md.SessionID}
-	handles := make([]string, 0, len(r.Agents))
+	grants := make(map[dagql.SessionResourceHandle]any, len(r.Agents))
 	for _, a := range r.Agents {
-		handles = append(handles, a.Handle)
+		grants[agentReferenceResource(ns.Incarnation, a.Handle)] = true
 	}
-	abort, err := cache.StageBatteryPeers(md.SessionID, md.ClientID, ns.Incarnation, handles)
+	stage, err := cache.StageSessionResources(ctx, md.SessionID, md.ClientID, grants)
 	if err != nil {
 		return err
 	}
+	defer stage.Abort()
 	published := false
-	defer func() {
-		if !published {
-			abort()
-		}
-	}()
 	peers := map[string]dagql.ObjectResult[*Agent]{}
 	for _, a := range r.Agents {
 		value := &Agent{Handle: a.Handle, Name: a.Name}
@@ -458,6 +454,9 @@ func RestoreBatteryAgents(ctx context.Context, raw json.RawMessage, get func(con
 		return errors.New("agent registry changed during battery restore")
 	}
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := stage.Commit(); err != nil {
 		return err
 	}
 	for _, a := range r.Agents {

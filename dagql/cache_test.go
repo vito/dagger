@@ -8123,6 +8123,13 @@ func TestCacheAddExplicitDependencyAcceptsSessionResourceDepsAndRecomputesAncest
 	assert.Assert(t, edgeAdded, "accepted dep must record the retention edge")
 	assert.Assert(t, middleRequired)
 	assert.Assert(t, topRequired, "ancestor stored set went stale after a late explicit dependency")
+	effective, err := c.RequiredSessionResources(ctx, top)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, effective, []SessionResourceHandle{handle})
+	effective[0] = "not a cache mutation"
+	effective, err = c.RequiredSessionResources(ctx, top)
+	assert.NilError(t, err)
+	assert.DeepEqual(t, effective, []SessionResourceHandle{handle})
 	assert.Assert(t, middleGenAfter > middleGenBefore, "growth must bump the parent's requirement generation")
 	assert.Assert(t, topGenAfter > topGenBefore, "growth must bump the ancestor's requirement generation")
 	assertCacheRequiredSessionResourcesExact(t, c)
