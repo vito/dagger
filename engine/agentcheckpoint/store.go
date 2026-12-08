@@ -1,0 +1,326 @@
+// Package agentcheckpoint stores opaque manifests and their content-addressed
+// inputs on a private local filesystem. Callers must exclude secret material.
+package agentcheckpoint
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"syscall"
+	"time"
+
+	"github.com/gofrs/flock"
+	"github.com/opencontainers/go-digest"
+)
+
+var (
+	ErrConflict = errors.New("checkpoint head changed")
+	ErrCorrupt  = errors.New("corrupt checkpoint")
+	// ErrIndeterminate means the head may have changed, but publication could
+	// not be confirmed. Reconcile the head before retrying. No receipt was issued.
+	ErrIndeterminate = errors.New("checkpoint publication indeterminate")
+	validName        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
+)
+
+type Store struct{ base string }
+
+// Open creates a 0700 store under an existing trusted parent. An existing
+// store must already be private. The filesystem must support hard links,
+// atomic rename, advisory file locks and directory fsync. Store processes
+// must be the only writers; garbage collection is deliberately not performed.
+func Open(baseDir string) (*Store, error) {
+	if baseDir == "" {
+		return nil, errors.New("empty checkpoint directory")
+	}
+	base, err := filepath.Abs(baseDir)
+	if err != nil {
+		return nil, err
+	}
+	for _, dir := range []string{base, filepath.Join(base, "blobs"), filepath.Join(base, "revisions"), filepath.Join(base, "heads")} {
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
+			return nil, fmt.Errorf("not a private checkpoint directory: %s", dir)
+		}
+	}
+	// Sync even on EEXIST: another Open might have just created the entry.
+	if err := syncDir(base); err != nil {
+		return nil, err
+	}
+	if err := syncDir(filepath.Dir(base)); err != nil {
+		return nil, err
+	}
+	return &Store{base}, nil
+}
+
+func syncDir(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+func validDigest(d digest.Digest) bool {
+	return d.Validate() == nil && d.Algorithm() == digest.SHA256
+}
+
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
+func openPrivate(path string) (*os.File, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return nil, fmt.Errorf("%w: not a private regular file: %s", ErrCorrupt, path)
+	}
+	return os.Open(path)
+}
+
+// verified opens, hashes and rewinds the same descriptor. Immutable store
+// files are never modified or replaced, including on deduplication hits.
+func verified(ctx context.Context, dir string, d digest.Digest) (*os.File, error) {
+	if !validDigest(d) {
+		return nil, errors.New("invalid checkpoint digest")
+	}
+	f, err := openPrivate(filepath.Join(dir, d.Encoded()))
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	if _, err = io.Copy(h, contextReader{ctx, f}); err == nil && digest.NewDigest(digest.SHA256, h) != d {
+		err = fmt.Errorf("%w: digest mismatch for %s", ErrCorrupt, d)
+	}
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+// stage writes and syncs an unpublished temporary file. Caller removes it.
+func stage(ctx context.Context, dir string, r io.Reader) (string, digest.Digest, error) {
+	f, err := os.CreateTemp(dir, ".pending-")
+	if err != nil {
+		return "", "", err
+	}
+	h := sha256.New()
+	if _, err = io.Copy(io.MultiWriter(f, h), contextReader{ctx, r}); err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return "", "", err
+	}
+	return f.Name(), digest.NewDigest(digest.SHA256, h), nil
+}
+
+func put(ctx context.Context, dir string, r io.Reader) (digest.Digest, error) {
+	tmp, d, err := stage(ctx, dir, r)
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp)
+	if err := os.Link(tmp, filepath.Join(dir, d.Encoded())); errors.Is(err, os.ErrExist) {
+		f, err := verified(ctx, dir, d)
+		if err != nil {
+			return "", err
+		}
+		f.Close()
+	} else if err != nil {
+		return "", err
+	}
+	if err := syncDir(dir); err != nil {
+		return "", err
+	}
+	return d, nil
+}
+
+func (s *Store) PutBlob(ctx context.Context, r io.Reader) (digest.Digest, error) {
+	return put(ctx, filepath.Join(s.base, "blobs"), r)
+}
+
+func (s *Store) OpenBlob(ctx context.Context, d digest.Digest) (io.ReadCloser, error) {
+	f, err := verified(ctx, filepath.Join(s.base, "blobs"), d)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+type revision struct {
+	Version  int             `json:"version"`
+	Name     string          `json:"name"`
+	Previous digest.Digest   `json:"previous,omitempty"`
+	Required []digest.Digest `json:"required,omitempty"`
+	Manifest []byte          `json:"manifest"`
+}
+
+func (s *Store) verifyRequired(ctx context.Context, required []digest.Digest) error {
+	for _, d := range required {
+		f, err := s.OpenBlob(ctx, d)
+		if err != nil {
+			return fmt.Errorf("required blob: %w", err)
+		}
+		f.Close()
+	}
+	return nil
+}
+
+// Commit replaces a named head iff its revision is expectedPrevious (empty
+// for create only). The returned revision is a receipt for the entire set of
+// required blobs, immutable revision, and head. No receipt is issued on error.
+func (s *Store) Commit(ctx context.Context, name string, expectedPrevious digest.Digest, manifest []byte, required []digest.Digest) (digest.Digest, error) {
+	return s.commit(ctx, name, expectedPrevious, manifest, required, os.Rename)
+}
+
+func (s *Store) commit(ctx context.Context, name string, expected digest.Digest, manifest []byte, required []digest.Digest, rename func(string, string) error) (digest.Digest, error) {
+	if !validName.MatchString(name) {
+		return "", errors.New("invalid checkpoint name")
+	}
+	if expected != "" && !validDigest(expected) {
+		return "", errors.New("invalid expected revision")
+	}
+	lock := flock.New(filepath.Join(s.base, "write.lock"), flock.SetPermissions(0600))
+	ok, err := lock.TryLockContext(ctx, 10*time.Millisecond)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", errors.New("checkpoint lock not acquired")
+	}
+	defer lock.Unlock()
+	prev, _, err := s.Load(ctx, name)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if prev != expected {
+		return "", ErrConflict
+	}
+	required = slices.Clone(required)
+	slices.Sort(required)
+	required = slices.Compact(required)
+	if err := s.verifyRequired(ctx, required); err != nil {
+		return "", err
+	}
+	// PutBlob may have linked a verified blob and not yet synced its directory.
+	if err := syncDir(filepath.Join(s.base, "blobs")); err != nil {
+		return "", err
+	}
+	body, err := json.Marshal(revision{1, name, prev, required, manifest})
+	if err != nil {
+		return "", err
+	}
+	rev, err := put(ctx, filepath.Join(s.base, "revisions"), bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	heads := filepath.Join(s.base, "heads")
+	tmp, _, err := stage(ctx, heads, bytes.NewBufferString(rev.String()))
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := rename(tmp, filepath.Join(heads, name)); err != nil {
+		// POSIX doesn't guarantee that the destination is unchanged on EIO.
+		if errors.Is(err, syscall.EIO) {
+			return "", fmt.Errorf("%w: %w", ErrIndeterminate, err)
+		}
+		return "", err
+	}
+	if err := syncDir(heads); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrIndeterminate, err)
+	}
+	return rev, nil
+}
+
+// Load verifies the current immutable revision and its required blobs before
+// returning the manifest. Only an absent head returns os.ErrNotExist.
+func (s *Store) Load(ctx context.Context, name string) (digest.Digest, []byte, error) {
+	if !validName.MatchString(name) {
+		return "", nil, errors.New("invalid checkpoint name")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	f, err := openPrivate(filepath.Join(s.base, "heads", name))
+	if err != nil {
+		return "", nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, 72)) // 71-byte canonical SHA-256 digest; reject trailing bytes.
+	if err != nil {
+		return "", nil, err
+	}
+	d := digest.Digest(b)
+	if !validDigest(d) {
+		return "", nil, fmt.Errorf("%w: malformed checkpoint head", ErrCorrupt)
+	}
+	r, err := openPrivate(filepath.Join(s.base, "revisions", d.Encoded()))
+	if err != nil {
+		return "", nil, loadError(err)
+	}
+	defer r.Close()
+	body, err := io.ReadAll(contextReader{ctx, r})
+	if err != nil {
+		return "", nil, err
+	}
+	if digest.FromBytes(body) != d {
+		return "", nil, fmt.Errorf("%w: revision digest mismatch", ErrCorrupt)
+	}
+	var rev revision
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&rev); err != nil {
+		return "", nil, fmt.Errorf("%w: invalid revision", ErrCorrupt)
+	}
+	if err := dec.Decode(new(any)); err != io.EOF || rev.Version != 1 || rev.Name != name || (rev.Previous != "" && !validDigest(rev.Previous)) {
+		return "", nil, fmt.Errorf("%w: invalid revision metadata", ErrCorrupt)
+	}
+	if err := s.verifyRequired(ctx, rev.Required); err != nil {
+		return "", nil, loadError(err)
+	}
+	return d, rev.Manifest, nil
+}
+
+func loadError(err error) error {
+	// An incomplete head is not an absent head, especially for create-only CAS.
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %v", ErrCorrupt, err)
+	}
+	return err
+}
