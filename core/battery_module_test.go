@@ -1,0 +1,109 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"github.com/dagger/dagger/dagql"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/dagger/dagger/dagql/call"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBatteryDangStringIsNeverAnObjectReference(t *testing.T) {
+	// This description is *literally* a decodable old engine handle. Neither
+	// the transport nor legacy private-field attachment may interpret it.
+	id := call.NewEngineResultID(123, call.NewType((&Agent{}).Type()))
+	s, err := id.Encode()
+	require.NoError(t, err)
+	fields := map[string]any{"todos": []any{map[string]any{"status": "DONE", "description": s}}}
+	got, err := batteryDangFields(t.Context(), "editor", "Editor", fields, nil)
+	require.NoError(t, err)
+	attached, deps, err := attachModuleObjectValue(t.Context(), nil, got)
+	require.NoError(t, err)
+	require.Empty(t, deps)
+	want, err := json.Marshal(fields)
+	require.NoError(t, err)
+	actual, err := json.Marshal(attached)
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), string(actual))
+}
+
+func TestBatteryDangSourceIdentity(t *testing.T) {
+	p := batteryDangPins["staff"]
+	for _, clone := range []string{p.repo, "https://" + p.repo} {
+		m := batteryDangModule{Name: "staff", Commit: p.commit, Clone: clone, Version: p.commit, Ref: p.commit}
+		require.True(t, m.validOrigin(p))
+		require.Equal(t, clone+"/staff", m.symbolic(p))
+	}
+	for _, clone := range []string{"editor/", "file:///tmp/staff", "https://evil.example/vito/agents", "https://github.com/vito/agents#other", ""} {
+		require.False(t, (&batteryDangModule{Clone: clone}).validOrigin(p))
+	}
+	require.False(t, (&batteryDangModule{Clone: p.repo, Version: "main:extra"}).validOrigin(p))
+}
+
+func TestBatteryDangReferencePositions(t *testing.T) {
+	fields := map[string]any{"agents": map[string]any{"worker": "peer-id"}, "plumbing": []any{"peer-id"}, "workerPrompt": "peer-id", "chiefPrompt": "peer-id"}
+	var refs []any
+	ref := func(_ context.Context, kind string, v any) (any, error) {
+		refs = append(refs, []any{kind, v})
+		return "new-handle", nil
+	}
+	out, err := batteryDangFields(t.Context(), "staff", "Staff", fields, ref)
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"worker": "new-handle"}, out["agents"])
+	require.Equal(t, batteryDangString("peer-id"), out["workerPrompt"])
+	out, err = batteryDangFields(t.Context(), "staff", "StaffPeers", map[string]any{"me": "self-id"}, ref)
+	require.NoError(t, err)
+	require.Equal(t, "new-handle", out["me"])
+	require.Equal(t, []any{[]any{"Agent", "peer-id"}, []any{"Agent", "self-id"}}, refs)
+}
+
+func TestBatteryDangExecutableInventory(t *testing.T) {
+	root := t.TempDir()
+	write := func(name string) {
+		require.NoError(t, os.WriteFile(filepath.Join(root, name), []byte("harmless"), 0644))
+	}
+	write("dagger-module.toml")
+	write("main.dang")
+	require.NoError(t, batteryCheckDangInventory(root, "."))
+	for _, other := range []string{"extra.dang", "dang.toml"} {
+		write(other)
+		require.ErrorContains(t, batteryCheckDangInventory(root, "."), "unexpected")
+		require.NoError(t, os.Remove(filepath.Join(root, other)))
+	}
+	require.NoError(t, os.Remove(filepath.Join(root, "main.dang")))
+	require.NoError(t, os.Symlink("dagger-module.toml", filepath.Join(root, "main.dang")))
+	require.ErrorContains(t, batteryCheckDangInventory(root, "."), "mode")
+}
+
+func TestBatteryDangSourceDoesNotLoadHostDefaults(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile(".env", []byte("STAFF_CANARY=unrelated\n"), 0600))
+	p := batteryDangPins["staff"]
+	m := &batteryDangModule{Name: "staff", Commit: p.commit, Clone: "https://" + p.repo}
+	src, err := batteryInertDangSource(p, m, dagql.ObjectResult[*Directory]{})
+	require.NoError(t, err)
+	require.Empty(t, src.UserDefaults.Environ)
+	require.Empty(t, src.UserDefaults.Context)
+	require.Nil(t, src.Local)
+	require.Nil(t, src.DirSrc)
+	require.Nil(t, src.Workspace.Self())
+	require.Equal(t, "dang", src.SDK.Source)
+}
+
+func TestBatteryDangRefusesUnknownState(t *testing.T) {
+	for _, input := range []map[string]any{nil, {}, {"todos": []any{}, "extension": true}, {"todos": map[string]any{}}, {"todos": []any{map[string]any{"status": "TODO", "description": "x"}}}, {"todos": []any{map[string]any{"status": "DONE"}}}} {
+		_, err := batteryDangFields(t.Context(), "editor", "Editor", input, nil)
+		require.Error(t, err)
+	}
+	_, err := batteryDangFields(t.Context(), "unknown", "Editor", map[string]any{}, nil)
+	require.Error(t, err)
+	_, err = (&BatteryReader{}).decodeDangRef(t.Context(), "Agent", "unstaged")
+	require.Error(t, err)
+	_, err = (&BatteryReader{}).pinnedDangModule(t.Context(), &batteryDangModule{Name: "editor", Commit: "unknown", Manifest: "f", Program: "p"})
+	require.Error(t, err)
+	require.Error(t, batteryCheckDangFile([]byte("something else"), batteryDangPins["editor"].programHash))
+}
