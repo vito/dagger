@@ -140,11 +140,15 @@ func (ars *AgentRuntimes) Reference(ctx context.Context, handle string) (dagql.O
 	if err != nil {
 		return result, err
 	}
-	resource := dagql.SessionResourceHandle("agent-reference:" + ars.incarnation + ":" + handle)
+	resource := agentReferenceResource(rt.controlNamespace.Incarnation, handle)
 	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, resource, true); err != nil {
 		return result, err
 	}
 	return result.WithSessionResourceHandle(ctx, resource)
+}
+
+func agentReferenceResource(incarnation, handle string) dagql.SessionResourceHandle {
+	return dagql.SessionResourceHandle("agent-reference:" + incarnation + ":" + handle)
 }
 
 // AgentState is the computed lifecycle state of an agent's runtime entry.
@@ -661,6 +665,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	ars.mu.Lock()
 	_, found := ars.entries[key]
 	closing := ars.closing
+	incarnation := ars.incarnation
 	var parentErr error
 	if parentHandle != "" {
 		parentErr = ars.checkParentLocked(key, name, parentHandle)
@@ -685,7 +690,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	rt.composing = composing
 	rt.clientScopeLease = lease
 	rt.restored = restored
-	rt.controlNamespace = agentcontrol.Namespace{Trace: trace.SpanContextFromContext(ctx).TraceID().String(), Incarnation: ars.incarnation}
+	rt.controlNamespace = agentcontrol.Namespace{Trace: trace.SpanContextFromContext(ctx).TraceID().String(), Incarnation: incarnation}
 	if md, err := engine.ClientMetadataFromContext(ctx); err == nil {
 		rt.controlNamespace.Session, rt.controlOrigin = md.SessionID, md.ClientID
 	}
@@ -710,7 +715,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	}
 	rt.create(ctx, state, loopErr)
 	ars.mu.Lock()
-	if _, found := ars.entries[key]; found || ars.closing {
+	if _, found := ars.entries[key]; found || ars.closing || incarnation != ars.incarnation {
 		ars.mu.Unlock()
 		lease.Release()
 		return nil, fmt.Errorf("agent %q acquired a runtime entry or registry closed while creation was staging", name)
