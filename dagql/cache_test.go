@@ -8144,6 +8144,12 @@ func TestCacheAddExplicitDependencyAcceptsSessionResourceDepsAndRecomputesAncest
 	middleGenFinal := middleShared.requiredSessionResourcesGen.Load()
 	c.egraphMu.RUnlock()
 	assert.Assert(t, retained, "requirement-free retention edge must be recorded")
+	// Although top has already attached, a late dependency may still be
+	// installing its children. Its current requirement set isn't conclusive.
+	plainDepShared.openAttachment(nil)
+	_, err = c.RequiredSessionResources(ctx, top)
+	assert.ErrorContains(t, err, "not successfully attached")
+	plainDepShared.endAttachment(nil)
 	assert.Equal(t, middleGenAfter, middleGenFinal, "an unchanged stored set must not bump the generation")
 	assertCacheRequiredSessionResourcesExact(t, c)
 
