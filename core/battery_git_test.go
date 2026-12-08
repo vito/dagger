@@ -2,8 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -115,15 +113,18 @@ func TestBatteryWorkspaceDirectoryAddressAcrossRestores(t *testing.T) {
 	f := newWorkspaceRelationFixture(t)
 	ctx := engine.ContextWithClientMetadata(f.ctx, &engine.ClientMetadata{SessionID: "workspace-relation", ClientID: "opening"})
 	f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*Workspace]{}))
-	r := &BatteryReader{srv: f.srv, get: func(ctx context.Context, _ string) (dagql.AnyObjectResult, error) {
-		// Each independent load imports the same content into a new result.
-		return batteryTestEmptyDir(t, ctx, f.srv), nil
-	}}
-	data := json.RawMessage(`{"directory":"s0","cwd":"."}`)
-	first, err := r.workspace(ctx, data)
-	require.NoError(t, err)
-	second, err := r.workspace(ctx, data)
-	require.NoError(t, err)
+	load := func() dagql.ObjectResult[*Workspace] {
+		// Model an independently thawed leaf: same content, fresh handle.
+		dir := batteryTestEmptyDir(t, ctx, f.srv)
+		id, err := dir.ID()
+		require.NoError(t, err)
+		edge := snapshotEdge{Row: id.EngineResultID(), value: dir}
+		r := &BatteryReader{srv: f.srv, seen: map[uint64]dagql.AnyObjectResult{edge.Row: dir}}
+		res, err := r.workspace(ctx, &batteryWorkspace{Directory: edge, Cwd: "."})
+		require.NoError(t, err)
+		return res
+	}
+	first, second := load(), load()
 	firstRecipe, err := first.Self().Rootfs().RecipeDigest(ctx)
 	require.NoError(t, err)
 	secondRecipe, err := second.Self().Rootfs().RecipeDigest(ctx)
@@ -133,7 +134,7 @@ func TestBatteryWorkspaceDirectoryAddressAcrossRestores(t *testing.T) {
 	require.Equal(t, first.Self().Address, second.Self().Address)
 }
 
-func TestBatteryWorkspaceOverlaySlots(t *testing.T) {
+func TestBatteryWorkspaceOverlayEdges(t *testing.T) {
 	f := newWorkspaceRelationFixture(t)
 	ctx := engine.ContextWithClientMetadata(f.ctx, &engine.ClientMetadata{SessionID: "workspace-relation", ClientID: "opening"})
 	f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*Workspace]{}))
@@ -148,17 +149,32 @@ func TestBatteryWorkspaceOverlaySlots(t *testing.T) {
 	ws.SetSource(NewWorkspaceSourceOverlay(ws.Source(), nil, nil, ch))
 	obj, err := batteryAttach(ctx, f.srv, ws)
 	require.NoError(t, err)
-	slots := map[string]dagql.AnyObjectResult{}
-	w := &BatteryWriter{srv: f.srv, put: func(_ context.Context, v dagql.AnyObjectResult) (string, error) {
-		key := fmt.Sprint(len(slots) + 1)
-		slots[key] = v
-		return key, nil
-	}}
-	data, err := w.workspace(ctx, obj)
+	for _, name := range []string{"FrozenFilesystem", "FrozenChangeset", "FrozenWorkspace"} {
+		snapshotClasses[name](f.srv)
+	}
+	w := &BatteryWriter{srv: f.srv, frozen: f.srv, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
+	r := &BatteryReader{srv: f.srv, seen: map[uint64]dagql.AnyObjectResult{}}
+	// Focus on the workspace and changeset graph: pre-seed independently
+	// projected leaves rather than needing a daemon to transfer real layers.
+	for _, dir := range []dagql.ObjectResult[*Directory]{before, after} {
+		leaf, err := freezePayload(ctx, w, &batteryFilesystem{})
+		require.NoError(t, err)
+		ref, err := leaf.ID()
+		require.NoError(t, err)
+		id, err := dir.ID()
+		require.NoError(t, err)
+		w.seen[id.EngineResultID()] = snapshotEdge{Row: ref.EngineResultID(), value: leaf}
+		r.seen[ref.EngineResultID()] = dir
+	}
+	root, err := w.workspace(ctx, obj)
 	require.NoError(t, err)
-	require.JSONEq(t, `{"directory":"1","changes":"2","cwd":"sub","configFile":"sub/dagger.toml"}`, string(data))
-	r := &BatteryReader{srv: f.srv, get: func(_ context.Context, key string) (dagql.AnyObjectResult, error) { return slots[key], nil }}
-	restored, err := r.workspace(ctx, data)
+	bundle, err := f.cache.ExportMaterializedGraph(ctx, root, snapshotPolicy)
+	require.NoError(t, err)
+	// Workspace, Changeset and two leaves: Before aliases the workspace base.
+	require.Len(t, bundle.Values, 4)
+	p, ok := dagql.UnwrapAs[*frozen[*batteryWorkspace]](root)
+	require.True(t, ok)
+	restored, err := r.workspace(ctx, p.State)
 	require.NoError(t, err)
 	o, ok := restored.Self().OverlayChanges()
 	require.True(t, ok)
@@ -166,6 +182,8 @@ func TestBatteryWorkspaceOverlaySlots(t *testing.T) {
 	require.Equal(t, after.Self(), restored.Self().Rootfs().Self())
 	require.True(t, restored.Self().IsValueWorkspace())
 	require.Empty(t, restored.Self().HostPath())
-	_, err = r.workspace(ctx, json.RawMessage(`{"directory":"1","cwd":"../host"}`))
+	require.Equal(t, "sub", restored.Self().Cwd)
+	require.Equal(t, "sub/dagger.toml", restored.Self().ConfigFile)
+	_, err = r.workspace(ctx, &batteryWorkspace{Directory: p.State.Directory, Cwd: "../host"})
 	require.ErrorContains(t, err, "invalid checkpoint workspace path")
 }

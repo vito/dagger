@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,19 +13,35 @@ import (
 	"github.com/dagger/dagger/engine/contenthash"
 )
 
-// There is exactly one base slot. Changes is the workspace's overlay, not
+// There is exactly one base edge. Changes is the workspace's overlay, not
 // the contents of the base: its additions, edits and tombstones must still
 // be pending after reopening, and after a disjoint cherry-pick.
 type batteryWorkspace struct {
-	Git       string `json:"git,omitempty"`
-	Directory string `json:"directory,omitempty"`
-	Changes   string `json:"changes,omitempty"`
+	Git       snapshotEdge `json:"git,omitzero"`
+	Directory snapshotEdge `json:"directory,omitzero"`
+	Changes   snapshotEdge `json:"changes,omitzero"`
 
 	Cwd           string              `json:"cwd"`
 	ConfigFile    string              `json:"configFile,omitempty"`
 	LockFile      string              `json:"lockFile,omitempty"`
 	SelectedEnv   string              `json:"selectedEnv,omitempty"`
 	ModuleClients map[string][]string `json:"moduleClients,omitempty"`
+}
+
+func (*batteryWorkspace) snapshotName() string { return "FrozenWorkspace" }
+
+func (p *batteryWorkspace) snapshotEdges(visit func(*snapshotEdge) error) error {
+	if p.Git.Empty() == p.Directory.Empty() {
+		return fmt.Errorf("checkpoint workspace requires exactly one base")
+	}
+	for _, edge := range []*snapshotEdge{&p.Git, &p.Directory, &p.Changes} {
+		if !edge.Empty() {
+			if err := visit(edge); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (p batteryWorkspace) validatePaths() error {
@@ -100,7 +115,7 @@ func checkBatteryWorkspaceTree(root string) error {
 	})
 }
 
-func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*Workspace]) (json.RawMessage, error) {
+func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*Workspace]) (dagql.AnyObjectResult, error) {
 	ws := obj.Self()
 	if !ws.IsValueWorkspace() || ws.HostPath() != "" {
 		return nil, fmt.Errorf("checkpoint requires a frozen value workspace, not a host route")
@@ -115,7 +130,7 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 	var err error
 	switch base := ws.BaseSource().(type) {
 	case *WorkspaceSourceGitRef:
-		// The source stores a Result, but the battery slot needs its class.
+		// The source stores a Result, but the projection needs its class.
 		id, err := base.Ref.ID()
 		if err != nil {
 			return nil, err
@@ -124,7 +139,7 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 		if err != nil {
 			return nil, err
 		}
-		p.Git, err = w.put(ctx, ref)
+		p.Git, err = w.edge(ctx, ref)
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint workspace Git base: %w", err)
 		}
@@ -132,7 +147,7 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 		if err := checkBatteryWorkspaceDir(ctx, base.Root); err != nil {
 			return nil, err
 		}
-		p.Directory, err = w.put(ctx, base.Root)
+		p.Directory, err = w.edge(ctx, base.Root)
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint workspace directory: %w", err)
 		}
@@ -146,28 +161,24 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 		if err := checkBatteryWorkspaceChanges(ctx, o.Changes); err != nil {
 			return nil, err
 		}
-		p.Changes, err = w.put(ctx, o.Changes)
+		p.Changes, err = w.edge(ctx, o.Changes)
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint workspace changes: %w", err)
 		}
 	}
-	return json.Marshal(p)
+	return freezePayload(ctx, w, &p)
 }
 
-func (r *BatteryReader) workspace(ctx context.Context, payload json.RawMessage) (out dagql.ObjectResult[*Workspace], _ error) {
-	var p batteryWorkspace
-	if err := json.Unmarshal(payload, &p); err != nil {
-		return out, err
-	}
+func (r *BatteryReader) workspace(ctx context.Context, p *batteryWorkspace) (out dagql.ObjectResult[*Workspace], _ error) {
 	if err := p.validatePaths(); err != nil {
 		return out, err
 	}
-	if (p.Git == "") == (p.Directory == "") {
+	if p.Git.Empty() == p.Directory.Empty() {
 		return out, fmt.Errorf("checkpoint workspace requires exactly one base")
 	}
 	ws := &Workspace{Cwd: p.Cwd, ConfigFile: p.ConfigFile, LockFile: p.LockFile, selectedEnv: p.SelectedEnv, moduleClients: p.ModuleClients}
-	if p.Git != "" {
-		ref, err := getBatteryGitSlot[*GitRef](ctx, r, p.Git)
+	if !p.Git.Empty() {
+		ref, err := thawEdge[*GitRef](ctx, r, p.Git)
 		if err != nil {
 			return out, err
 		}
@@ -177,7 +188,7 @@ func (r *BatteryReader) workspace(ctx context.Context, payload json.RawMessage) 
 			return out, fmt.Errorf("restore workspace Git tree: %w", err)
 		}
 	} else {
-		dir, err := getBatteryGitSlot[*Directory](ctx, r, p.Directory)
+		dir, err := thawEdge[*Directory](ctx, r, p.Directory)
 		if err != nil {
 			return out, err
 		}
@@ -203,8 +214,8 @@ func (r *BatteryReader) workspace(ctx context.Context, payload json.RawMessage) 
 		}
 		ws.Address = "directory://" + digest.String()
 	}
-	if p.Changes != "" {
-		ch, err := getBatteryGitSlot[*Changeset](ctx, r, p.Changes)
+	if !p.Changes.Empty() {
+		ch, err := thawEdge[*Changeset](ctx, r, p.Changes)
 		if err != nil {
 			return out, err
 		}

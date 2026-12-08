@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,12 +19,21 @@ import (
 // shared mirror's packs) could disclose unrelated history, configuration and
 // credentials. The destination intentionally has no remote or push route.
 type batteryGitRef struct {
-	SHA           string `json:"sha"`
-	Pack          string `json:"pack"`
-	DiscardGitDir bool   `json:"discardGitDir,omitempty"`
+	SHA           string       `json:"sha"`
+	Pack          snapshotEdge `json:"pack"`
+	DiscardGitDir bool         `json:"discardGitDir,omitempty"`
 }
 
-func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitRef]) (json.RawMessage, error) {
+func (*batteryGitRef) snapshotName() string { return "FrozenGitRef" }
+
+func (p *batteryGitRef) snapshotEdges(visit func(*snapshotEdge) error) error {
+	if p.Pack.Empty() {
+		return fmt.Errorf("missing Git history pack")
+	}
+	return visit(&p.Pack)
+}
+
+func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitRef]) (dagql.AnyObjectResult, error) {
 	ref := obj.Self()
 	if ref == nil || ref.Ref == nil || !IsFullGitSHA(ref.Ref.SHA) || ref.Repo.Self() == nil {
 		return nil, fmt.Errorf("checkpoint requires a pinned Git ref")
@@ -89,11 +97,11 @@ func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitR
 		// ImmutableRef.Release is idempotent if cache teardown won a race.
 		return nil, errors.Join(err, f.OnRelease(context.WithoutCancel(ctx)))
 	}
-	packSlot, err := w.put(ctx, file)
+	pack, err := w.edge(ctx, file)
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint Git pack file: %w", err)
 	}
-	return json.Marshal(batteryGitRef{SHA: ref.Ref.SHA, Pack: packSlot, DiscardGitDir: ref.Repo.Self().DiscardGitDir})
+	return freezePayload(ctx, w, &batteryGitRef{SHA: ref.Ref.SHA, Pack: pack, DiscardGitDir: ref.Repo.Self().DiscardGitDir})
 }
 
 func batteryRemoteReadable(repo *RemoteGitRepository) bool {
@@ -206,15 +214,11 @@ func readBatteryGitPack(ctx context.Context, pack io.Reader, sha, root string) e
 	return nil
 }
 
-func (r *BatteryReader) gitRef(ctx context.Context, payload json.RawMessage) (res dagql.ObjectResult[*GitRef], _ error) {
-	var p batteryGitRef
-	if err := json.Unmarshal(payload, &p); err != nil {
-		return res, err
-	}
-	if !IsFullGitSHA(p.SHA) || p.Pack == "" {
+func (r *BatteryReader) gitRef(ctx context.Context, p *batteryGitRef) (res dagql.ObjectResult[*GitRef], _ error) {
+	if !IsFullGitSHA(p.SHA) || p.Pack.Empty() {
 		return res, fmt.Errorf("invalid checkpoint Git ref")
 	}
-	file, err := getBatteryGitSlot[*File](ctx, r, p.Pack)
+	file, err := thawEdge[*File](ctx, r, p.Pack)
 	if err != nil {
 		return res, err
 	}
@@ -249,16 +253,4 @@ func (r *BatteryReader) gitRef(ctx context.Context, payload json.RawMessage) (re
 		return res, err
 	}
 	return batteryAttach(ctx, r.srv, &GitRef{Repo: repo, Ref: pinned, Backend: &LocalGitRef{Ref: pinned, repo: local}})
-}
-
-func getBatteryGitSlot[T dagql.Typed](ctx context.Context, r *BatteryReader, key string) (out dagql.ObjectResult[T], _ error) {
-	obj, err := r.get(ctx, key)
-	if err != nil {
-		return out, err
-	}
-	out, ok := obj.(dagql.ObjectResult[T])
-	if !ok {
-		return out, fmt.Errorf("checkpoint slot %q: expected %T, got %T", key, out, obj)
-	}
-	return out, nil
 }
