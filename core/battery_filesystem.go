@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/content"
@@ -18,7 +20,6 @@ import (
 	"github.com/dagger/dagger/engine/agentcheckpoint"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
-	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	fscopy "github.com/dagger/dagger/internal/fsutil/copy"
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
@@ -27,12 +28,14 @@ import (
 // Export only the selected files as a parentless layer. Exporting the source
 // chain directly would also archive previous versions and sibling paths.
 type batteryFilesystem struct {
-	Name     string                `json:"name"`
-	Platform Platform              `json:"platform"`
-	Layers   []bkcache.ExportLayer `json:"layers"`
+	Kind   string        `json:"kind"`
+	Name   string        `json:"name"`
+	Bundle digest.Digest `json:"bundle"`
 }
 
-func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResult) (json.RawMessage, error) {
+func (*batteryFilesystem) snapshotName() string { return "FrozenFilesystem" }
+
+func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResult) (dagql.AnyObjectResult, error) {
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
 		return nil, err
@@ -43,7 +46,8 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 	}
 	var ref bkcache.ImmutableRef
 	var selected string
-	var spec batteryFilesystem
+	spec := batteryFilesystem{Kind: src.Type().Name()}
+	var platform Platform
 	switch d := src.(type) {
 	case dagql.ObjectResult[*Directory]:
 		v := d.Self()
@@ -89,7 +93,7 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 				return nil, err
 			}
 		}
-		spec.Platform = v.Platform
+		platform = v.Platform
 		spec.Name = path.Base(selected)
 		if spec.Name == ".." {
 			return nil, fmt.Errorf("battery: invalid directory basename")
@@ -114,7 +118,7 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 		if !ok {
 			return nil, fmt.Errorf("battery: missing file path")
 		}
-		spec.Platform = v.Platform
+		platform = v.Platform
 		spec.Name = path.Base(selected)
 		if spec.Name == "/" || spec.Name == "." || spec.Name == ".." {
 			return nil, fmt.Errorf("battery: invalid filename")
@@ -136,6 +140,36 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 			return os.Mkdir(path.Join(dst, spec.Name), 0755)
 		}
 		return MountRef(ctx, ref, func(root string, _ *mount.Mount) error {
+			// Refuse indirection in the selection itself: following a File
+			// or Directory link could copy an unselected sibling subtree.
+			p := root
+			for _, component := range strings.Split(selected, "/") {
+				if component == "" || component == "." {
+					continue
+				}
+				if component == ".." {
+					return errors.New("battery: nonportable selected path")
+				}
+				p = filepath.Join(p, component)
+				info, err := os.Lstat(p)
+				if err != nil {
+					return err
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					return errors.New("battery: symlink in selected path")
+				}
+			}
+			info, err := os.Lstat(p)
+			if err != nil {
+				return err
+			}
+			if (spec.Kind == "File" && !info.Mode().IsRegular()) || (spec.Kind == "Directory" && !info.IsDir()) {
+				return errors.New("battery: selected path is not the declared kind")
+			}
+			// CopyDirContents doesn't encode metadata for the mount root.
+			if spec.isRoot() && info.Mode() != os.ModeDir|0755 {
+				return errors.New("battery: nonportable snapshot root mode")
+			}
 			return fscopy.Copy(ctx, root, selected, dst, "/"+spec.Name, fscopy.WithCopyInfo(fscopy.CopyInfo{FollowLinks: true, CopyDirContents: spec.Name == "/" || spec.Name == "."}))
 		}, mountRefAsReadOnly)
 	})
@@ -146,48 +180,46 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 	if err != nil {
 		return nil, err
 	}
-	d := &Directory{Platform: spec.Platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
+	d := &Directory{Platform: platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
 	d.SetPath("/")
 	d.SetSnapshot(snap)
 	root, err := batteryAttach(ctx, w.srv, d)
 	if err != nil {
 		return nil, err
 	}
-	// The selected part of the ValueBundle carries the layer metadata; the
-	// native cache record and its sender number do not enter the manifest.
-	err = cache.WithExportedValues(ctx, dagql.ValueSelection{EveryRoot: true, Roots: []dagql.AnyResult{root}, Outputs: []dagql.SelectedValueOutput{{Result: root, Address: dagql.PersistedPartAddress{Part: "snapshot"}}}}, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, func(ctx context.Context, ex *dagql.ExportedValues) error {
-		if ex.Chains == nil || len(ex.Chains.Entries) != 1 {
-			return fmt.Errorf("battery: incomplete filesystem output")
+	bundle, err := cache.ExportSnapshotValue(ctx, root, dagql.PersistedPartAddress{Part: "snapshot"}, config.RefConfig{}, func(ctx context.Context, desc oci.Descriptor, r io.Reader) error {
+		got, err := w.store.PutBlob(ctx, r)
+		if err != nil {
+			return err
 		}
-		ch := ex.Chains.Entries[0]
-		if len(ch.Layers) > 1 || (len(ch.Layers) == 0 && (spec.Name != "/" && spec.Name != ".")) {
-			return fmt.Errorf("battery: expected one parentless snapshot layer, got %d", len(ch.Layers))
+		if got != desc.Digest {
+			return fmt.Errorf("battery: selected part digest mismatch")
 		}
-		for _, layer := range ch.Layers {
-			ra, err := ch.Provider.ReaderAt(ctx, layer.Descriptor)
-			if err != nil {
-				return err
-			}
-			got, err := w.store.PutBlob(ctx, io.NewSectionReader(ra, 0, ra.Size()))
-			err = errors.Join(err, ra.Close())
-			if err != nil {
-				return err
-			}
-			if got != layer.Descriptor.Digest {
-				return fmt.Errorf("battery: selected part digest mismatch")
-			}
-			w.required[got] = true
-			layer.Description = ""
-			layer.Descriptor.URLs = nil
-			layer.Descriptor.Data = nil
-			spec.Layers = append(spec.Layers, layer)
-		}
+		w.required[got] = true
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(spec)
+	if err := spec.checkBundle(bundle); err != nil {
+		return nil, err
+	}
+	if v := bundle.Outputs[0].Value; v.Platform == nil || !reflect.DeepEqual(platform.Spec(), *v.Platform) {
+		return nil, errors.New("battery: platform not representable in snapshot bundle")
+	}
+	wire, err := json.Marshal(bundle)
+	if err != nil {
+		return nil, err
+	}
+	if len(wire) > maxBatteryGraphBytes {
+		return nil, fmt.Errorf("battery: oversized filesystem bundle")
+	}
+	spec.Bundle, err = w.store.PutBlob(ctx, bytes.NewReader(wire))
+	if err != nil {
+		return nil, err
+	}
+	w.required[spec.Bundle] = true
+	return freezePayload(ctx, w, &spec)
 }
 
 // Adapt the checkpoint store's verified reader to the ImportChain interface.
@@ -229,39 +261,78 @@ func (p batteryProvider) ReaderAt(ctx context.Context, d oci.Descriptor) (conten
 	return &batteryReadAt{a, f, n}, nil
 }
 
-func (r *BatteryReader) filesystem(ctx context.Context, kind string, raw json.RawMessage) (dagql.AnyObjectResult, error) {
-	var f batteryFilesystem
-	if err := json.Unmarshal(raw, &f); err != nil {
-		return nil, err
+func (f *batteryFilesystem) isRoot() bool {
+	return f.Kind == "Directory" && (f.Name == "/" || f.Name == ".")
+}
+
+func (f *batteryFilesystem) checkBundle(b dagql.ValueBundle) error {
+	if f.Kind != "Directory" && f.Kind != "File" || !f.isRoot() && (f.Name == "" || f.Name == "." || f.Name == ".." || strings.Contains(f.Name, "/")) {
+		return fmt.Errorf("battery: invalid filesystem entry")
 	}
-	isRoot := kind == "Directory" && (f.Name == "/" || f.Name == ".")
-	if (!isRoot && (f.Name == "" || f.Name == "." || f.Name == ".." || strings.Contains(f.Name, "/"))) || len(f.Layers) > 1 || (kind == "File" && len(f.Layers) == 0) {
-		return nil, fmt.Errorf("battery: invalid filesystem entry")
+	if len(b.Outputs) != 1 || b.Outputs[0].Chain == nil || len(b.Outputs[0].Chain.Layers) > 1 || (len(b.Outputs[0].Chain.Layers) == 0 && !f.isRoot()) {
+		return fmt.Errorf("battery: expected one parentless snapshot")
 	}
+	return nil
+}
+
+func (r *BatteryReader) filesystem(ctx context.Context, f *batteryFilesystem) (dagql.AnyObjectResult, error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
 	}
-	p := batteryProvider{r.store, map[digest.Digest]int64{}}
-	for _, l := range f.Layers {
-		d := l.Descriptor
-		if d.Digest.Validate() != nil || d.Size < 0 || len(d.URLs) > 0 || len(d.Data) > 0 {
-			return nil, fmt.Errorf("battery: invalid layer descriptor")
-		}
-		p.sizes[d.Digest] = d.Size
-	}
-	ref, err := q.SnapshotManager().ImportChain(ctx, &bkcache.ExportChain{Layers: f.Layers, Provider: p})
+	blob, err := r.store.OpenBlob(ctx, f.Bundle)
 	if err != nil {
 		return nil, err
 	}
-	if kind == "File" {
-		v := &File{Platform: f.Platform, File: new(LazyAccessor[string, *File]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *File])}
+	wire, err := io.ReadAll(io.LimitReader(blob, maxBatteryGraphBytes+1))
+	if err = errors.Join(err, blob.Close()); err != nil {
+		return nil, err
+	}
+	if len(wire) > maxBatteryGraphBytes {
+		return nil, errors.New("battery: oversized filesystem bundle")
+	}
+	var b dagql.ValueBundle
+	if err := json.Unmarshal(wire, &b); err != nil {
+		return nil, err
+	}
+	if err := f.checkBundle(b); err != nil {
+		return nil, err
+	}
+	p := batteryProvider{r.store, map[digest.Digest]int64{}}
+	for _, layer := range b.Outputs[0].Chain.Layers {
+		p.sizes[layer.Descriptor.Digest] = layer.Descriptor.Size
+	}
+	value, ref, err := dagql.ImportSnapshotValue(ctx, wire, f.Bundle, p, q.SnapshotManager())
+	if err != nil {
+		return nil, err
+	}
+	if value.Platform == nil {
+		return nil, errors.Join(errors.New("battery: missing filesystem platform"), ref.Release(context.WithoutCancel(ctx)))
+	}
+	if !f.isRoot() {
+		err := MountRef(ctx, ref, func(root string, _ *mount.Mount) error {
+			entries, err := os.ReadDir(root)
+			if err != nil {
+				return err
+			}
+			if len(entries) != 1 || entries[0].Name() != f.Name || (f.Kind == "File" && !entries[0].Type().IsRegular()) || (f.Kind == "Directory" && !entries[0].IsDir()) {
+				return errors.New("battery: filesystem entry does not match snapshot")
+			}
+			return nil
+		}, mountRefAsReadOnly)
+		if err != nil {
+			return nil, errors.Join(err, ref.Release(context.WithoutCancel(ctx)))
+		}
+	}
+	platform := Platform(*value.Platform)
+	if f.Kind == "File" {
+		v := &File{Platform: platform, File: new(LazyAccessor[string, *File]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *File])}
 		v.SetPath("/" + f.Name)
 		v.SetSnapshot(ref)
 		return batteryAttach(ctx, r.srv, v)
 	}
-	v := &Directory{Platform: f.Platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
-	if isRoot {
+	v := &Directory{Platform: platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
+	if f.isRoot() {
 		v.SetPath(f.Name)
 	} else {
 		v.SetPath("/" + f.Name)
