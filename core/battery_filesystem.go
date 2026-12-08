@@ -102,6 +102,9 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 	default:
 		return nil, fmt.Errorf("battery: expected filesystem value")
 	}
+	if strings.HasPrefix(spec.Name, ".wh.") {
+		return nil, errors.New("battery: reserved whiteout name")
+	}
 	// The new root has no parents, and its only child is the selected entry.
 	tmp, err := q.SnapshotManager().New(ctx, nil)
 	if err != nil {
@@ -110,8 +113,8 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 	defer tmp.Release(context.WithoutCancel(ctx))
 	err = MountRef(ctx, tmp, func(dst string, _ *mount.Mount) error {
 		if ref == nil {
-			if spec.Name == "/" || spec.Name == "." {
-				return nil
+			if spec.isRoot() {
+				return portableBatteryRoot(dst)
 			}
 			return os.Mkdir(path.Join(dst, spec.Name), 0755)
 		}
@@ -144,16 +147,11 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 			}
 			// CopyDirContents doesn't encode metadata for the mount root.
 			if spec.isRoot() {
-				want, err := readSnapshotRootInfo(dst)
-				if err != nil {
+				if err := portableBatteryRoot(p); err != nil {
 					return err
 				}
-				got, err := readSnapshotRootInfo(p)
-				if err != nil {
+				if err := portableBatteryRoot(dst); err != nil {
 					return err
-				}
-				if got.mode != want.mode || got.uid != want.uid || got.gid != want.gid || len(got.xattrs) != 0 || len(want.xattrs) != 0 {
-					return errors.New("battery: nonportable snapshot root metadata")
 				}
 			}
 			if err := checkBatteryTree(p); err != nil {
@@ -211,12 +209,32 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 	return freezePayload(ctx, w, &spec)
 }
 
+// Root metadata is not in the diff tar. Require the same canonical root at
+// each end, not merely agreement with the writer's snapshotter defaults.
+func portableBatteryRoot(root string) error {
+	meta, err := readSnapshotRootInfo(root)
+	if err != nil {
+		return err
+	}
+	if meta.mode != os.ModeDir|0755 || meta.uid != 0 || meta.gid != 0 || len(meta.xattrs) != 0 {
+		return errors.New("battery: nonportable snapshot root metadata")
+	}
+	return nil
+}
+
 // Walk the selected entry only after its ancestors have been checked. OCI
 // layers reserve whiteout names: a file with one cannot round-trip as data.
 func checkBatteryTree(root string) error {
 	return filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		attrs, err := listXattrs(p)
+		if err != nil {
+			return err
+		}
+		if len(attrs) != 0 {
+			return errors.New("battery: nonportable snapshot xattrs")
 		}
 		if strings.HasPrefix(e.Name(), ".wh.") {
 			return errors.New("battery: reserved whiteout name")
@@ -324,8 +342,11 @@ func (r *BatteryReader) filesystem(ctx context.Context, f *batteryFilesystem) (d
 	if value.Platform == nil {
 		return nil, errors.Join(errors.New("battery: missing filesystem platform"), ref.Release(context.WithoutCancel(ctx)))
 	}
-	if !f.isRoot() {
+	{
 		err := MountRef(ctx, ref, func(root string, _ *mount.Mount) error {
+			if f.isRoot() {
+				return portableBatteryRoot(root)
+			}
 			entries, err := os.ReadDir(root)
 			if err != nil {
 				return err
