@@ -772,8 +772,13 @@ type MemoryCake {
     cli: Boolean! = false,
     env: [String!]! = [],
     settle: Int! = 10,
+    """
+    Build the engine and CLI from this source tree instead of `ref` (which
+    then only labels the measurement), e.g. an unpushed workspace.
+    """
+    src: Directory,
   ): Measurement! @cache(policy: FunctionCachePolicy.PerSession) {
-    let eng = buildEngine(ref)
+    let eng = if (src == null) { buildEngine(ref) } else { buildEngineFrom(src!, ref, "source") }
     let scripts = currentModule.source.directory(".").filter(include: ["driver.sh", "session.sh"])
     let base = eng.client
       .withDirectory("/cake", scripts)
@@ -853,7 +858,11 @@ type MemoryCake {
   let buildEngine(ref: String!): Engine! {
     let repo = git(daggerRepo)
     let sha = resolveRef(ref)
-    let src = repo.commit(sha).tree
+    buildEngineFrom(repo.commit(sha).tree, ref, sha)
+  }
+
+  # buildEngine for a source tree, e.g. an unpushed workspace.
+  let buildEngineFrom(src: Directory!, ref: String!, sha: String!): Engine! {
     # The ref's engine, built with engine-dev from this checkout; the same
     # service engine-lab's start runs (fresh state, incremented subnet for
     # nesting), plus the debug server.
