@@ -1,0 +1,29 @@
+"""
+Tool state for the proto-journal re-materialization probe: a module object
+whose state is a scalar, a list, a Directory and a Container, and a method
+that returns the next state (the bound-object state-update shape).
+"""
+type Notes {
+  count: Int! = 0
+  tags: [String!]! = []
+  dir: Directory! = directory
+  box: Container! = container.from("alpine:3.22")
+
+  """
+  Add a note; returns the new state.
+  """
+  add(text: String!): Notes! {
+    count += 1
+    tags += [text]
+    dir = dir.withNewFile("note-" + toString(count) + ".txt", text)
+    box = box.withExec(["sh", "-c", "printf '%s\\n' \"$1\" >> /log", "sh", text])
+    self
+  }
+
+  """
+  Summarize the state: count, last note, lines in the box's log.
+  """
+  summary: String! {
+    toString(count) + "|" + dir.file("note-" + toString(count) + ".txt").contents + "|" + box.withExec(["sh", "-c", "wc -l < /log"]).stdout
+  }
+}
