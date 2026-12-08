@@ -29,7 +29,7 @@ import (
 const syncDir = "/battery/checkpoints"
 const syncURL = "http://checkpoint:8080/v1/checkpoints/"
 const syncName = "acceptance"
-const syncToken = "battery-org-a-test-only"
+const syncToken = "checkpoint-test-token"
 const maxSyncBody = 64 << 20
 
 type syncRevision struct {
@@ -46,7 +46,7 @@ func (s checkpointClient) request(ctx context.Context, t *testing.T, method, pat
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, method, syncURL+path, body)
 	require.NoError(t, err)
-	req.Header.Set("Authorization", "Bearer "+syncToken)
+	req.SetBasicAuth(syncToken, "")
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	} else if method == http.MethodPut {
@@ -106,7 +106,7 @@ func TestBatterySyncSidecar(t *testing.T) {
 		p, err := json.Marshal(map[string]any{"manifest": r.Manifest, "required": r.Required, "ttlSeconds": 600})
 		require.NoError(t, err)
 		// A fresh backend can't publish a head for blobs not yet staged.
-		s.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusConflict)
+		s.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusUnprocessableEntity)
 		s.request(ctx, t, "GET", "heads/"+syncName, nil, http.StatusNotFound)
 		for _, d := range r.Required {
 			f, err := store.OpenBlob(ctx, d)
@@ -147,23 +147,24 @@ func TestBatterySyncSidecar(t *testing.T) {
 
 type batteryTransfer struct{ sidecar *core.Container }
 
-// Stage a self-contained dev handler executable under testdata (or select its
-// local path with _DAGGER_TEST_BATTERY_SERVER). Never accept a server URL.
+// Stage the remote-cache dev fixture context (7eaab7e) under testdata or
+// pass its directory. This builds the real handler backed by S3 on Moto, not
+// a replacement implementation. Never accept a server URL.
 func startBatteryTransfer(ctx context.Context, t *testctx.T, outer *dagger.Client) *batteryTransfer {
 	t.Helper()
 	q := core.NewQuery(outer)
 	exe, err := os.Executable()
 	require.NoError(t, err)
-	path := os.Getenv("_DAGGER_TEST_BATTERY_SERVER")
+	path := os.Getenv("_DAGGER_TEST_BATTERY_CONTEXT")
 	if path == "" {
-		path = "./testdata/battery-remote-server"
+		path = "./testdata/battery-remote-context"
 		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			t.Skip("opt-in: stage the real remote-cache dev handler at testdata/battery-remote-server")
+			t.Skip("opt-in: stage the real remote-cache dev context at testdata/battery-remote-context")
 		}
 	}
 	base := q.Container().From(alpineImage).WithExec([]string{"apk", "add", "--no-cache", "iptables"})
 	// Random isolate: never reuse a server or a ledger from an earlier run.
-	backend, err := base.WithFile("/checkpointd", q.Host().File(path)).WithEnvVariable("BATTERY_TEST_NONCE", rand.Text()).WithExposedPort(8080).AsService(core.ContainerAsServiceOpts{Args: []string{"/checkpointd"}}).Start(ctx)
+	backend, err := q.Host().Directory(path).DockerBuild(core.DirectoryDockerBuildOpts{Dockerfile: "hack/checkpoint-dev/Dockerfile"}).WithoutExposedPort(5000).WithEnvVariable("BATTERY_TEST_NONCE", rand.Text()).WithExposedPort(8080).AsService(core.ContainerAsServiceOpts{UseEntrypoint: true}).Start(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = backend.Stop(context.WithoutCancel(ctx)) })
 	return &batteryTransfer{base.WithFile("/battery-sync.test", q.Host().File(exe)).WithServiceBinding("checkpoint", backend)}
@@ -182,7 +183,8 @@ exec /battery-sync.test -test.v -test.run='^TestBatterySyncSidecar$'`
 
 func (s *batteryTransfer) sync(ctx context.Context, t *testctx.T, mode, receipt string, vol *core.CacheVolume) {
 	t.Helper()
+	start := time.Now()
 	out, err := s.sidecar.WithMountedCache("/battery", vol).WithEnvVariable("BATTERY_TEST_SIDECAR", mode).WithEnvVariable("BATTERY_RECEIPT", receipt).WithEnvVariable("BATTERY_TEST_NONCE", rand.Text()).WithExec([]string{"sh", "-ec", syncOffline}, core.ContainerWithExecOpts{InsecureRootCapabilities: true}).Stdout(ctx)
 	require.NoError(t, err)
-	t.Logf("%s: %s", mode, out)
+	t.Logf("%s transfer wall: %s; %s", mode, time.Since(start), out)
 }
