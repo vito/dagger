@@ -70,6 +70,10 @@ Use /help for everyday commands and advanced options.`,
 		if err := validateBackfillFlags(agentBackfill, traceID != "" || listArchives); err != nil {
 			return err
 		}
+		if thinAgentMode() && traceID == "" && !listArchives && !agentListMode {
+			// PROTOTYPE: the thin client (agent_thin.go).
+			return runThinAgent(cmd, args)
+		}
 		// A bare -r offers a picker whenever the frontend can prompt, then
 		// resumes the chosen session; otherwise it prints the table.
 		pickArchive := listArchives && canPromptForInit(progress, stdinIsTTY, false)
@@ -451,7 +455,13 @@ func composeAgents(ctx context.Context, dag *dagger.Client, include []string, cm
 	for i := range expertise {
 		refs[i] = &expertise[i]
 	}
-	return core.NewQuery(dag).LLM().WithWorkspace(workspace).Spawn(ctx, core.LLMSpawnOpts{Name: defaultAgentName, Expertise: refs})
+	// PROTOTYPE: DAGGER_AGENT_MODEL picks the spawned agent's model in both
+	// modes, e.g. a recording/ model for a reproducible measured workload.
+	var llmOpts []core.LLMOpts
+	if model := protoAgentModel(); model != "" {
+		llmOpts = append(llmOpts, core.LLMOpts{Model: model})
+	}
+	return core.NewQuery(dag).LLM(llmOpts...).WithWorkspace(workspace).Spawn(ctx, core.LLMSpawnOpts{Name: defaultAgentName, Expertise: refs})
 }
 
 // Attempt the effectful capture once before binding or composing tools. Capture

@@ -256,7 +256,11 @@ func openEngineSession(ctx context.Context, params client.Params, opts engineSes
 	if err != nil {
 		return nil, err
 	}
-	params.EngineLogsPresence = !opts.noLogsPresence && liveLogsWanted(ctx)
+	thin := thinAgentMode()
+	if thin {
+		params = thinEngineParams(params)
+	}
+	params.EngineLogsPresence = !thin && !opts.noLogsPresence && liveLogsWanted(ctx)
 
 	sess, err := client.Connect(ctx, params)
 	if err != nil {
@@ -265,7 +269,7 @@ func openEngineSession(ctx context.Context, params client.Params, opts engineSes
 	es := &engineSession{Client: sess, reads: sess}
 	es.detachInterrupts = interrupts.attach(sess)
 	es.detach = cliLocalTelemetry.attach(ctx, sess)
-	if !opts.detachable {
+	if !opts.detachable && !thin {
 		traceID := dagui.TraceID{TraceID: trace.SpanContextFromContext(ctx).TraceID()}
 		es.live = startLiveLogs(ctx, Frontend, sess, sess.LogsPresence(), traceID)
 		es.fold = startLiveFold(Frontend, sess, traceID)

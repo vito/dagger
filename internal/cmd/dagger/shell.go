@@ -850,6 +850,9 @@ func (h *shellCallHandler) runInteractive(ctx context.Context) error {
 	// blank slate; that's obsolete now, so it's gone.
 	slog.SetDefault(slog.SpanLogger(ctx, InstrumentationLibrary))
 
+	// PROTOTYPE: the startup measurement's mark (agent_thin.go).
+	markPromptReady(ctx, "normal")
+
 	// Start the shell loop (either in LLM mode or normal shell mode)
 	Frontend.Shell(ctx, h)
 
