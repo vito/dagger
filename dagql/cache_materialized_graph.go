@@ -101,7 +101,23 @@ func validateMaterializedGraph(b ValueBundle, approve MaterializedGraphPolicy) (
 // visitor additionally have to be owned edges of the row naming them.
 type graphExportIDs struct{ cache *Cache }
 
+// Check the caller's view before reducing it to a row number. In
+// particular, Result[Typed] of an absent value has no Type to ask.
+func checkGraphView(r AnyResult) error {
+	if r != nil && r.cacheSharedResult() != nil {
+		if obj, ok := r.Unwrap().(PersistedObject); ok && obj != nil {
+			if t := obj.Type(); t != nil && t.NonNull && t.Elem == nil {
+				return nil
+			}
+		}
+	}
+	return errors.New("materialized graph: expected a concrete non-null object")
+}
+
 func (g graphExportIDs) PersistedResultID(r AnyResult) (uint64, error) {
+	if err := checkGraphView(r); err != nil {
+		return 0, err
+	}
 	id, err := g.cache.PersistedResultID(r)
 	if err != nil {
 		return 0, err
@@ -131,8 +147,8 @@ func (c *Cache) ExportMaterializedGraph(ctx context.Context, root AnyResult, app
 	if root == nil || approve == nil {
 		return ValueBundle{}, errors.New("materialized graph: missing root or policy")
 	}
-	if t := root.Type(); t == nil || !t.NonNull || t.Elem != nil {
-		return ValueBundle{}, errors.New("materialized graph: expected non-null concrete root")
+	if err := checkGraphView(root); err != nil {
+		return ValueBundle{}, err
 	}
 	op, err := c.beginCacheOperation()
 	if err != nil {
@@ -298,24 +314,24 @@ func (c *Cache) ImportMaterializedGraph(ctx context.Context, dag *Server, sessio
 	}()
 	first := uint64(c.takeResultIDs(uint64(len(order))))
 	local := func(i uint64) uint64 { return first + i - 1 }
-	byID := make(map[uint64]AnyResult, len(order))
-	nonce := rand.Text()
+	// Check every relocated payload before any typed decoder runs. Local IDs
+	// can have more digits than ordinals, including for a size-limited codec.
 	for _, n := range order {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		row := b.Values[n-1]
 		rec := row.Record
-		direct := make(map[uint64]AnyResult, len(row.DependencyIDs))
+		direct := make(map[uint64]bool, len(row.DependencyIDs))
 		for _, dep := range row.DependencyIDs {
-			direct[local(dep)] = byID[local(dep)]
+			direct[dep] = true
 		}
 		env, _, err := visitEncodedPayloadReferences(rec, func(ref *PersistedRef) error {
 			if err := graphChild(ref); err != nil {
 				return err
 			}
 			id := local(ref.ResultID)
-			if direct[id] == nil {
+			if !direct[ref.ResultID] {
 				return fmt.Errorf("materialized graph: missing child at %s", ref.Path)
 			}
 			ref.ResultID = id
@@ -325,6 +341,23 @@ func (c *Cache) ImportMaterializedGraph(ctx context.Context, dag *Server, sessio
 			return nil, err
 		}
 		env.ResultID = local(n)
+		if err := approve(env.TypeName, env.ObjectCodec, env.ObjectJSON); err != nil {
+			return nil, err
+		}
+		b.Values[n-1].Record.Envelope = env
+	}
+	byID := make(map[uint64]AnyResult, len(order))
+	nonce := rand.Text()
+	for _, n := range order {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		r := b.Values[n-1]
+		env := r.Record.Envelope
+		direct := make(map[uint64]AnyResult, len(r.DependencyIDs))
+		for _, dep := range r.DependencyIDs {
+			direct[local(dep)] = byID[local(dep)]
+		}
 		frame := materializedFrame(env.TypeName, fmt.Sprintf("materialized_%s_%d", nonce, n))
 		dec := NewPersistDecodeContext(dag, local(n), frame).WithSnapshotRoles(nil)
 		dec.graphRefs = direct

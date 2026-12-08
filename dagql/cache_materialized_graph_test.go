@@ -71,6 +71,9 @@ func (n *graphTestNode) AttachDependencyResults(_ context.Context, _ AnyResult, 
 			return nil, err
 		}
 		n.Children[i] = child
+		if n.Name == "nullable child" {
+			n.Children[i] = child.NullableWrapped()
+		}
 	}
 	return n.Children, nil
 }
@@ -106,6 +109,21 @@ func graphTestApprove(name, family string, p json.RawMessage) error {
 		return errors.New("unknown graph node")
 	}
 	return nil
+}
+
+func TestMaterializedGraphViews(t *testing.T) {
+	ctx, c, srv := persistedListTestCache(t, "")
+	srv.InstallObject(NewClass(srv, ClassOpts[*graphTestNode]{}))
+	leaf := persistedListTestResult(t, ctx, c, srv, "leaf", &graphTestNode{Name: "leaf"})
+	parent := persistedListTestResult(t, ctx, c, srv, "parent", &graphTestNode{Name: "nullable child", Children: []AnyResult{leaf}})
+	_, err := c.ExportMaterializedGraph(ctx, parent, graphTestApprove)
+	require.ErrorContains(t, err, "non-null")
+	frame := persistCodecFrame("absent", &graphTestNode{})
+	frame.Type.NonNull = false
+	absent, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame}, func(context.Context) (AnyResult, error) { return nil, nil })
+	require.NoError(t, err)
+	_, err = c.ExportMaterializedGraph(ctx, absent, graphTestApprove)
+	require.Error(t, err)
 }
 
 func TestMaterializedGraph(t *testing.T) {
@@ -169,6 +187,16 @@ func TestMaterializedGraph(t *testing.T) {
 	decodes := 0
 	ctx = context.WithValue(ctx, graphTestCount{}, &decodes)
 	d := digest.FromBytes(wire)
+	limit := len(`{"name":"root","children":[2,3]}`)
+	_, err := c.ImportMaterializedGraph(ctx, srv, "bounded", wire, d, func(n, f string, p json.RawMessage) error {
+		if len(p) > limit {
+			return errors.New("payload too large")
+		}
+		return graphTestApprove(n, f, p)
+	})
+	require.ErrorContains(t, err, "payload too large")
+	require.Zero(t, decodes)
+	require.Zero(t, c.MetadataEstimate().ResultCount)
 	root, err := c.ImportMaterializedGraph(ctx, srv, "import", wire, d, graphTestApprove)
 	require.NoError(t, err)
 	require.Equal(t, 4, decodes)
