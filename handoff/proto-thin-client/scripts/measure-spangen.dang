@@ -1,0 +1,20 @@
+# M1/M3 (spangen): CLI heap of the prototype build, normal vs thin, under the
+# memory-cake CLI workload (demo 15229's stream: SPANS synthetic agent-shaped
+# spans, EXPORTS=10). Run in DangEval at workspace scope, one measurement per
+# call (one engine at a time); vary SPANS (100000, 200000) and the mode.
+#
+# Needs memory-cake's `src` argument (measureWorkload builds the engine and
+# CLI from the workspace instead of a pushed ref), committed beside this.
+#
+# Thin: add "DAGGER_AGENT_THIN=1" and "THIN=1" to env (the CLI under test
+# inherits the driver's env; nested workload commands are never thin).
+let m = memoryCake.measureWorkload(
+  pr: "thin-proto",
+  ref: "a64810e",
+  src: ws.directory("."),
+  workload: ws.directory("handoff/proto-thin-client/scripts/cli-thin"),
+  focus: "dagui\\.",
+  cli: true,
+  env: ["SPANS=100000", "EXPORTS=10"],
+)
+[m.summary, m.out.file("workload.log").contents, m.focusTop]
