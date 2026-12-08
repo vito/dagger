@@ -33,6 +33,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				dagql.Arg("maxAPICalls").Doc("Cap the number of API calls for this LLM").
 					View(BeforeVersion("v1.0.0-0")),
 			),
+		// PROTOTYPE (proto-journal): open a checkpoint as a fresh conversation.
+		dagql.Func("__llmFromCheckpoint", s.llmFromCheckpoint).
+			View(AfterVersion("v1.0.0-0")).
+			Doc("(Prototype) Open a conversation written by LLM.__checkpoint, with no dependency on the conversation it was written from."),
 		dagql.Func("llmContent", s.llmContent).
 			View(AfterVersion("v1.0.0-0")).
 			Experimental("LLM support is not yet stabilized").
@@ -338,6 +342,23 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				dagql.Arg("handle").Doc("The opaque runtime handle minted by the spawn that created the agent."),
 				dagql.Arg("name").Doc("The agent's display name, as recorded by the spawn."),
 			),
+		// PROTOTYPE (proto-journal): the conversation as data plus state
+		// references, and its full recipe (to time a replay).
+		dagql.NodeFunc("__checkpoint", s.checkpoint).
+			View(AfterVersion("v1.0.0-0")).
+			DoNotCache("prototype: may mint re-materialized results").
+			Doc("(Prototype) The conversation as data plus references to its current state."),
+		dagql.NodeFunc("__recipe", func(ctx context.Context, self dagql.ObjectResult[*core.LLM], _ struct{}) (dagql.String, error) {
+			id, err := self.RecipeID(ctx)
+			if err != nil {
+				return "", err
+			}
+			enc, err := id.Encode()
+			return dagql.String(enc), err
+		}).
+			View(AfterVersion("v1.0.0-0")).
+			DoNotCache("prototype").
+			Doc("(Prototype) The conversation's encoded recipe ID."),
 		dagql.Func("hasPending", s.hasPending).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Report whether anything is queued to send to the model: an unsent prompt or unevaluated tool results. When true, another step will do work; when false, the turn is complete."),
@@ -385,6 +406,35 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	core.LLMMessageOriginKinds.Install(srv, AfterVersion("v1.0.0-0"))
 	dagql.MustInputSpec(core.LLMContentBlockInput{}).Install(srv, AfterVersion("v1.0.0-0"))
 	dagql.MustInputSpec(core.LLMMessageOriginInput{}).Install(srv, AfterVersion("v1.0.0-0"))
+}
+
+func (s *llmSchema) checkpoint(ctx context.Context, self dagql.ObjectResult[*core.LLM], args struct {
+	Rematerialize bool `default:"false"`
+}) (dagql.String, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return "", err
+	}
+	cp, err := self.Self().Checkpoint(ctx, srv, args.Rematerialize)
+	if err != nil {
+		return "", err
+	}
+	enc, err := core.EncodeLLMCheckpoint(cp)
+	return dagql.String(enc), err
+}
+
+func (s *llmSchema) llmFromCheckpoint(ctx context.Context, _ *core.Query, args struct {
+	Checkpoint string
+}) (*core.LLM, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cp, err := core.DecodeLLMCheckpoint(args.Checkpoint)
+	if err != nil {
+		return nil, fmt.Errorf("decode checkpoint: %w", err)
+	}
+	return core.LLMFromCheckpoint(ctx, srv, cp)
 }
 
 func (s *llmSchema) messageOrigin(_ context.Context, msg *core.LLMMessage, _ struct{}) (dagql.Nullable[*core.LLMMessageOrigin], error) {
