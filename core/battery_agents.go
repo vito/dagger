@@ -332,6 +332,8 @@ func BatteryAgentID(ctx context.Context, handle string) (*call.ID, error) {
 
 // RestoreBatteryAgents installs a complete dormant roster into a fresh session
 // in one publication. No Notify, Send, Resume, spawn or composition is replayed.
+// get is a synchronous private decoder; it must not publish partial values or
+// leave work using staged bindings running on return, including on error.
 func RestoreBatteryAgents(ctx context.Context, raw json.RawMessage, get func(context.Context, string) (dagql.ObjectResult[*LLM], error)) error {
 	var r batteryRoster
 	if err := json.Unmarshal(raw, &r); err != nil {

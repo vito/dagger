@@ -6,6 +6,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStageSessionResourcesClose(t *testing.T) {
+	ctx := t.Context()
+	c, err := NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	group := map[SessionResourceHandle]any{"a": 1}
+	stage, err := c.StageSessionResources(ctx, "s", "c", group)
+	require.NoError(t, err)
+	require.NoError(t, c.Close(ctx))
+	require.ErrorIs(t, stage.Commit(), ErrCacheClosed)
+	stage.Abort()
+	_, err = c.StageSessionResources(ctx, "s", "c", group)
+	require.ErrorIs(t, err, ErrCacheClosed)
+}
+
 func TestStageSessionResources(t *testing.T) {
 	ctx := t.Context()
 	c, err := NewCache(ctx, "", nil, nil)
@@ -61,6 +75,7 @@ func TestStageSessionResources(t *testing.T) {
 	pending, err := c.StageSessionResources(ctx, session, client, map[SessionResourceHandle]any{"still-initializing": true})
 	require.NoError(t, err)
 	require.NoError(t, c.ReleaseSession(ctx, session))
+	require.NoError(t, stage.Commit(), "a completed commit remains idempotent after release")
 	require.ErrorIs(t, pending.Commit(), ErrCacheSessionReleased)
 	pending.Abort()
 	_, err = lookup(session, "still-initializing")

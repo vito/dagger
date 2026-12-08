@@ -23,6 +23,10 @@ func (c *Cache) RequiredSessionResources(ctx context.Context, res AnyResult) ([]
 	if row == nil || row.id == 0 || c.resultsByID[row.id] != row {
 		return nil, errors.New("session resource requirements: result is not attached to this cache")
 	}
+	switch row.attachmentState() {
+	case resultAttachmentOpen, resultAttachmentFailed:
+		return nil, fmt.Errorf("session resource requirements: result %d dependencies not successfully attached", row.id)
+	}
 	if row.requiredSessionResources == nil {
 		return nil, nil
 	}
@@ -64,6 +68,11 @@ func (c *Cache) StageSessionResources(ctx context.Context, sessionID, clientID s
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	op, err := c.beginCacheOperation()
+	if err != nil {
+		return nil, err
+	}
+	defer op.finish(false)
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
 	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
@@ -105,14 +114,19 @@ func (s *SessionResourceStage) Commit() error {
 	c := st.cache
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
-	if c.sessionLifecycle(st.session).lifecycle.Load()&cacheSessionReleasedBit != 0 {
-		return ErrCacheSessionReleased
-	}
 	if st.bindings == nil {
 		if st.committed {
 			return nil
 		}
 		return errors.New("session resource stage aborted")
+	}
+	op, err := c.beginCacheOperation()
+	if err != nil {
+		return err
+	}
+	defer op.finish(false)
+	if c.sessionLifecycle(st.session).lifecycle.Load()&cacheSessionReleasedBit != 0 {
+		return ErrCacheSessionReleased
 	}
 	for _, b := range st.bindings {
 		b.staged = false
