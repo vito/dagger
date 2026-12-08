@@ -11,6 +11,12 @@ import (
 	"testing"
 )
 
+func TestBatteryFilesystemRejectsWhiteout(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".wh.user-data"), []byte("preserve me"), 0o644))
+	require.ErrorContains(t, checkBatteryTree(root), "reserved whiteout name")
+}
+
 func TestBatteryStandaloneDirectory(t *testing.T) {
 	source, dst := testutil.NewStore(t), testutil.NewStore(t)
 	actx, a, as := transferCache(t, source, filepath.Join(t.TempDir(), "a.db"), "a")

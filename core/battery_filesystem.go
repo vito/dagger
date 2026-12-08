@@ -69,30 +69,6 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 		if !ok {
 			return nil, fmt.Errorf("battery: missing directory path")
 		}
-		if ref != nil {
-			if err := v.Mount(ctx, d, func(root string) error {
-				return filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
-					if err != nil {
-						return err
-					}
-					if e.Type()&os.ModeSymlink != 0 {
-						target, err := os.Readlink(p)
-						if err != nil {
-							return err
-						}
-						rel, err := filepath.Rel(root, filepath.Clean(filepath.Join(filepath.Dir(p), target)))
-						if err != nil || filepath.IsAbs(target) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-							return fmt.Errorf("battery: nonportable symlink in directory")
-						}
-					} else if !e.IsDir() && !e.Type().IsRegular() {
-						return fmt.Errorf("battery: unsupported special file in directory")
-					}
-					return nil
-				})
-			}); err != nil {
-				return nil, err
-			}
-		}
 		platform = v.Platform
 		spec.Name = path.Base(selected)
 		if spec.Name == ".." {
@@ -167,8 +143,21 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 				return errors.New("battery: selected path is not the declared kind")
 			}
 			// CopyDirContents doesn't encode metadata for the mount root.
-			if spec.isRoot() && info.Mode() != os.ModeDir|0755 {
-				return errors.New("battery: nonportable snapshot root mode")
+			if spec.isRoot() {
+				want, err := readSnapshotRootInfo(dst)
+				if err != nil {
+					return err
+				}
+				got, err := readSnapshotRootInfo(p)
+				if err != nil {
+					return err
+				}
+				if got.mode != want.mode || got.uid != want.uid || got.gid != want.gid || len(got.xattrs) != 0 || len(want.xattrs) != 0 {
+					return errors.New("battery: nonportable snapshot root metadata")
+				}
+			}
+			if err := checkBatteryTree(p); err != nil {
+				return err
 			}
 			return fscopy.Copy(ctx, root, selected, dst, "/"+spec.Name, fscopy.WithCopyInfo(fscopy.CopyInfo{FollowLinks: true, CopyDirContents: spec.Name == "/" || spec.Name == "."}))
 		}, mountRefAsReadOnly)
@@ -220,6 +209,32 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 	}
 	w.required[spec.Bundle] = true
 	return freezePayload(ctx, w, &spec)
+}
+
+// Walk the selected entry only after its ancestors have been checked. OCI
+// layers reserve whiteout names: a file with one cannot round-trip as data.
+func checkBatteryTree(root string) error {
+	return filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(e.Name(), ".wh.") {
+			return errors.New("battery: reserved whiteout name")
+		}
+		if e.Type()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(root, filepath.Clean(filepath.Join(filepath.Dir(p), target)))
+			if err != nil || filepath.IsAbs(target) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return errors.New("battery: nonportable symlink in directory")
+			}
+		} else if !e.IsDir() && !e.Type().IsRegular() {
+			return errors.New("battery: unsupported special file in directory")
+		}
+		return nil
+	})
 }
 
 // Adapt the checkpoint store's verified reader to the ImportChain interface.
