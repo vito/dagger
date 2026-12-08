@@ -1,0 +1,157 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/agentcheckpoint"
+	"github.com/opencontainers/go-digest"
+)
+
+// OpenBatteryStore installs the same checkpoint-format verifier at the local
+// writer, reader, and trusted transfer client. A generic opaque store cannot
+// attest that the inputs of this particular format have been included.
+func OpenBatteryStore(baseDir string) (*agentcheckpoint.Store, error) {
+	s, err := agentcheckpoint.Open(baseDir)
+	if err != nil {
+		return nil, err
+	}
+	return s.WithVerifier(verifyBatteryManifest), nil
+}
+
+func readBatteryBlob(ctx context.Context, blobs agentcheckpoint.BlobReader, d digest.Digest) ([]byte, error) {
+	blob, err := blobs.OpenBlob(ctx, d)
+	if err != nil {
+		return nil, err
+	}
+	b, err := io.ReadAll(io.LimitReader(blob, maxBatteryGraphBytes+1))
+	if err := errors.Join(err, blob.Close()); err != nil {
+		return nil, err
+	}
+	if len(b) > maxBatteryGraphBytes {
+		return nil, fmt.Errorf("battery: oversized bundle")
+	}
+	return b, nil
+}
+
+// Follow only the operands of the authorized format. In particular neither
+// the revision's pin list nor arbitrary strings in frozen object JSON name
+// inputs to fetch. OpenBlob is revision-scoped and verifies the bytes even
+// when the destination engine already holds the corresponding snapshot.
+func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentcheckpoint.BlobReader) error {
+	var image batteryImage
+	if err := decodeSnapshotJSON(manifest, &image); err != nil {
+		return err
+	}
+	if image.Version != 2 {
+		return fmt.Errorf("unsupported battery manifest version %d", image.Version)
+	}
+	wire, err := readBatteryBlob(ctx, blobs, image.Graph)
+	if err != nil {
+		return err
+	}
+	var graph dagql.ValueBundle
+	if err := decodeSnapshotJSON(wire, &graph); err != nil {
+		return err
+	}
+	if err := dagql.CheckMaterializedGraph(graph, snapshotPolicy); err != nil {
+		return err
+	}
+
+	// The dagql check proves that *all* rows form the exact transitive
+	// closure of the single root's codec-declared references. Check logical
+	// operand types before opening any filesystem bundle in that closure.
+	states := make([]snapshotPayload, len(graph.Values)+1)
+	root := uint64(graph.Roots[0].Ordinal)
+	for i, row := range graph.Values {
+		env := row.Record.Envelope
+		state, peers, err := snapshotStates[env.TypeName](env.ObjectJSON)
+		if err != nil {
+			return err
+		}
+		if uint64(i+1) == root {
+			roster, ok := state.(*batteryRoster)
+			if !ok || len(peers) != 0 {
+				return fmt.Errorf("checkpoint graph must root at a roster")
+			}
+			if err := roster.validate(); err != nil {
+				return err
+			}
+		}
+		if p, ok := state.(*batteryDangObject); ok && (p.Module == nil || batteryDangLayouts[p.Module.Name][p.Type] == nil) {
+			return fmt.Errorf("unknown checkpoint tool class %q", p.Type)
+		}
+		states[i+1] = state
+	}
+	for _, p := range states[1:] {
+		if x, ok := p.(hasSnapshotEdges); ok {
+			err := x.snapshotEdges(func(e *snapshotEdge, want string) error {
+				if e.Row == 0 || e.Row >= uint64(len(states)) || want == "" || snapshotLogicalType(states[e.Row]) != want {
+					return fmt.Errorf("invalid %s operand for %s", want, p.snapshotName())
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+	}
+	for _, a := range states[root].(*batteryRoster).Agents {
+		conversation, ok := states[a.Conversation.Row].(*batteryConversation)
+		if !ok || conversation.Owner != a.Handle {
+			return fmt.Errorf("checkpoint conversation owner mismatch")
+		}
+	}
+	for _, p := range states[1:] {
+		if fs, ok := p.(*batteryFilesystem); ok {
+			if err := verifyBatteryFilesystem(ctx, blobs, fs); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func verifyBatteryFilesystem(ctx context.Context, blobs agentcheckpoint.BlobReader, fs *batteryFilesystem) error {
+	wire, err := readBatteryBlob(ctx, blobs, fs.Bundle)
+	if err != nil {
+		return err
+	}
+	var b dagql.ValueBundle
+	if err := decodeSnapshotJSON(wire, &b); err != nil {
+		return err
+	}
+	if err := fs.checkBundle(b); err != nil {
+		return err
+	}
+	out, err := dagql.CheckSnapshotValue(b)
+	if err != nil {
+		return err
+	}
+	if out.Value.Platform == nil {
+		return errors.New("battery: missing filesystem platform")
+	}
+	for _, layer := range out.Chain.Layers {
+		d := layer.Descriptor
+		f, err := blobs.OpenBlob(ctx, d.Digest)
+		if err != nil {
+			return err
+		}
+		// The scoped reader already hashed this immutable file and rewound it.
+		s, ok := f.(io.Seeker)
+		if !ok {
+			return errors.Join(errors.New("battery: layer is not seekable"), f.Close())
+		}
+		n, err := s.Seek(0, io.SeekEnd)
+		if err := errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		if n != d.Size {
+			return fmt.Errorf("battery: layer size mismatch for %s", d.Digest)
+		}
+	}
+	return nil
+}

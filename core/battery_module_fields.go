@@ -102,17 +102,17 @@ func (p *batteryDangObject) snapshotPeerHandles() []string {
 	}
 }
 
-func (d *batteryDangModule) snapshotEdges(visit func(*snapshotEdge) error) error {
+func (d *batteryDangModule) snapshotEdges(visit snapshotEdgeVisitor) error {
 	if d == nil || d.Manifest.Empty() || d.Program.Empty() {
 		return fmt.Errorf("missing pinned module files")
 	}
-	if err := visit(&d.Manifest); err != nil {
+	if err := visit(&d.Manifest, "File"); err != nil {
 		return err
 	}
-	return visit(&d.Program)
+	return visit(&d.Program, "File")
 }
 
-func (p *batteryDangObject) snapshotEdges(visit func(*snapshotEdge) error) error {
+func (p *batteryDangObject) snapshotEdges(visit snapshotEdgeVisitor) error {
 	if err := p.Module.snapshotEdges(visit); err != nil {
 		return err
 	}
@@ -122,12 +122,12 @@ func (p *batteryDangObject) snapshotEdges(visit func(*snapshotEdge) error) error
 			if e == nil || e.Empty() {
 				return fmt.Errorf("missing edge for saved workspace %q", k)
 			}
-			if err := visit(e); err != nil {
+			if err := visit(e, "Workspace"); err != nil {
 				return err
 			}
 		}
 		if !ws.Origin.Empty() {
-			return visit(&ws.Origin)
+			return visit(&ws.Origin, "Workspace")
 		}
 	}
 	return nil

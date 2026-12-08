@@ -97,6 +97,14 @@ func validateMaterializedGraph(b ValueBundle, approve MaterializedGraphPolicy) (
 	return bundleClosure(b, rows, nil)
 }
 
+// CheckMaterializedGraph validates a bundle's standalone root closure using
+// the same typed reference visitors and structural checks as import. It does
+// not decode or publish any results.
+func CheckMaterializedGraph(bundle ValueBundle, approve MaterializedGraphPolicy) error {
+	_, err := validateMaterializedGraph(bundle, approve)
+	return err
+}
+
 // graphExportIDs checks object references by pointer, not just local number:
 // numbers from two caches may coincide. Pre-encoded references reported by a
 // visitor additionally have to be owned edges of the row naming them.

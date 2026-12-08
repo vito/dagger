@@ -31,13 +31,16 @@ type batteryWorkspace struct {
 
 func (*batteryWorkspace) snapshotName() string { return "FrozenWorkspace" }
 
-func (p *batteryWorkspace) snapshotEdges(visit func(*snapshotEdge) error) error {
+func (p *batteryWorkspace) snapshotEdges(visit snapshotEdgeVisitor) error {
 	if p.Git.Empty() == p.Directory.Empty() {
 		return fmt.Errorf("checkpoint workspace requires exactly one base")
 	}
-	for _, edge := range []*snapshotEdge{&p.Git, &p.Directory, &p.Changes} {
-		if !edge.Empty() {
-			if err := visit(edge); err != nil {
+	for _, slot := range []struct {
+		edge *snapshotEdge
+		want string
+	}{{&p.Git, "GitRef"}, {&p.Directory, "Directory"}, {&p.Changes, "Changeset"}} {
+		if !slot.edge.Empty() {
+			if err := visit(slot.edge, slot.want); err != nil {
 				return err
 			}
 		}

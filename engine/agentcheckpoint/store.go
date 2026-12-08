@@ -30,7 +30,48 @@ var (
 	validName        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 )
 
-type Store struct{ base string }
+// BlobReader is all a decoder needs from the immutable store.
+type BlobReader interface {
+	OpenBlob(context.Context, digest.Digest) (io.ReadCloser, error)
+}
+
+// VerifyManifest opens every blob required by the manifest's trusted format.
+// The reader checks membership before touching disk and hashes the same file
+// it returns. The store also checks that no declared blobs went unopened.
+// The verifier must make reads synchronously and must not retain the reader.
+type VerifyManifest func(context.Context, []byte, BlobReader) error
+
+type Store struct {
+	base   string
+	verify VerifyManifest
+}
+
+// WithVerifier returns a store whose Commit and Load enforce the given format.
+func (s *Store) WithVerifier(verify VerifyManifest) *Store {
+	return &Store{base: s.base, verify: verify}
+}
+
+type scopedBlobs struct {
+	store   *Store
+	allowed map[digest.Digest]bool
+}
+
+func (r scopedBlobs) OpenBlob(ctx context.Context, d digest.Digest) (io.ReadCloser, error) {
+	if _, ok := r.allowed[d]; !ok {
+		return nil, fmt.Errorf("%w: blob %s not in receipt", ErrCorrupt, d)
+	}
+	return r.store.OpenBlob(ctx, d)
+}
+
+type verifyingBlobs struct{ scopedBlobs }
+
+func (r verifyingBlobs) OpenBlob(ctx context.Context, d digest.Digest) (io.ReadCloser, error) {
+	f, err := r.scopedBlobs.OpenBlob(ctx, d)
+	if err == nil {
+		r.allowed[d] = true
+	}
+	return f, err
+}
 
 // Open creates a 0700 store under an existing trusted parent. An existing
 // store must already be private. The filesystem must support hard links,
@@ -63,7 +104,7 @@ func Open(baseDir string) (*Store, error) {
 	if err := syncDir(filepath.Dir(base)); err != nil {
 		return nil, err
 	}
-	return &Store{base}, nil
+	return &Store{base: base}, nil
 }
 
 func syncDir(path string) error {
@@ -187,15 +228,35 @@ type revision struct {
 	Manifest []byte          `json:"manifest"`
 }
 
-func (s *Store) verifyRequired(ctx context.Context, required []digest.Digest) error {
+func (s *Store) verifyRequired(ctx context.Context, manifest []byte, required []digest.Digest) (BlobReader, error) {
+	r := scopedBlobs{s, make(map[digest.Digest]bool, len(required))}
 	for _, d := range required {
-		f, err := s.OpenBlob(ctx, d)
-		if err != nil {
-			return fmt.Errorf("required blob: %w", err)
+		if !validDigest(d) {
+			return nil, fmt.Errorf("%w: invalid required digest", ErrCorrupt)
 		}
-		f.Close()
+		r.allowed[d] = false
 	}
-	return nil
+	if s.verify != nil {
+		if err := s.verify(ctx, manifest, verifyingBlobs{r}); err != nil {
+			return nil, err
+		}
+		for d, seen := range r.allowed {
+			if !seen {
+				return nil, fmt.Errorf("%w: unreferenced required blob %s", ErrCorrupt, d)
+			}
+		}
+	} else {
+		for _, d := range required {
+			f, err := r.OpenBlob(ctx, d)
+			if err != nil {
+				return nil, fmt.Errorf("required blob: %w", err)
+			}
+			if err := f.Close(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return r, nil
 }
 
 // Commit replaces a named head iff its revision is expectedPrevious (empty
@@ -231,7 +292,7 @@ func (s *Store) commit(ctx context.Context, name string, expected digest.Digest,
 	required = slices.Clone(required)
 	slices.Sort(required)
 	required = slices.Compact(required)
-	if err := s.verifyRequired(ctx, required); err != nil {
+	if _, err := s.verifyRequired(ctx, manifest, required); err != nil {
 		return "", err
 	}
 	// PutBlob may have linked a verified blob and not yet synced its directory.
@@ -271,6 +332,25 @@ func (s *Store) commit(ctx context.Context, name string, expected digest.Digest,
 // Load verifies the current immutable revision and its required blobs before
 // returning the manifest. Only an absent head returns os.ErrNotExist.
 func (s *Store) Load(ctx context.Context, name string) (digest.Digest, []byte, error) {
+	id, manifest, _, err := s.LoadScoped(ctx, name)
+	return id, manifest, err
+}
+
+// LoadScoped returns a reader limited to this exact revision even if the
+// named head moves. Decoders must not use the ambient Store to open inputs.
+func (s *Store) LoadScoped(ctx context.Context, name string) (digest.Digest, []byte, BlobReader, error) {
+	id, rev, err := s.loadRevision(ctx, name)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	r, err := s.verifyRequired(ctx, rev.Manifest, rev.Required)
+	if err != nil {
+		return "", nil, nil, loadError(err)
+	}
+	return id, rev.Manifest, r, nil
+}
+
+func (s *Store) loadRevision(ctx context.Context, name string) (digest.Digest, *revision, error) {
 	if !validName.MatchString(name) {
 		return "", nil, errors.New("invalid checkpoint name")
 	}
@@ -311,10 +391,7 @@ func (s *Store) Load(ctx context.Context, name string) (digest.Digest, []byte, e
 	if err := dec.Decode(new(any)); err != io.EOF || rev.Version != 1 || rev.Name != name || (rev.Previous != "" && !validDigest(rev.Previous)) {
 		return "", nil, fmt.Errorf("%w: invalid revision metadata", ErrCorrupt)
 	}
-	if err := s.verifyRequired(ctx, rev.Required); err != nil {
-		return "", nil, loadError(err)
-	}
-	return d, rev.Manifest, nil
+	return d, &rev, nil
 }
 
 func loadError(err error) error {

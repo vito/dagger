@@ -26,11 +26,11 @@ type batteryGitRef struct {
 
 func (*batteryGitRef) snapshotName() string { return "FrozenGitRef" }
 
-func (p *batteryGitRef) snapshotEdges(visit func(*snapshotEdge) error) error {
+func (p *batteryGitRef) snapshotEdges(visit snapshotEdgeVisitor) error {
 	if p.Pack.Empty() {
 		return fmt.Errorf("missing Git history pack")
 	}
-	return visit(&p.Pack)
+	return visit(&p.Pack, "File")
 }
 
 func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitRef]) (dagql.AnyObjectResult, error) {

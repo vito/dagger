@@ -23,7 +23,7 @@ type BatteryWriter struct {
 	visiting    map[uint64]bool
 }
 type BatteryReader struct {
-	store *agentcheckpoint.Store
+	store agentcheckpoint.BlobReader
 	srv   *dagql.Server
 	seen  map[uint64]dagql.AnyObjectResult
 }

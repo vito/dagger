@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -43,7 +42,7 @@ func batteryStore(ctx context.Context, q *Query) (*agentcheckpoint.Store, error)
 	if !filepath.IsAbs(p) || p == "/" {
 		return nil, fmt.Errorf("battery: disabled; isolated engine volume required")
 	}
-	return agentcheckpoint.Open(filepath.Join(p, "checkpoints"))
+	return OpenBatteryStore(filepath.Join(p, "checkpoints"))
 }
 func frozenSchema(ctx context.Context, q *Query) (*dagql.Server, error) {
 	s, err := dagql.NewServer(ctx, q)
@@ -118,7 +117,7 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	rev, data, err := store.Load(ctx, name)
+	rev, data, blobs, err := store.LoadScoped(ctx, name)
 	if err != nil {
 		return "", err
 	}
@@ -129,17 +128,9 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if img.Version != 2 || img.Graph.Validate() != nil {
 		return "", fmt.Errorf("battery: invalid snapshot manifest version/digest")
 	}
-	blob, err := store.OpenBlob(ctx, img.Graph)
+	wire, err := readBatteryBlob(ctx, blobs, img.Graph)
 	if err != nil {
 		return "", err
-	}
-	wire, err := io.ReadAll(io.LimitReader(blob, maxBatteryGraphBytes+1))
-	err = errors.Join(err, blob.Close())
-	if err != nil {
-		return "", err
-	}
-	if len(wire) > maxBatteryGraphBytes {
-		return "", fmt.Errorf("checkpoint graph too large")
 	}
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {
@@ -167,7 +158,7 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if !ok || root.State == nil || len(root.Peers) != 0 {
 		return "", fmt.Errorf("checkpoint graph must root at a roster")
 	}
-	r := &BatteryReader{srv: srv, store: store, seen: map[uint64]dagql.AnyObjectResult{}}
+	r := &BatteryReader{srv: srv, store: blobs, seen: map[uint64]dagql.AnyObjectResult{}}
 	err = RestoreBatteryAgents(ctx, root.State, func(ctx context.Context, e snapshotEdge) (dagql.ObjectResult[*LLM], error) {
 		return thawEdge[*LLM](ctx, r, e)
 	})
@@ -336,6 +327,14 @@ func (r *BatteryReader) valueOfType(ctx context.Context, e snapshotEdge, want st
 		return nil, fmt.Errorf("invalid checkpoint edge to %s", want)
 	}
 	p, _ := v.projected()
+	got := snapshotLogicalType(p)
+	if want == "" || got != want {
+		return nil, fmt.Errorf("checkpoint edge expects %q, got %q", want, got)
+	}
+	return r.value(ctx, e)
+}
+
+func snapshotLogicalType(p snapshotPayload) string {
 	var got string
 	switch s := p.(type) {
 	case *batteryConversation:
@@ -353,10 +352,7 @@ func (r *BatteryReader) valueOfType(ctx context.Context, e snapshotEdge, want st
 	case *batteryChangeset:
 		got = "Changeset"
 	}
-	if want == "" || got != want {
-		return nil, fmt.Errorf("checkpoint edge expects %q, got %q", want, got)
-	}
-	return r.value(ctx, e)
+	return got
 }
 func thawEdge[T dagql.Typed](ctx context.Context, r *BatteryReader, e snapshotEdge) (out dagql.ObjectResult[T], err error) {
 	var want T
@@ -371,9 +367,9 @@ func thawEdge[T dagql.Typed](ctx context.Context, r *BatteryReader, e snapshotEd
 	return out, nil
 }
 func (*batteryRoster) snapshotName() string { return "FrozenRoster" }
-func (p *batteryRoster) snapshotEdges(visit func(*snapshotEdge) error) error {
+func (p *batteryRoster) snapshotEdges(visit snapshotEdgeVisitor) error {
 	for i := range p.Agents {
-		if err := visit(&p.Agents[i].Conversation); err != nil {
+		if err := visit(&p.Agents[i].Conversation, "LLM"); err != nil {
 			return err
 		}
 	}

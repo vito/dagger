@@ -61,7 +61,7 @@ func TestBatteryExpertiseExactRole(t *testing.T) {
 func TestBatteryExpertiseProjectedDependencies(t *testing.T) {
 	p := batteryExpertise{Module: &batteryDangModule{Manifest: snapshotEdge{Row: 3}, Program: snapshotEdge{Row: 7}}, URI: "dag://staff/worker", ContextWorkspace: snapshotEdge{Row: 5}, Receiver: snapshotEdge{Row: 11}}
 	var visited []uint64
-	err := p.snapshotEdges(func(e *snapshotEdge) error {
+	err := p.snapshotEdges(func(e *snapshotEdge, _ string) error {
 		visited = append(visited, e.Row)
 		e.Row += 100
 		return nil

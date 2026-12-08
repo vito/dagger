@@ -258,7 +258,7 @@ func checkBatteryTree(root string) error {
 // Adapt the checkpoint store's verified reader to the ImportChain interface.
 // In particular there is no fallback to a URL, image pull or producer recipe.
 type batteryProvider struct {
-	store *agentcheckpoint.Store
+	store agentcheckpoint.BlobReader
 	sizes map[digest.Digest]int64
 }
 
@@ -313,16 +313,9 @@ func (r *BatteryReader) filesystem(ctx context.Context, f *batteryFilesystem) (d
 	if err != nil {
 		return nil, err
 	}
-	blob, err := r.store.OpenBlob(ctx, f.Bundle)
+	wire, err := readBatteryBlob(ctx, r.store, f.Bundle)
 	if err != nil {
 		return nil, err
-	}
-	wire, err := io.ReadAll(io.LimitReader(blob, maxBatteryGraphBytes+1))
-	if err = errors.Join(err, blob.Close()); err != nil {
-		return nil, err
-	}
-	if len(wire) > maxBatteryGraphBytes {
-		return nil, errors.New("battery: oversized filesystem bundle")
 	}
 	var b dagql.ValueBundle
 	if err := json.Unmarshal(wire, &b); err != nil {

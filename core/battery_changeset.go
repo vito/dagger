@@ -16,14 +16,14 @@ type batteryChangeset struct {
 
 func (*batteryChangeset) snapshotName() string { return "FrozenChangeset" }
 
-func (p *batteryChangeset) snapshotEdges(visit func(*snapshotEdge) error) error {
+func (p *batteryChangeset) snapshotEdges(visit snapshotEdgeVisitor) error {
 	if p.Before.Empty() || p.After.Empty() {
 		return fmt.Errorf("checkpoint changeset requires before and after directories")
 	}
-	if err := visit(&p.Before); err != nil {
+	if err := visit(&p.Before, "Directory"); err != nil {
 		return err
 	}
-	return visit(&p.After)
+	return visit(&p.After, "Directory")
 }
 
 func (w *BatteryWriter) changeset(ctx context.Context, ch dagql.ObjectResult[*Changeset]) (dagql.AnyObjectResult, error) {

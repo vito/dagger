@@ -109,6 +109,12 @@ func ImportSnapshotValue(ctx context.Context, wire []byte, expected digest.Diges
 	return *out.Value, ref, nil
 }
 
+// CheckSnapshotValue validates a standalone snapshot bundle without mounting
+// or importing it. Only the validated output names its required layer bytes.
+func CheckSnapshotValue(bundle ValueBundle) (TransferredOutput, error) {
+	return standaloneSnapshot(bundle)
+}
+
 // standaloneSnapshot recognizes only the direct, self-contained subset
 // written above. Normal cache reuse accepts offers, recipe dependencies and
 // held rows; none is evidence of an independently materialized value.

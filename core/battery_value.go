@@ -23,13 +23,17 @@ type snapshotEdge struct {
 func (e snapshotEdge) Empty() bool { return e.Row == 0 && e.value == nil }
 
 type snapshotPayload interface{ snapshotName() string }
+
+// The expected logical type belongs to the operand slot, not its target.
+type snapshotEdgeVisitor func(*snapshotEdge, string) error
+
 type hasSnapshotEdges interface {
-	snapshotEdges(func(*snapshotEdge) error) error
+	snapshotEdges(snapshotEdgeVisitor) error
 }
 
 func walkSnapshotEdges(p snapshotPayload, visit func(*snapshotEdge) error) error {
 	if v, ok := p.(hasSnapshotEdges); ok {
-		return v.snapshotEdges(visit)
+		return v.snapshotEdges(func(e *snapshotEdge, _ string) error { return visit(e) })
 	}
 	return nil
 }
@@ -162,12 +166,18 @@ func (*frozen[P]) VisitPersistedReferences(v dagql.PersistedPayloadVisit, visit 
 }
 
 var snapshotClasses = map[string]func(*dagql.Server){}
+var snapshotStates = map[string]func(json.RawMessage) (snapshotPayload, []string, error){}
 
 func registerFrozen[P snapshotPayload]() {
 	var v *frozen[P]
 	name := v.Type().Name()
 	dagql.RegisterPersistedObjectFamily(dagql.PersistedObjectFamily{Name: "core.checkpoint." + name, Typed: v, Visitor: v})
 	snapshotClasses[name] = func(s *dagql.Server) { s.InstallObject(dagql.NewClass[*frozen[P]](s)) }
+	snapshotStates[name] = func(raw json.RawMessage) (snapshotPayload, []string, error) {
+		var f frozen[P]
+		err := decodeSnapshotJSON(raw, &f)
+		return f.State, f.Peers, err
+	}
 }
 func snapshotPolicy(typeName, family string, _ json.RawMessage) error {
 	if _, ok := snapshotClasses[typeName]; !ok || family != "core.checkpoint."+typeName {

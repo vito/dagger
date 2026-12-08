@@ -176,22 +176,24 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 }
 
 func (*batteryConversation) snapshotName() string { return "FrozenConversation" }
-func (p *batteryConversation) snapshotEdges(visit func(*snapshotEdge) error) error {
-	if err := visit(&p.Workspace); err != nil {
-		return err
+func (p *batteryConversation) snapshotEdges(visit snapshotEdgeVisitor) error {
+	if !p.Workspace.Empty() {
+		if err := visit(&p.Workspace, "Workspace"); err != nil {
+			return err
+		}
 	}
 	for i := range p.Tools {
-		if err := visit(&p.Tools[i].Value); err != nil {
+		if err := visit(&p.Tools[i].Value, p.Tools[i].Type); err != nil {
 			return err
 		}
 	}
 	for i := range p.Skills {
-		if err := visit(&p.Skills[i].Value); err != nil {
+		if err := visit(&p.Skills[i].Value, "Directory"); err != nil {
 			return err
 		}
 	}
 	for i := range p.Expertise {
-		if err := visit(&p.Expertise[i]); err != nil {
+		if err := visit(&p.Expertise[i], "Expertise"); err != nil {
 			return err
 		}
 	}

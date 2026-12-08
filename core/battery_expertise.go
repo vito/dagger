@@ -7,6 +7,7 @@ import (
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/dagql"
+	"github.com/iancoleman/strcase"
 )
 
 // No recipe, pattern, absolute address or workspace configuration is a source
@@ -40,13 +41,19 @@ type batteryExpertise struct {
 
 func (*batteryExpertise) snapshotName() string { return "FrozenExpertise" }
 
-func (p *batteryExpertise) snapshotEdges(visit func(*snapshotEdge) error) error {
+func (p *batteryExpertise) snapshotEdges(visit snapshotEdgeVisitor) error {
 	if err := p.Module.snapshotEdges(visit); err != nil {
 		return err
 	}
-	for _, edge := range []*snapshotEdge{&p.Workspace, &p.ContextWorkspace, &p.Receiver} {
-		if !edge.Empty() {
-			if err := visit(edge); err != nil {
+	if !p.Workspace.Empty() && !p.ContextWorkspace.Empty() {
+		return fmt.Errorf("ambiguous expertise workspace")
+	}
+	for _, slot := range []struct {
+		edge *snapshotEdge
+		want string
+	}{{&p.Workspace, "Workspace"}, {&p.ContextWorkspace, "Workspace"}, {&p.Receiver, strcase.ToCamel(p.Module.Name)}} {
+		if !slot.edge.Empty() {
+			if err := visit(slot.edge, slot.want); err != nil {
 				return err
 			}
 		}
