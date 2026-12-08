@@ -1,12 +1,16 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/plugins/content/local"
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
@@ -14,6 +18,12 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
+
+func putSnapshotTestBlob(blobs content.Ingester) func(context.Context, oci.Descriptor, io.Reader) error {
+	return func(ctx context.Context, desc oci.Descriptor, r io.Reader) error {
+		return content.WriteBlob(ctx, blobs, desc.Digest.String(), r, desc)
+	}
+}
 
 func TestStandaloneSnapshotValue(t *testing.T) {
 	root := t.TempDir()
@@ -33,7 +43,7 @@ func TestStandaloneSnapshotValue(t *testing.T) {
 		prior, err := ref.ExportChain(ctx, config.RefConfig{Compression: compression.New(compression.Gzip)})
 		require.NoError(t, err)
 		require.NoError(t, prior.Release(ctx))
-		b, err := cache.ExportSnapshotValue(ctx, dir, dagql.PersistedPartAddress{Part: "snapshot"}, config.RefConfig{}, blobs)
+		b, err := cache.ExportSnapshotValue(ctx, dir, dagql.PersistedPartAddress{Part: "snapshot"}, config.RefConfig{}, putSnapshotTestBlob(blobs))
 		require.NoError(t, err)
 		wire, err = json.Marshal(b)
 		require.NoError(t, err)
@@ -118,7 +128,7 @@ func TestStandaloneSnapshotValueScratch(t *testing.T) {
 	require.NoError(t, cache.Evaluate(ctx, dir))
 	blobs, err := local.NewStore(t.TempDir())
 	require.NoError(t, err)
-	b, err := cache.ExportSnapshotValue(ctx, dir, dagql.PersistedPartAddress{Part: "snapshot"}, config.RefConfig{}, blobs)
+	b, err := cache.ExportSnapshotValue(ctx, dir, dagql.PersistedPartAddress{Part: "snapshot"}, config.RefConfig{}, putSnapshotTestBlob(blobs))
 	require.NoError(t, err)
 	require.Empty(t, b.Outputs[0].Chain.Layers)
 	wire, err := json.Marshal(b)
