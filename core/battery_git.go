@@ -33,7 +33,7 @@ func (p *batteryGitRef) snapshotEdges(visit snapshotEdgeVisitor) error {
 	return visit(&p.Pack, "File")
 }
 
-func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitRef]) (dagql.AnyObjectResult, error) {
+func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitRef]) (_ dagql.AnyObjectResult, rerr error) {
 	ref := obj.Self()
 	if ref == nil || ref.Ref == nil || !IsFullGitSHA(ref.Ref.SHA) || ref.Repo.Self() == nil {
 		return nil, fmt.Errorf("checkpoint requires a pinned Git ref")
@@ -88,19 +88,21 @@ func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitR
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint Git history: %w", err)
 	}
+	defer func() { rerr = errors.Join(rerr, snap.Release(context.WithoutCancel(ctx))) }()
 	f := &File{Platform: q.Platform(), File: new(LazyAccessor[string, *File]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *File])}
 	f.SetPath("/history.pack")
 	f.SetSnapshot(snap)
-	file, err := batteryAttach(ctx, w.srv, f)
-	if err != nil {
-		// The synthetic frame is private and never published on failure.
-		// ImmutableRef.Release is idempotent if cache teardown won a race.
-		return nil, errors.Join(err, f.OnRelease(context.WithoutCancel(ctx)))
-	}
-	pack, err := w.edge(ctx, file)
+	// This local file has no session authority and must not acquire a session
+	// owner just to project it. Only its frozen value is an edge of the graph.
+	leaf, err := w.freezeFilesystem(context.WithValue(ctx, snapshotPeersKey{}, []string(nil)), f)
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint Git pack file: %w", err)
 	}
+	id, err := leaf.ID()
+	if err != nil {
+		return nil, err
+	}
+	pack := snapshotEdge{Row: id.EngineResultID(), value: leaf}
 	return freezePayload(ctx, w, &batteryGitRef{SHA: ref.Ref.SHA, Pack: pack, DiscardGitDir: ref.Repo.Self().DiscardGitDir})
 }
 

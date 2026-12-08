@@ -1,15 +1,135 @@
 package core
 
 import (
-	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/engine/agentcheckpoint"
-	"github.com/dagger/dagger/engine/snapshots/testutil"
-	"github.com/opencontainers/go-digest"
-	"github.com/stretchr/testify/require"
+	"bytes"
+	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/agentcheckpoint"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/engine/snapshots/testutil"
+	"github.com/dagger/dagger/util/gitutil"
+	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/require"
 )
+
+// Observe the actual immutable handles returned to the saver. Holding the Go
+// interface here doesn't retain its underlying ref after Release.
+type batteryExportRefTracker struct {
+	bkcache.SnapshotManager
+	committed []bkcache.ImmutableRef
+}
+
+type batteryExportMutable struct {
+	bkcache.MutableRef
+	tracker *batteryExportRefTracker
+}
+
+func (s *batteryExportRefTracker) New(ctx context.Context, parent bkcache.ImmutableRef, opts ...bkcache.RefOption) (bkcache.MutableRef, error) {
+	ref, err := s.SnapshotManager.New(ctx, parent, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return &batteryExportMutable{ref, s}, nil
+}
+
+func (r *batteryExportMutable) Commit(ctx context.Context) (bkcache.ImmutableRef, error) {
+	ref, err := r.MutableRef.Commit(ctx)
+	if err == nil {
+		r.tracker.committed = append(r.tracker.committed, ref)
+	}
+	return ref, err
+}
+
+// Count only the caller's real synthetic Directory/File rows. Thaws also
+// create such rows: sample deltas within the save-only interval.
+func batteryExportSessionRows(t testing.TB, c *dagql.Cache, session string) int {
+	t.Helper()
+	var buf bytes.Buffer
+	require.NoError(t, c.WriteDebugCacheSnapshot(&buf))
+	var debug dagql.CacheDebugSnapshot
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &debug))
+	var owned []uint64
+	for _, s := range debug.SessionResults {
+		if s.SessionID == session {
+			owned = s.SharedResultIDs
+		}
+	}
+	n := 0
+	for _, row := range debug.Results {
+		if row.ResultCall != nil && row.ResultCall.SyntheticOp == "batteryState" && (row.TypeName == "Directory" || row.TypeName == "File") && slices.Contains(owned, row.SharedResultID) {
+			n++
+		}
+	}
+	return n
+}
+
+type batteryExportTestServer struct{ *cacheVolumeTestQueryServer }
+
+func (*batteryExportTestServer) Platform() Platform {
+	return Platform{OS: "linux", Architecture: "amd64"}
+}
+
+func TestBatteryGitExportLifetime(t *testing.T) {
+	source := testutil.NewStore(t)
+	ctx, cache, srv := transferCache(t, source, "", "save")
+	var sha string
+	base, _ := source.BuildWith(t, nil, func(root string) {
+		gitBundleTestRun(t, root, "init", "--quiet", "--template=")
+		gitBundleTestRun(t, root, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "initial")
+		sha = gitBundleTestRun(t, root, "rev-parse", "HEAD")
+	})
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRepository]{}))
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRef]{}))
+	dir, err := batteryAttach(ctx, srv, partTestDirectory(base, "/"))
+	require.NoError(t, err)
+	backend := &LocalGitRepository{Directory: dir}
+	pinned := &gitutil.Ref{SHA: sha}
+	repo, err := batteryAttach(ctx, srv, &GitRepository{Backend: backend, Remote: &gitutil.Remote{Head: pinned}})
+	require.NoError(t, err)
+	obj, err := batteryAttach(ctx, srv, &GitRef{Repo: repo, Ref: pinned, Backend: &LocalGitRef{Ref: pinned, repo: backend}})
+	require.NoError(t, err)
+	q, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	tracker := &batteryExportRefTracker{SnapshotManager: source.Manager}
+	q.Server = &batteryExportTestServer{&cacheVolumeTestQueryServer{mockServer: &mockServer{}, cacheManager: tracker}}
+	graph, err := dagql.NewCache(ctx, "", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, graph.Close(context.Background())) })
+	frozen, err := frozenSchema(dagql.ContextWithCache(ctx, graph), q)
+	require.NoError(t, err)
+	checkpointDir := filepath.Join(t.TempDir(), "checkpoints")
+	store, err := agentcheckpoint.Open(checkpointDir)
+	require.NoError(t, err)
+	w := &BatteryWriter{srv: srv, frozen: frozen, graphCache: graph, store: store, required: map[digest.Digest]bool{}}
+	// One positive control: the source directory is still session-owned.
+	before := batteryExportSessionRows(t, cache, "save")
+	require.Equal(t, 1, before)
+	for _, fail := range []bool{false, true} {
+		tracker.committed = nil
+		if fail {
+			// Fail the CAS put after both refs and the export chain exist.
+			require.NoError(t, os.RemoveAll(filepath.Join(checkpointDir, "blobs")))
+		}
+		_, err := w.gitRef(ctx, obj)
+		if fail {
+			require.ErrorIs(t, err, os.ErrNotExist)
+		} else {
+			require.NoError(t, err)
+		}
+		require.Len(t, tracker.committed, 2, "pack and selected directory")
+		for _, ref := range tracker.committed {
+			_, err := ref.Mount(ctx, true)
+			require.ErrorContains(t, err, "invalid immutable ref")
+		}
+		require.Equal(t, before, batteryExportSessionRows(t, cache, "save"))
+	}
+}
 
 func TestBatteryFilesystemRejectsWhiteout(t *testing.T) {
 	root := t.TempDir()

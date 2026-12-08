@@ -19,7 +19,6 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/agentcheckpoint"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
-	"github.com/dagger/dagger/engine/snapshots/config"
 	fscopy "github.com/dagger/dagger/internal/fsutil/copy"
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
@@ -36,10 +35,10 @@ type batteryFilesystem struct {
 func (*batteryFilesystem) snapshotName() string { return "FrozenFilesystem" }
 
 func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResult) (dagql.AnyObjectResult, error) {
-	cache, err := dagql.EngineCache(ctx)
-	if err != nil {
-		return nil, err
-	}
+	return w.freezeFilesystem(ctx, src.Unwrap())
+}
+
+func (w *BatteryWriter) freezeFilesystem(ctx context.Context, src dagql.Typed) (_ dagql.AnyObjectResult, rerr error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
@@ -48,9 +47,8 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 	var selected string
 	spec := batteryFilesystem{Kind: src.Type().Name()}
 	var platform Platform
-	switch d := src.(type) {
-	case dagql.ObjectResult[*Directory]:
-		v := d.Self()
+	switch v := src.(type) {
+	case *Directory:
 		if len(v.Services) > 0 {
 			return nil, fmt.Errorf("battery: service-bound Directory")
 		}
@@ -74,8 +72,7 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 		if spec.Name == ".." {
 			return nil, fmt.Errorf("battery: invalid directory basename")
 		}
-	case dagql.ObjectResult[*File]:
-		v := d.Self()
+	case *File:
 		if len(v.Services) > 0 {
 			return nil, fmt.Errorf("battery: service-bound File")
 		}
@@ -110,7 +107,7 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 	if err != nil {
 		return nil, err
 	}
-	defer tmp.Release(context.WithoutCancel(ctx))
+	defer func() { rerr = errors.Join(rerr, tmp.Release(context.WithoutCancel(ctx))) }()
 	err = MountRef(ctx, tmp, func(dst string, _ *mount.Mount) error {
 		if ref == nil {
 			if spec.isRoot() {
@@ -167,14 +164,11 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 	if err != nil {
 		return nil, err
 	}
+	defer func() { rerr = errors.Join(rerr, snap.Release(context.WithoutCancel(ctx))) }()
 	d := &Directory{Platform: platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
 	d.SetPath("/")
 	d.SetSnapshot(snap)
-	root, err := batteryAttach(ctx, w.srv, d)
-	if err != nil {
-		return nil, err
-	}
-	bundle, err := cache.ExportSnapshotValue(ctx, root, dagql.PersistedPartAddress{Part: "snapshot"}, config.RefConfig{}, func(ctx context.Context, desc oci.Descriptor, r io.Reader) error {
+	bundle, err := dagql.ExportDetachedSnapshotValue(ctx, d, snap, func(ctx context.Context, desc oci.Descriptor, r io.Reader) error {
 		got, err := w.store.PutBlob(ctx, r)
 		if err != nil {
 			return err

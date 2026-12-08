@@ -2,6 +2,7 @@ package dagql
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,14 +52,8 @@ func (c *Cache) ExportSnapshotValue(ctx context.Context, result AnyResult, part 
 			return errors.New("export snapshot value: missing selected chain")
 		}
 		entry := values.Chains.Entries[0]
-		for _, layer := range entry.Layers {
-			desc := layer.Descriptor
-			err := withSnapshotBlob(ctx, entry.Provider, desc, func(r io.Reader) error {
-				return put(ctx, desc, r)
-			})
-			if err != nil {
-				return err
-			}
+		if err := putSnapshotLayers(ctx, entry.Provider, entry.Layers, put); err != nil {
+			return err
 		}
 		bundle = values.Bundle
 		return nil
@@ -67,6 +62,69 @@ func (c *Cache) ExportSnapshotValue(ctx context.Context, result AnyResult, part 
 		return ValueBundle{}, err
 	}
 	return bundle, nil
+}
+
+// ExportDetachedSnapshotValue borrows a private, materialized directory at
+// its snapshot root and the caller-owned ref backing it. The caller must
+// authorize transfer of the whole chain, including any lower layers. Encode
+// the same native standalone bundle without installing an owning cache row or
+// session claim. A detached encoder cannot encode a child result reference.
+func ExportDetachedSnapshotValue(ctx context.Context, dir Typed, ref snapshots.ImmutableRef, put func(context.Context, ocispec.Descriptor, io.Reader) error) (_ ValueBundle, rerr error) {
+	if dir == nil || dir.Type().Name() != "Directory" || ref == nil || put == nil {
+		return ValueBundle{}, errors.New("export detached snapshot: need directory, snapshot and blob store")
+	}
+	frame := materializedFrame("Directory", "snapshot-"+rand.Text())
+	res, err := NewResultForCall(dir, frame)
+	if err != nil {
+		return ValueBundle{}, err
+	}
+	encoding, err := encodePersistedResultEnvelope(ctx, NewPersistEncodeContext(nil, 1, frame), res, true)
+	if err != nil {
+		return ValueBundle{}, err
+	}
+	rec := PersistedRecord{ResultID: 1, Envelope: encoding.Envelope, SnapshotLinks: encoding.SnapshotLinks, Call: frame}
+	parts, err := mapTransferredOutputs(rec)
+	if err != nil {
+		return ValueBundle{}, err
+	}
+	if len(parts) != 1 || parts[0].State != "completed" || parts[0].SnapshotID != ref.SnapshotID() {
+		return ValueBundle{}, errors.New("export detached snapshot: directory does not describe the supplied ref")
+	}
+	rec, err = normalizeCheckedTransferRecord(rec, nil)
+	if err != nil {
+		return ValueBundle{}, err
+	}
+	chain, err := ref.ExportChain(ctx, config.RefConfig{Compression: compression.New(compression.Uncompressed).SetForce(true)})
+	if err != nil {
+		return ValueBundle{}, err
+	}
+	defer func() { rerr = errors.Join(rerr, chain.Release(context.WithoutCancel(ctx))) }()
+	layers := chain.Layers
+	if layers == nil {
+		layers = []snapshots.ExportLayer{}
+	}
+	b := ValueBundle{Version: ValueBundleVersion,
+		Roots:   []TransferredRoot{{Ordinal: 1}},
+		Values:  []TransferredValue{{Ordinal: 1, SenderNumber: 1, Record: rec}},
+		Outputs: []TransferredOutput{{Ordinal: 1, Address: parts[0].Address, State: parts[0].State, Value: parts[0].Value, Owner: &PersistedOfferOwner{}, Chain: &OfferedChain{Layers: layers}}},
+	}
+	if _, err := standaloneSnapshot(b); err != nil {
+		return ValueBundle{}, err
+	}
+	if err := putSnapshotLayers(ctx, chain.Provider, layers, put); err != nil {
+		return ValueBundle{}, err
+	}
+	return b, nil
+}
+
+func putSnapshotLayers(ctx context.Context, provider content.Provider, layers []snapshots.ExportLayer, put func(context.Context, ocispec.Descriptor, io.Reader) error) error {
+	for _, layer := range layers {
+		desc := layer.Descriptor
+		if err := withSnapshotBlob(ctx, provider, desc, func(r io.Reader) error { return put(ctx, desc, r) }); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ImportSnapshotValue opens the exact JSON of an ExportSnapshotValue bundle
