@@ -1,0 +1,141 @@
+diff --git a/cmd/engine/debug.go b/cmd/engine/debug.go
+index f54f35d..58f70fb 100644
+--- a/cmd/engine/debug.go
++++ b/cmd/engine/debug.go
+@@ -124,6 +124,15 @@ func setupDebugHandlers(addr string, eng *server.Server) error {
+ 			logrus.WithError(err).Warn("failed streaming dagql cache debug snapshot")
+ 		}
+ 	}))
++	// DEBUG-ONLY (live-set measurement)
++	m.Handle("/debug/agents", http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
++		if eng == nil {
++			http.Error(rw, "engine server not available", http.StatusServiceUnavailable)
++			return
++		}
++		rw.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(rw).Encode(eng.AgentsDebugSnapshot())
++	}))
+ 	m.Handle("/debug/client-lifecycle", http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+ 		if eng == nil {
+ 			http.Error(rw, "engine server not available", http.StatusServiceUnavailable)
+diff --git a/core/agent_livedebug.go b/core/agent_livedebug.go
+new file mode 100644
+index 0000000..1c58396
+--- /dev/null
++++ b/core/agent_livedebug.go
+@@ -0,0 +1,52 @@
++package core
++
++// DEBUG-ONLY (live-set measurement): not product code.
++
++// AgentRuntimeDebug is one agent runtime entry's roots as engine result IDs.
++type AgentRuntimeDebug struct {
++	Key          string `json:"key"`
++	Name         string `json:"name"`
++	ParentHandle string `json:"parent_handle,omitempty"`
++	State        string `json:"state"`
++	SelfID       uint64 `json:"self_id"`
++	SeedID       uint64 `json:"seed_id"`
++	LastID       uint64 `json:"last_id"`
++	Messages     int    `json:"messages"`
++}
++
++// DebugEntries lists every runtime entry with the result IDs of its agent
++// value, seed and last committed conversation.
++func (ars *AgentRuntimes) DebugEntries() []AgentRuntimeDebug {
++	if ars == nil {
++		return nil
++	}
++	ars.mu.Lock()
++	rts := make([]*AgentRuntime, 0, len(ars.entries))
++	for _, rt := range ars.entries {
++		rts = append(rts, rt)
++	}
++	ars.mu.Unlock()
++	out := make([]AgentRuntimeDebug, 0, len(rts))
++	for _, rt := range rts {
++		rt.mu.Lock()
++		d := AgentRuntimeDebug{
++			Key:          rt.key,
++			Name:         rt.name,
++			ParentHandle: rt.parentHandle,
++			State:        string(rt.stateLocked()),
++			Messages:     len(rt.messages),
++		}
++		if id, err := rt.self.ID(); err == nil && id != nil {
++			d.SelfID = id.EngineResultID()
++		}
++		if id, err := rt.seed.ID(); err == nil && id != nil {
++			d.SeedID = id.EngineResultID()
++		}
++		if id, err := rt.last.ID(); err == nil && id != nil {
++			d.LastID = id.EngineResultID()
++		}
++		rt.mu.Unlock()
++		out = append(out, d)
++	}
++	return out
++}
+diff --git a/dagql/cache_debug.go b/dagql/cache_debug.go
+index ddb091f..768bbce 100644
+--- a/dagql/cache_debug.go
++++ b/dagql/cache_debug.go
+@@ -83,6 +83,8 @@ type EGraphDebugResult struct {
+ 	// start gave it an image holding (FromImage), so every engine of the
+ 	// image has it, and the engine never exports it.
+ 	FromImage bool `json:"from_image,omitempty"`
++	// DEBUG-ONLY (live-set measurement): the result's payloadBytes share.
++	PayloadBytes int64 `json:"payload_bytes,omitempty"`
+ }
+ 
+ type CacheDebugResult struct {
+@@ -1068,6 +1070,7 @@ func (c *Cache) DebugEGraphSnapshot() *EGraphDebugSnapshot {
+ 			HeldDependencyResults:      len(res.deps),
+ 			SnapshotLinks:              links,
+ 			FromImage:                  fromImageLocked(res),
++			PayloadBytes:               res.payloadBytes.Load(),
+ 		})
+ 	}
+ 
+@@ -1457,6 +1460,7 @@ func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
+ 					HeldDependencyResults:      len(res.deps),
+ 					SnapshotLinks:              links,
+ 					FromImage:                  fromImageLocked(res),
++					PayloadBytes:               res.payloadBytes.Load(),
+ 				},
+ 				ResultCall:                            frame,
+ 				ResultCallRecipeDigest:                observed.recipeDigest,
+diff --git a/engine/server/agents_livedebug.go b/engine/server/agents_livedebug.go
+new file mode 100644
+index 0000000..6c2a793
+--- /dev/null
++++ b/engine/server/agents_livedebug.go
+@@ -0,0 +1,28 @@
++package server
++
++import "github.com/dagger/dagger/core"
++
++// DEBUG-ONLY (live-set measurement): not product code.
++
++type SessionAgentsDebug struct {
++	SessionID string                   `json:"session_id"`
++	Agents    []core.AgentRuntimeDebug `json:"agents"`
++}
++
++// AgentsDebugSnapshot lists every live session's agent runtime entries.
++func (srv *Server) AgentsDebugSnapshot() []SessionAgentsDebug {
++	srv.daggerSessionsMu.RLock()
++	sessions := make([]*daggerSession, 0, len(srv.daggerSessions))
++	for _, sess := range srv.daggerSessions {
++		sessions = append(sessions, sess)
++	}
++	srv.daggerSessionsMu.RUnlock()
++	out := make([]SessionAgentsDebug, 0, len(sessions))
++	for _, sess := range sessions {
++		out = append(out, SessionAgentsDebug{
++			SessionID: sess.sessionID,
++			Agents:    sess.agents.DebugEntries(),
++		})
++	}
++	return out
++}

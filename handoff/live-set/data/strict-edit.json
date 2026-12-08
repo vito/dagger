@@ -1,0 +1,1140 @@
+{
+  "label": "edit",
+  "S": 23799,
+  "L1": 18947,
+  "L2": 8362,
+  "L2p": 923,
+  "L2r": 13,
+  "X": 4852,
+  "Xp": 3819,
+  "Xf": 1033,
+  "frac": {
+    "L1": 0.796,
+    "L2": 0.351,
+    "L2p": 0.039,
+    "L2r": 0.001,
+    "X": 0.204,
+    "Xp": 0.16,
+    "Xf": 0.043
+  },
+  "bytes": {
+    "S": {
+      "n": 23799,
+      "payload": 22622486,
+      "terms": 24134,
+      "est_struct_kb": 105556,
+      "est_4p7_kb": 111855
+    },
+    "L1": {
+      "n": 18947,
+      "payload": 14485626,
+      "terms": 19099,
+      "est_struct_kb": 80536,
+      "est_4p7_kb": 89050
+    },
+    "L2": {
+      "n": 8362,
+      "payload": 5459551,
+      "terms": 8428,
+      "est_struct_kb": 34631,
+      "est_4p7_kb": 39301
+    },
+    "L2p": {
+      "n": 923,
+      "payload": 19404,
+      "terms": 964,
+      "est_struct_kb": 3269,
+      "est_4p7_kb": 4338
+    },
+    "X": {
+      "n": 4852,
+      "payload": 8136860,
+      "terms": 5035,
+      "est_struct_kb": 25019,
+      "est_4p7_kb": 22804
+    },
+    "Xp": {
+      "n": 3819,
+      "payload": 8136135,
+      "terms": 4001,
+      "est_struct_kb": 21402,
+      "est_4p7_kb": 17949
+    },
+    "Xf": {
+      "n": 1033,
+      "payload": 725,
+      "terms": 1034,
+      "est_struct_kb": 3616,
+      "est_4p7_kb": 4855
+    }
+  },
+  "by_type": {
+    "S": [
+      {
+        "t": "Function",
+        "n": 7805
+      },
+      {
+        "t": "ObjectTypeDef",
+        "n": 4331
+      },
+      {
+        "t": "FunctionArg",
+        "n": 3598
+      },
+      {
+        "t": "TypeDef",
+        "n": 3134
+      },
+      {
+        "t": "SourceMap",
+        "n": 1360
+      },
+      {
+        "t": "FieldTypeDef",
+        "n": 692
+      },
+      {
+        "t": "Module",
+        "n": 509
+      },
+      {
+        "t": "Directory",
+        "n": 365
+      },
+      {
+        "t": "EnumTypeDef",
+        "n": 328
+      },
+      {
+        "t": "Boolean",
+        "n": 304
+      },
+      {
+        "t": "ModuleSource",
+        "n": 267
+      },
+      {
+        "t": "EnumValueTypeDef",
+        "n": 205
+      },
+      {
+        "t": "String",
+        "n": 164
+      },
+      {
+        "t": "File",
+        "n": 125
+      },
+      {
+        "t": "ScalarTypeDef",
+        "n": 125
+      },
+      {
+        "t": "ListTypeDef",
+        "n": 124
+      },
+      {
+        "t": "LLM",
+        "n": 43
+      },
+      {
+        "t": "GitRef",
+        "n": 27
+      },
+      {
+        "t": "InputTypeDef",
+        "n": 27
+      },
+      {
+        "t": "GitRepository",
+        "n": 26
+      },
+      {
+        "t": "SearchResult",
+        "n": 24
+      },
+      {
+        "t": "?",
+        "n": 22
+      },
+      {
+        "t": "DiffStat",
+        "n": 22
+      },
+      {
+        "t": "DiffStatKind",
+        "n": 20
+      },
+      {
+        "t": "Container",
+        "n": 19
+      },
+      {
+        "t": "RemoteGitMirror",
+        "n": 16
+      },
+      {
+        "t": "Expertise",
+        "n": 15
+      },
+      {
+        "t": "Artifact",
+        "n": 13
+      },
+      {
+        "t": "Int",
+        "n": 12
+      },
+      {
+        "t": "InterfaceTypeDef",
+        "n": 11
+      },
+      {
+        "t": "Changeset",
+        "n": 8
+      },
+      {
+        "t": "Secret",
+        "n": 7
+      },
+      {
+        "t": "Workspace",
+        "n": 7
+      },
+      {
+        "t": "LLMTokenUsage",
+        "n": 6
+      },
+      {
+        "t": "CurrentModule",
+        "n": 5
+      },
+      {
+        "t": "Address",
+        "n": 3
+      },
+      {
+        "t": "Artifacts",
+        "n": 3
+      },
+      {
+        "t": "WorkspaceGit",
+        "n": 3
+      },
+      {
+        "t": "WorkspaceSDK",
+        "n": 3
+      },
+      {
+        "t": "Agent",
+        "n": 2
+      },
+      {
+        "t": "CacheVolume",
+        "n": 2
+      },
+      {
+        "t": "AgentMessage",
+        "n": 1
+      },
+      {
+        "t": "ArtifactPath",
+        "n": 1
+      },
+      {
+        "t": "Committer",
+        "n": 1
+      },
+      {
+        "t": "Context",
+        "n": 1
+      },
+      {
+        "t": "Contributor",
+        "n": 1
+      },
+      {
+        "t": "Editor",
+        "n": 1
+      },
+      {
+        "t": "EngineLab",
+        "n": 1
+      },
+      {
+        "t": "GitBundle",
+        "n": 1
+      },
+      {
+        "t": "GitCommit",
+        "n": 1
+      },
+      {
+        "t": "GoCli",
+        "n": 1
+      },
+      {
+        "t": "Host",
+        "n": 1
+      },
+      {
+        "t": "McpLab",
+        "n": 1
+      },
+      {
+        "t": "MemoryCake",
+        "n": 1
+      },
+      {
+        "t": "Reviewer",
+        "n": 1
+      },
+      {
+        "t": "SdlDiff",
+        "n": 1
+      },
+      {
+        "t": "Staff",
+        "n": 1
+      },
+      {
+        "t": "TuiQa",
+        "n": 1
+      }
+    ],
+    "L1": [
+      {
+        "t": "Function",
+        "n": 6773
+      },
+      {
+        "t": "ObjectTypeDef",
+        "n": 3782
+      },
+      {
+        "t": "FunctionArg",
+        "n": 3126
+      },
+      {
+        "t": "TypeDef",
+        "n": 2489
+      },
+      {
+        "t": "SourceMap",
+        "n": 1357
+      },
+      {
+        "t": "FieldTypeDef",
+        "n": 623
+      },
+      {
+        "t": "ModuleSource",
+        "n": 139
+      },
+      {
+        "t": "Module",
+        "n": 125
+      },
+      {
+        "t": "EnumTypeDef",
+        "n": 109
+      },
+      {
+        "t": "Directory",
+        "n": 100
+      },
+      {
+        "t": "ListTypeDef",
+        "n": 81
+      },
+      {
+        "t": "EnumValueTypeDef",
+        "n": 44
+      },
+      {
+        "t": "LLM",
+        "n": 43
+      },
+      {
+        "t": "File",
+        "n": 28
+      },
+      {
+        "t": "GitRef",
+        "n": 21
+      },
+      {
+        "t": "GitRepository",
+        "n": 21
+      },
+      {
+        "t": "RemoteGitMirror",
+        "n": 16
+      },
+      {
+        "t": "Artifact",
+        "n": 13
+      },
+      {
+        "t": "Expertise",
+        "n": 12
+      },
+      {
+        "t": "Secret",
+        "n": 7
+      },
+      {
+        "t": "Workspace",
+        "n": 6
+      },
+      {
+        "t": "InputTypeDef",
+        "n": 4
+      },
+      {
+        "t": "ScalarTypeDef",
+        "n": 4
+      },
+      {
+        "t": "Changeset",
+        "n": 3
+      },
+      {
+        "t": "WorkspaceSDK",
+        "n": 3
+      },
+      {
+        "t": "Artifacts",
+        "n": 2
+      },
+      {
+        "t": "Container",
+        "n": 2
+      },
+      {
+        "t": "Agent",
+        "n": 1
+      },
+      {
+        "t": "Committer",
+        "n": 1
+      },
+      {
+        "t": "Context",
+        "n": 1
+      },
+      {
+        "t": "Contributor",
+        "n": 1
+      },
+      {
+        "t": "Editor",
+        "n": 1
+      },
+      {
+        "t": "EngineLab",
+        "n": 1
+      },
+      {
+        "t": "GitBundle",
+        "n": 1
+      },
+      {
+        "t": "GoCli",
+        "n": 1
+      },
+      {
+        "t": "InterfaceTypeDef",
+        "n": 1
+      },
+      {
+        "t": "McpLab",
+        "n": 1
+      },
+      {
+        "t": "Reviewer",
+        "n": 1
+      },
+      {
+        "t": "SdlDiff",
+        "n": 1
+      },
+      {
+        "t": "Staff",
+        "n": 1
+      },
+      {
+        "t": "TuiQa",
+        "n": 1
+      }
+    ],
+    "L2": [
+      {
+        "t": "Function",
+        "n": 3004
+      },
+      {
+        "t": "ObjectTypeDef",
+        "n": 1566
+      },
+      {
+        "t": "FunctionArg",
+        "n": 1398
+      },
+      {
+        "t": "TypeDef",
+        "n": 1117
+      },
+      {
+        "t": "SourceMap",
+        "n": 609
+      },
+      {
+        "t": "FieldTypeDef",
+        "n": 282
+      },
+      {
+        "t": "EnumTypeDef",
+        "n": 98
+      },
+      {
+        "t": "Module",
+        "n": 51
+      },
+      {
+        "t": "ModuleSource",
+        "n": 50
+      },
+      {
+        "t": "Directory",
+        "n": 48
+      },
+      {
+        "t": "EnumValueTypeDef",
+        "n": 44
+      },
+      {
+        "t": "ListTypeDef",
+        "n": 29
+      },
+      {
+        "t": "File",
+        "n": 11
+      },
+      {
+        "t": "GitRepository",
+        "n": 9
+      },
+      {
+        "t": "GitRef",
+        "n": 8
+      },
+      {
+        "t": "Secret",
+        "n": 7
+      },
+      {
+        "t": "RemoteGitMirror",
+        "n": 6
+      },
+      {
+        "t": "Workspace",
+        "n": 6
+      },
+      {
+        "t": "Changeset",
+        "n": 3
+      },
+      {
+        "t": "Container",
+        "n": 2
+      },
+      {
+        "t": "Committer",
+        "n": 1
+      },
+      {
+        "t": "Context",
+        "n": 1
+      },
+      {
+        "t": "Contributor",
+        "n": 1
+      },
+      {
+        "t": "Editor",
+        "n": 1
+      },
+      {
+        "t": "EngineLab",
+        "n": 1
+      },
+      {
+        "t": "GitBundle",
+        "n": 1
+      },
+      {
+        "t": "GoCli",
+        "n": 1
+      },
+      {
+        "t": "LLM",
+        "n": 1
+      },
+      {
+        "t": "McpLab",
+        "n": 1
+      },
+      {
+        "t": "Reviewer",
+        "n": 1
+      },
+      {
+        "t": "ScalarTypeDef",
+        "n": 1
+      },
+      {
+        "t": "SdlDiff",
+        "n": 1
+      },
+      {
+        "t": "Staff",
+        "n": 1
+      },
+      {
+        "t": "TuiQa",
+        "n": 1
+      }
+    ],
+    "L2p": [
+      {
+        "t": "FunctionArg",
+        "n": 355
+      },
+      {
+        "t": "Function",
+        "n": 175
+      },
+      {
+        "t": "TypeDef",
+        "n": 114
+      },
+      {
+        "t": "ObjectTypeDef",
+        "n": 72
+      },
+      {
+        "t": "FieldTypeDef",
+        "n": 63
+      },
+      {
+        "t": "Module",
+        "n": 22
+      },
+      {
+        "t": "Directory",
+        "n": 21
+      },
+      {
+        "t": "EnumValueTypeDef",
+        "n": 20
+      },
+      {
+        "t": "EnumTypeDef",
+        "n": 11
+      },
+      {
+        "t": "ModuleSource",
+        "n": 11
+      },
+      {
+        "t": "SourceMap",
+        "n": 11
+      },
+      {
+        "t": "ListTypeDef",
+        "n": 8
+      },
+      {
+        "t": "Secret",
+        "n": 7
+      },
+      {
+        "t": "GitRef",
+        "n": 4
+      },
+      {
+        "t": "GitRepository",
+        "n": 4
+      },
+      {
+        "t": "Changeset",
+        "n": 3
+      },
+      {
+        "t": "RemoteGitMirror",
+        "n": 3
+      },
+      {
+        "t": "Container",
+        "n": 2
+      },
+      {
+        "t": "File",
+        "n": 2
+      },
+      {
+        "t": "Workspace",
+        "n": 2
+      },
+      {
+        "t": "Committer",
+        "n": 1
+      },
+      {
+        "t": "Context",
+        "n": 1
+      },
+      {
+        "t": "Contributor",
+        "n": 1
+      },
+      {
+        "t": "Editor",
+        "n": 1
+      },
+      {
+        "t": "EngineLab",
+        "n": 1
+      },
+      {
+        "t": "GitBundle",
+        "n": 1
+      },
+      {
+        "t": "GoCli",
+        "n": 1
+      },
+      {
+        "t": "LLM",
+        "n": 1
+      },
+      {
+        "t": "McpLab",
+        "n": 1
+      },
+      {
+        "t": "Reviewer",
+        "n": 1
+      },
+      {
+        "t": "SdlDiff",
+        "n": 1
+      },
+      {
+        "t": "Staff",
+        "n": 1
+      },
+      {
+        "t": "TuiQa",
+        "n": 1
+      }
+    ],
+    "X": [
+      {
+        "t": "Function",
+        "n": 1032
+      },
+      {
+        "t": "TypeDef",
+        "n": 645
+      },
+      {
+        "t": "ObjectTypeDef",
+        "n": 549
+      },
+      {
+        "t": "FunctionArg",
+        "n": 472
+      },
+      {
+        "t": "Module",
+        "n": 384
+      },
+      {
+        "t": "Boolean",
+        "n": 304
+      },
+      {
+        "t": "Directory",
+        "n": 265
+      },
+      {
+        "t": "EnumTypeDef",
+        "n": 219
+      },
+      {
+        "t": "String",
+        "n": 164
+      },
+      {
+        "t": "EnumValueTypeDef",
+        "n": 161
+      },
+      {
+        "t": "ModuleSource",
+        "n": 128
+      },
+      {
+        "t": "ScalarTypeDef",
+        "n": 121
+      },
+      {
+        "t": "File",
+        "n": 97
+      },
+      {
+        "t": "FieldTypeDef",
+        "n": 69
+      },
+      {
+        "t": "ListTypeDef",
+        "n": 43
+      },
+      {
+        "t": "SearchResult",
+        "n": 24
+      },
+      {
+        "t": "InputTypeDef",
+        "n": 23
+      },
+      {
+        "t": "?",
+        "n": 22
+      },
+      {
+        "t": "DiffStat",
+        "n": 22
+      },
+      {
+        "t": "DiffStatKind",
+        "n": 20
+      },
+      {
+        "t": "Container",
+        "n": 17
+      },
+      {
+        "t": "Int",
+        "n": 12
+      },
+      {
+        "t": "InterfaceTypeDef",
+        "n": 10
+      },
+      {
+        "t": "GitRef",
+        "n": 6
+      },
+      {
+        "t": "LLMTokenUsage",
+        "n": 6
+      },
+      {
+        "t": "Changeset",
+        "n": 5
+      },
+      {
+        "t": "CurrentModule",
+        "n": 5
+      },
+      {
+        "t": "GitRepository",
+        "n": 5
+      },
+      {
+        "t": "Address",
+        "n": 3
+      },
+      {
+        "t": "Expertise",
+        "n": 3
+      },
+      {
+        "t": "SourceMap",
+        "n": 3
+      },
+      {
+        "t": "WorkspaceGit",
+        "n": 3
+      },
+      {
+        "t": "CacheVolume",
+        "n": 2
+      },
+      {
+        "t": "Agent",
+        "n": 1
+      },
+      {
+        "t": "AgentMessage",
+        "n": 1
+      },
+      {
+        "t": "ArtifactPath",
+        "n": 1
+      },
+      {
+        "t": "Artifacts",
+        "n": 1
+      },
+      {
+        "t": "GitCommit",
+        "n": 1
+      },
+      {
+        "t": "Host",
+        "n": 1
+      },
+      {
+        "t": "MemoryCake",
+        "n": 1
+      },
+      {
+        "t": "Workspace",
+        "n": 1
+      }
+    ],
+    "Xp": [
+      {
+        "t": "Function",
+        "n": 858
+      },
+      {
+        "t": "TypeDef",
+        "n": 522
+      },
+      {
+        "t": "ObjectTypeDef",
+        "n": 466
+      },
+      {
+        "t": "FunctionArg",
+        "n": 399
+      },
+      {
+        "t": "Boolean",
+        "n": 304
+      },
+      {
+        "t": "Directory",
+        "n": 248
+      },
+      {
+        "t": "EnumTypeDef",
+        "n": 209
+      },
+      {
+        "t": "EnumValueTypeDef",
+        "n": 161
+      },
+      {
+        "t": "String",
+        "n": 125
+      },
+      {
+        "t": "ScalarTypeDef",
+        "n": 121
+      },
+      {
+        "t": "Module",
+        "n": 101
+      },
+      {
+        "t": "File",
+        "n": 87
+      },
+      {
+        "t": "FieldTypeDef",
+        "n": 69
+      },
+      {
+        "t": "ModuleSource",
+        "n": 40
+      },
+      {
+        "t": "ListTypeDef",
+        "n": 31
+      },
+      {
+        "t": "InputTypeDef",
+        "n": 23
+      },
+      {
+        "t": "Container",
+        "n": 17
+      },
+      {
+        "t": "InterfaceTypeDef",
+        "n": 10
+      },
+      {
+        "t": "GitRef",
+        "n": 6
+      },
+      {
+        "t": "GitRepository",
+        "n": 5
+      },
+      {
+        "t": "Changeset",
+        "n": 4
+      },
+      {
+        "t": "SourceMap",
+        "n": 3
+      },
+      {
+        "t": "WorkspaceGit",
+        "n": 3
+      },
+      {
+        "t": "CacheVolume",
+        "n": 2
+      },
+      {
+        "t": "DiffStat",
+        "n": 2
+      },
+      {
+        "t": "Host",
+        "n": 1
+      },
+      {
+        "t": "MemoryCake",
+        "n": 1
+      },
+      {
+        "t": "SearchResult",
+        "n": 1
+      }
+    ],
+    "Xf": [
+      {
+        "t": "Module",
+        "n": 283
+      },
+      {
+        "t": "Function",
+        "n": 174
+      },
+      {
+        "t": "TypeDef",
+        "n": 123
+      },
+      {
+        "t": "ModuleSource",
+        "n": 88
+      },
+      {
+        "t": "ObjectTypeDef",
+        "n": 83
+      },
+      {
+        "t": "FunctionArg",
+        "n": 73
+      },
+      {
+        "t": "String",
+        "n": 39
+      },
+      {
+        "t": "SearchResult",
+        "n": 23
+      },
+      {
+        "t": "?",
+        "n": 22
+      },
+      {
+        "t": "DiffStat",
+        "n": 20
+      },
+      {
+        "t": "DiffStatKind",
+        "n": 20
+      },
+      {
+        "t": "Directory",
+        "n": 17
+      },
+      {
+        "t": "Int",
+        "n": 12
+      },
+      {
+        "t": "ListTypeDef",
+        "n": 12
+      },
+      {
+        "t": "EnumTypeDef",
+        "n": 10
+      },
+      {
+        "t": "File",
+        "n": 10
+      },
+      {
+        "t": "LLMTokenUsage",
+        "n": 6
+      },
+      {
+        "t": "CurrentModule",
+        "n": 5
+      },
+      {
+        "t": "Address",
+        "n": 3
+      },
+      {
+        "t": "Expertise",
+        "n": 3
+      },
+      {
+        "t": "Agent",
+        "n": 1
+      },
+      {
+        "t": "AgentMessage",
+        "n": 1
+      },
+      {
+        "t": "ArtifactPath",
+        "n": 1
+      },
+      {
+        "t": "Artifacts",
+        "n": 1
+      },
+      {
+        "t": "Changeset",
+        "n": 1
+      },
+      {
+        "t": "GitCommit",
+        "n": 1
+      },
+      {
+        "t": "Workspace",
+        "n": 1
+      }
+    ]
+  },
+  "records": 96,
+  "heap_MiB": 412.2,
+  "llm_fields": {
+    "withResponse": 4
+  }
+}
