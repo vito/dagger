@@ -66,6 +66,8 @@ func TestBatteryDangPeerRequirements(t *testing.T) {
 		"agents": map[string]any{"chief": "aa", "worker": "zz", "same": "aa"}, "workerPrompt": "not-a-capability",
 	}}
 	require.Equal(t, []string{"aa", "zz"}, p.snapshotPeerHandles())
+	require.ErrorContains(t, checkSnapshotPeers(&p, []string{"aa"}), "undeclared peer")
+	require.NoError(t, checkSnapshotPeers(&p, []string{"aa", "zz"}))
 	p.Type = "StaffPeers"
 	p.Fields = map[string]any{"me": "aa"}
 	require.Equal(t, []string{"aa"}, p.snapshotPeerHandles())
@@ -84,19 +86,33 @@ func TestBatteryDangProjectWorkspaceEdges(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, map[string]any{"systemPrompt": literal}, p.Fields)
+	// Use the actual JSON relocation boundary: decoding ordinary JSON here
+	// would coerce settings such as maxFiles to float64, losing precision.
+	const maxFiles = int64(1<<53 + 1)
+	p.Fields["maxFiles"] = maxFiles
+	family := frozen[*batteryDangObject]{State: &p}
+	wire, err := json.Marshal(family)
+	require.NoError(t, err)
 	var visited []uint64
-	err = p.snapshotEdges(func(e *snapshotEdge) error {
-		visited = append(visited, e.Row)
-		e.Row += 100
+	relocated, err := family.VisitPersistedReferences(dagql.PersistedPayloadVisit{Payload: wire}, func(r *dagql.PersistedRef) error {
+		require.Equal(t, dagql.PersistedRefChild, r.Kind)
+		visited = append(visited, r.ResultID)
+		r.ResultID += 100
 		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, []uint64{2, 9, 3, 5, 3}, visited) // sorted map keys
+	var decoded frozen[*batteryDangObject]
+	require.NoError(t, decodeSnapshotJSON(relocated, &decoded))
+	p = *decoded.State
 	fields, err := p.loadState()
 	require.NoError(t, err)
 	require.Equal(t, map[string]any{literal: snapshotEdge{Row: 105}, "a": snapshotEdge{Row: 103}}, fields["savedWorkspaces"])
 	require.Equal(t, snapshotEdge{Row: 103}, fields["rebaseOrigin"])
 	require.Equal(t, literal, fields["systemPrompt"])
+	setting, err := batteryDangValue(t.Context(), "Int", fields["maxFiles"], nil)
+	require.NoError(t, err)
+	require.Equal(t, maxFiles, setting)
 	p.Fields["rebaseOrigin"] = "s0"
 	_, err = p.loadState()
 	require.ErrorContains(t, err, "unexpected workspace field")
