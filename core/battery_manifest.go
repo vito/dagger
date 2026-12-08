@@ -45,8 +45,8 @@ func batteryStore(ctx context.Context, q *Query) (*agentcheckpoint.Store, error)
 	}
 	return agentcheckpoint.Open(filepath.Join(p, "checkpoints"))
 }
-func frozenSchema(ctx context.Context, q *Query, srv *dagql.Server) (*dagql.Server, error) {
-	s, err := srv.Fork(ctx, q)
+func frozenSchema(ctx context.Context, q *Query) (*dagql.Server, error) {
+	s, err := dagql.NewServer(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -71,11 +71,17 @@ func SaveBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s, err := frozenSchema(ctx, q, srv)
+	graph, err := dagql.NewCache(ctx, "", nil, nil)
 	if err != nil {
 		return "", err
 	}
-	w := &BatteryWriter{srv: srv, frozen: s, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
+	defer graph.Close(context.WithoutCancel(ctx))
+	graphCtx := dagql.ContextWithCache(ctx, graph)
+	s, err := frozenSchema(graphCtx, q)
+	if err != nil {
+		return "", err
+	}
+	w := &BatteryWriter{graphCache: graph, srv: srv, frozen: s, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
 	p, err := CaptureBatteryAgents(ctx, func(l dagql.ObjectResult[*LLM]) (snapshotEdge, error) { return w.edge(ctx, l) })
 	if err != nil {
 		return "", err
@@ -84,11 +90,7 @@ func SaveBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	cache, err := dagql.EngineCache(ctx)
-	if err != nil {
-		return "", err
-	}
-	bundle, err := cache.ExportMaterializedGraph(ctx, root, snapshotPolicy)
+	bundle, err := graph.ExportMaterializedGraph(graphCtx, root, snapshotPolicy)
 	if err != nil {
 		return "", fmt.Errorf("capture checkpoint graph: %w", err)
 	}
@@ -143,11 +145,13 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	s, err := frozenSchema(ctx, q, srv)
+	graph, err := dagql.NewCache(ctx, "", nil, nil)
 	if err != nil {
 		return "", err
 	}
-	cache, err := dagql.EngineCache(ctx)
+	defer graph.Close(context.WithoutCancel(ctx))
+	graphCtx := dagql.ContextWithCache(ctx, graph)
+	s, err := frozenSchema(graphCtx, q)
 	if err != nil {
 		return "", err
 	}
@@ -155,7 +159,7 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	res, err := cache.ImportMaterializedGraph(ctx, s, md.SessionID, wire, img.Graph, snapshotPolicy)
+	res, err := graph.ImportMaterializedGraph(graphCtx, s, md.SessionID, wire, img.Graph, snapshotPolicy)
 	if err != nil {
 		return "", fmt.Errorf("import checkpoint graph: %w", err)
 	}
@@ -318,8 +322,45 @@ func (r *BatteryReader) value(ctx context.Context, e snapshotEdge) (dagql.AnyObj
 	r.seen[key] = o
 	return o, nil
 }
+
+// Check the logical type before invoking an adapter that opens files or a
+// pinned module. A malformed edge isn't a request to instantiate its target.
+func (r *BatteryReader) valueOfType(ctx context.Context, e snapshotEdge, want string) (dagql.AnyObjectResult, error) {
+	if e.value == nil {
+		return nil, fmt.Errorf("missing checkpoint edge to %s", want)
+	}
+	v, ok := e.value.Unwrap().(interface {
+		projected() (snapshotPayload, []string)
+	})
+	if !ok {
+		return nil, fmt.Errorf("invalid checkpoint edge to %s", want)
+	}
+	p, _ := v.projected()
+	var got string
+	switch s := p.(type) {
+	case *batteryConversation:
+		got = "LLM"
+	case *batteryDangObject:
+		got = s.Type
+	case *batteryExpertise:
+		got = "Expertise"
+	case *batteryFilesystem:
+		got = s.Kind
+	case *batteryGitRef:
+		got = "GitRef"
+	case *batteryWorkspace:
+		got = "Workspace"
+	case *batteryChangeset:
+		got = "Changeset"
+	}
+	if want == "" || got != want {
+		return nil, fmt.Errorf("checkpoint edge expects %q, got %q", want, got)
+	}
+	return r.value(ctx, e)
+}
 func thawEdge[T dagql.Typed](ctx context.Context, r *BatteryReader, e snapshotEdge) (out dagql.ObjectResult[T], err error) {
-	v, err := r.value(ctx, e)
+	var want T
+	v, err := r.valueOfType(ctx, e, want.Type().Name())
 	if err != nil {
 		return out, err
 	}

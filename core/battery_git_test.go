@@ -114,12 +114,15 @@ func TestBatteryWorkspaceDirectoryAddressAcrossRestores(t *testing.T) {
 	f := newWorkspaceRelationFixture(t)
 	ctx := engine.ContextWithClientMetadata(f.ctx, &engine.ClientMetadata{SessionID: "workspace-relation", ClientID: "opening"})
 	f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*Workspace]{}))
+	f.srv.InstallObject(dagql.NewClass[*frozen[*batteryFilesystem]](f.srv))
 	load := func() dagql.ObjectResult[*Workspace] {
 		// Model an independently thawed leaf: same content, fresh handle.
 		dir := batteryTestEmptyDir(t, ctx, f.srv)
-		id, err := dir.ID()
+		leaf, err := freezePayload(ctx, &BatteryWriter{frozen: f.srv}, &batteryFilesystem{Kind: "Directory", Name: "/"})
 		require.NoError(t, err)
-		edge := snapshotEdge{Row: id.EngineResultID(), value: dir}
+		id, err := leaf.ID()
+		require.NoError(t, err)
+		edge := snapshotEdge{Row: id.EngineResultID(), value: leaf}
 		r := &BatteryReader{srv: f.srv, seen: map[uint64]dagql.AnyObjectResult{edge.Row: dir}}
 		res, err := r.workspace(ctx, &batteryWorkspace{Directory: edge, Cwd: "."})
 		require.NoError(t, err)

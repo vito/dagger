@@ -29,7 +29,7 @@ func TestBatteryStandaloneDirectory(t *testing.T) {
 	require.NoError(t, err)
 	q, err := CurrentQuery(actx)
 	require.NoError(t, err)
-	frozenSrv, err := frozenSchema(actx, q, as)
+	frozenSrv, err := frozenSchema(actx, q)
 	require.NoError(t, err)
 	w := BatteryWriter{srv: as, frozen: frozenSrv, store: s, required: map[digest.Digest]bool{}}
 	raw, err := w.filesystem(actx, obj)

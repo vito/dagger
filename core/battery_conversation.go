@@ -112,7 +112,7 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 	l := &LLM{batteryRecordingOnly: true, model: d.Model, provider: d.Provider, reasoningEffort: d.Effort, maxSteps: d.MaxSteps, disableDefaultSystemPrompt: d.NoDefaultPrompt, OwnerAgentHandle: d.Owner, Messages: d.Messages, mcp: newMCP(), endpointMtx: new(sync.Mutex)}
 	l.mcp.ownerAgent = d.Owner
 	if !d.Workspace.Empty() {
-		v, err := r.value(ctx, d.Workspace)
+		v, err := r.valueOfType(ctx, d.Workspace, "Workspace")
 		if err != nil {
 			return out, err
 		}
@@ -123,7 +123,7 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 		l.mcp.workspace = ws
 	}
 	for _, s := range d.Expertise {
-		o, err := r.value(ctx, s)
+		o, err := r.valueOfType(ctx, s, "Expertise")
 		if err != nil {
 			return out, err
 		}
@@ -134,7 +134,7 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 		l.Expertise = append(l.Expertise, e)
 	}
 	for _, t := range d.Tools {
-		o, err := r.value(ctx, t.Value)
+		o, err := r.valueOfType(ctx, t.Value, t.Type)
 		if err != nil {
 			return out, err
 		}
@@ -162,7 +162,7 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 		l.mcp = l.mcp.withToolsOwner(o, srv.Schema(), t.Except, t.Owner, t.Version)
 	}
 	for _, s := range d.Skills {
-		o, err := r.value(ctx, s.Value)
+		o, err := r.valueOfType(ctx, s.Value, "Directory")
 		if err != nil {
 			return out, err
 		}

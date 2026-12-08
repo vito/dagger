@@ -177,6 +177,9 @@ func snapshotPolicy(typeName, family string, _ json.RawMessage) error {
 }
 func freezePayload[P snapshotPayload](ctx context.Context, w *BatteryWriter, p P) (dagql.AnyObjectResult, error) {
 	peers, _ := ctx.Value(snapshotPeersKey{}).([]string)
+	if w.graphCache != nil {
+		ctx = dagql.ContextWithCache(ctx, w.graphCache)
+	}
 	v, err := batteryAttach(ctx, w.frozen, &frozen[P]{State: p, Peers: peers})
 	return v, err
 }

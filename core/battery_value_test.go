@@ -22,14 +22,15 @@ func TestFrozenCheckpointValue(t *testing.T) {
 		q := &Query{}
 		base, err := dagql.NewServer(ctx, q)
 		require.NoError(t, err)
-		s, err := frozenSchema(ctx, q, base)
+		s, err := frozenSchema(ctx, q)
 		require.NoError(t, err)
 		_, published := base.ObjectType("FrozenConversation")
 		require.False(t, published)
 		return ctx, c, s
 	}
-	ctx, c, src := session("writer")
-	w := &BatteryWriter{frozen: src}
+	ctx, live, _ := session("live")
+	graphCtx, c, src := session("writer")
+	w := &BatteryWriter{frozen: src, graphCache: c}
 	child, err := freezePayload(ctx, w, &batteryConversation{Owner: `{"row":1234}`})
 	require.NoError(t, err)
 	id, err := child.ID()
@@ -37,7 +38,8 @@ func TestFrozenCheckpointValue(t *testing.T) {
 	edge := snapshotEdge{value: child, Row: id.EngineResultID()}
 	root, err := freezePayload(ctx, w, &batteryRoster{Version: batteryRosterVersion, Agents: []batteryAgent{{Conversation: edge}, {Conversation: edge}}})
 	require.NoError(t, err)
-	bundle, err := c.ExportMaterializedGraph(ctx, root, snapshotPolicy)
+	require.Zero(t, live.MetadataEstimate().ResultCount, "frozen records must not accumulate in the live cache")
+	bundle, err := c.ExportMaterializedGraph(graphCtx, root, snapshotPolicy)
 	require.NoError(t, err)
 	require.Len(t, bundle.Values, 2)
 	wire, err := json.Marshal(bundle)

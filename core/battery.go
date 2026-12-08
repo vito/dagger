@@ -18,6 +18,7 @@ type BatteryWriter struct {
 	store       *agentcheckpoint.Store
 	required    map[digest.Digest]bool
 	srv, frozen *dagql.Server
+	graphCache  *dagql.Cache
 	seen        map[uint64]snapshotEdge
 	visiting    map[uint64]bool
 }
