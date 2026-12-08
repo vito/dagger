@@ -246,11 +246,11 @@ const thinSendQuery = `query ThinSend($handle: String!, $name: String!, $message
 }`
 
 const thinResumeQuery = `query ThinResume($handle: String!, $name: String!) {
-  llm { agent(handle: $handle, name: $name) { resume { handle } } }
+  llm { agent(handle: $handle, name: $name) { resume } }
 }`
 
 const thinInterruptQuery = `query ThinInterrupt($handle: String!, $name: String!) {
-  llm { agent(handle: $handle, name: $name) { pause(interrupt: true) { handle } } }
+  llm { agent(handle: $handle, name: $name) { pause(interrupt: true) } }
 }`
 
 // thinController owns the roster, the focus and the polling; the view only
@@ -659,6 +659,10 @@ func (c *thinController) run(ctx context.Context, in io.Reader, out io.Writer) e
 			return nil
 		case <-c.wake:
 		case <-ticker.C:
+			if c.ui != nil {
+				// Approvals arrive outside the view's own updates.
+				c.ui.update(func(*thinView) {})
+			}
 			a := c.focused()
 			var st struct {
 				LLM struct {
@@ -690,7 +694,10 @@ type thinUI struct {
 func newThinUI(host idtui.CommandFrontend, submit func(string), key func(string) bool) *thinUI {
 	view := &thinView{submit: submit, key: key}
 	ui := &thinUI{view: view}
-	ui.handle = host.SetView(func(idtui.ViewContext) idtui.CommandView { return view })
+	ui.handle = host.SetView(func(ctx idtui.ViewContext) idtui.CommandView {
+		view.vctx = ctx
+		return view
+	})
 	return ui
 }
 
@@ -713,7 +720,12 @@ type thinView struct {
 
 	submit func(string)
 	key    func(string) bool
+	vctx   idtui.ViewContext
 }
+
+// ReclaimsFocus asks the frontend to hand focus back here after an
+// approval is answered.
+func (v *thinView) ReclaimsFocus() bool { return true }
 
 var _ idtui.CommandView = (*thinView)(nil)
 var _ tuist.Interactive = (*thinView)(nil)
@@ -738,8 +750,17 @@ func (v *thinView) Render(ctx tuist.Context) {
 		footer = append(footer, "› "+string(v.input)+"█",
 			dim.Render(ansi.Truncate(v.ready+" · enter send · tab focus · ctrl+c interrupt · ctrl+d quit", width, "…")))
 	}
-	// The frontend's own keymap line (and a blank) render below the view.
-	avail := height - len(header) - len(footer) - 2
+	var approvals []tuist.Component
+	if v.vctx != nil {
+		approvals = v.vctx.PendingApprovals()
+	}
+	if len(approvals) > 0 {
+		footer = append([]string{lipgloss.NewStyle().Foreground(lipgloss.Yellow).Render(
+			fmt.Sprintf("%d approval(s) pending · alt+a to answer", len(approvals)))}, footer...)
+	}
+	// The frontend's own keymap line (and a blank) render below the view;
+	// approvals get a dozen lines.
+	avail := height - len(header) - len(footer) - 2 - 12*len(approvals)
 	if avail < 3 || v.final {
 		avail = max(avail, 3)
 	}
@@ -757,6 +778,9 @@ func (v *thinView) Render(ctx tuist.Context) {
 	}
 	ctx.Lines(header...)
 	ctx.Lines(body...)
+	for _, a := range approvals {
+		v.RenderChild(ctx, a)
+	}
 	ctx.Lines(footer...)
 }
 

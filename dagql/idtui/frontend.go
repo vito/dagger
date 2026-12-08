@@ -161,6 +161,10 @@ type CommandView interface {
 // intentionally not mutable by commands.
 type ViewContext interface {
 	SpanList(root func() dagui.SpanID, include func() []dagui.SpanID) *SpanListView
+	// PendingApprovals lists the views of the approvals waiting for an
+	// answer (PROTOTYPE: the thin agent client has no rows to anchor them
+	// under, so it renders them itself). Call on the event loop.
+	PendingApprovals() []tuist.Component
 }
 
 // ViewHandle serializes command model mutations with rendering.

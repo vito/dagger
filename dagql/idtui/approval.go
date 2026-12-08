@@ -255,6 +255,14 @@ func (fe *frontendPretty) restoreApprovalFocus(a *pendingApproval) {
 		fe.updateApprovalViews()
 	}
 	a.armed = false
+	if view, ok := fe.commandView.(interface{ ReclaimsFocus() bool }); ok && view.ReclaimsFocus() {
+		// PROTOTYPE: a command-owned view (the thin agent client) takes its
+		// focus back; there are no rows or prompt behind it.
+		a.followOutput, a.returnToInput = false, false
+		fe.tui.SetFocus(fe.commandView)
+		fe.refreshKeymap()
+		return
+	}
 	if a.followOutput {
 		// The jump only borrowed the cursor: resume following output, or the
 		// agent's next lines would be cropped below the approval's row.

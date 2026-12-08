@@ -617,6 +617,16 @@ func (ctx commandViewContext) SpanList(root func() dagui.SpanID, include func() 
 	return newSpanListView(ctx.fe, root, include)
 }
 
+func (ctx commandViewContext) PendingApprovals() []tuist.Component {
+	var views []tuist.Component
+	for _, a := range ctx.fe.approvals {
+		if a.view != nil && !a.finished {
+			views = append(views, a.view)
+		}
+	}
+	return views
+}
+
 type commandViewHandle struct {
 	fe *frontendPretty
 }
