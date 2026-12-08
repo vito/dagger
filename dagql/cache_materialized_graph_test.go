@@ -114,6 +114,9 @@ func graphTestApprove(name, family string, p json.RawMessage) error {
 func TestMaterializedGraphViews(t *testing.T) {
 	ctx, c, srv := persistedListTestCache(t, "")
 	srv.InstallObject(NewClass(srv, ClassOpts[*graphTestNode]{}))
+	var nilRoot *ObjectResult[*graphTestNode]
+	_, nilErr := c.ExportMaterializedGraph(ctx, nilRoot, graphTestApprove)
+	require.Error(t, nilErr)
 	leaf := persistedListTestResult(t, ctx, c, srv, "leaf", &graphTestNode{Name: "leaf"})
 	parent := persistedListTestResult(t, ctx, c, srv, "parent", &graphTestNode{Name: "nullable child", Children: []AnyResult{leaf}})
 	_, err := c.ExportMaterializedGraph(ctx, parent, graphTestApprove)
@@ -163,6 +166,10 @@ func TestMaterializedGraph(t *testing.T) {
 		require.Panics(t, func() {
 			_, _ = c.ExportMaterializedGraph(ctx, root, func(string, string, json.RawMessage) error { panic("policy") })
 		})
+		history.cacheSharedResult().openAttachment(nil)
+		_, err = c.ExportMaterializedGraph(ctx, root, graphTestApprove)
+		history.cacheSharedResult().endAttachment(nil)
+		require.ErrorContains(t, err, "not successfully attached")
 		// A transitive session requirement isn't lifted merely because its edge
 		// was provenance rather than a payload reference.
 		secret := persistCodecFrame("scoped-node", &graphTestNode{})

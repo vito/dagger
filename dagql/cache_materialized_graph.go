@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"slices"
 	"time"
 
@@ -104,7 +105,7 @@ type graphExportIDs struct{ cache *Cache }
 // Check the caller's view before reducing it to a row number. In
 // particular, Result[Typed] of an absent value has no Type to ask.
 func checkGraphView(r AnyResult) error {
-	if r != nil && r.cacheSharedResult() != nil {
+	if v := reflect.ValueOf(r); v.IsValid() && !(v.Kind() == reflect.Pointer && v.IsNil()) && r.cacheSharedResult() != nil {
 		if obj, ok := r.Unwrap().(PersistedObject); ok && obj != nil {
 			if t := obj.Type(); t != nil && t.NonNull && t.Elem == nil {
 				return nil
@@ -163,6 +164,9 @@ func (c *Cache) ExportMaterializedGraph(ctx context.Context, root AnyResult, app
 		row := rows[i]
 		c.egraphMu.RLock()
 		rev, err := c.graphRevisionLocked(row)
+		if err == nil && i == 0 {
+			err = c.checkRequirementClosureLocked(row)
+		}
 		c.egraphMu.RUnlock()
 		if err != nil {
 			return ValueBundle{}, err
@@ -203,6 +207,12 @@ func (c *Cache) ExportMaterializedGraph(ctx context.Context, root AnyResult, app
 		if err != nil {
 			return ValueBundle{}, err
 		}
+		// json.Marshal of the completed bundle compacts and HTML-escapes raw
+		// JSON. Apply policy to the bytes it will actually carry.
+		r.Envelope.ObjectJSON, err = json.Marshal(r.Envelope.ObjectJSON)
+		if err != nil {
+			return ValueBundle{}, err
+		}
 		r.ResultID = id
 		r.Envelope.ResultID = id
 		b.Values = append(b.Values, TransferredValue{Ordinal: TransferOrdinal(id), SenderNumber: id, Record: r, DependencyIDs: deps})
@@ -217,6 +227,9 @@ func (c *Cache) ExportMaterializedGraph(ctx context.Context, root AnyResult, app
 		if err != nil || rev != old {
 			return ValueBundle{}, fmt.Errorf("%w: materialized graph changed during capture", ErrPersistStateNotReady)
 		}
+	}
+	if err := c.checkRequirementClosureLocked(rows[0]); err != nil {
+		return ValueBundle{}, err
 	}
 	return b, nil
 }

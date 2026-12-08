@@ -23,6 +23,16 @@ func (c *Cache) RequiredSessionResources(ctx context.Context, res AnyResult) ([]
 	if row == nil || row.id == 0 || c.resultsByID[row.id] != row {
 		return nil, errors.New("session resource requirements: result is not attached to this cache")
 	}
+	if err := c.checkRequirementClosureLocked(row); err != nil {
+		return nil, err
+	}
+	if row.requiredSessionResources == nil {
+		return nil, nil
+	}
+	return row.requiredSessionResources.Slice(), nil
+}
+
+func (c *Cache) checkRequirementClosureLocked(row *sharedResult) error {
 	// The effective set on a settled parent is not final if an explicit
 	// dependency is still installing its own children. Fail closed rather
 	// than waiting or evaluating that child. This inspection deliberately
@@ -34,7 +44,7 @@ func (c *Cache) RequiredSessionResources(ctx context.Context, res AnyResult) ([]
 		pending = pending[:len(pending)-1]
 		switch n.attachmentState() {
 		case resultAttachmentOpen, resultAttachmentFailed:
-			return nil, fmt.Errorf("session resource requirements: result %d dependencies not successfully attached", n.id)
+			return fmt.Errorf("session resource requirements: result %d dependencies not successfully attached", n.id)
 		}
 		for _, id := range n.deps {
 			if seen[id] {
@@ -43,15 +53,12 @@ func (c *Cache) RequiredSessionResources(ctx context.Context, res AnyResult) ([]
 			seen[id] = true
 			d := c.resultsByID[id]
 			if d == nil {
-				return nil, fmt.Errorf("session resource requirements: missing dependency %d", id)
+				return fmt.Errorf("session resource requirements: missing dependency %d", id)
 			}
 			pending = append(pending, d)
 		}
 	}
-	if row.requiredSessionResources == nil {
-		return nil, nil
-	}
-	return row.requiredSessionResources.Slice(), nil
+	return nil
 }
 
 // SessionResourceStage is an all-or-nothing group of fresh resource bindings
