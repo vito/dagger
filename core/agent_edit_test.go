@@ -31,6 +31,26 @@ func editTestRuntime(t *testing.T) (*AgentRuntime, func(string, bool) dagql.Obje
 	return rt, conversation
 }
 
+func TestAgentTailResetAfterReseed(t *testing.T) {
+	rt, conversation := editTestRuntime(t)
+	epoch, start, total, page, err := rt.TailPage(0, 0)
+	require.NoError(t, err)
+	require.Zero(t, start)
+	require.Equal(t, 1, total)
+	require.Len(t, page, 1)
+
+	require.NoError(t, rt.Reseed(t.Context(), conversation("replacement", true)))
+	generation, start, _, page, err := rt.TailPage(epoch, total)
+	require.NoError(t, err)
+	require.NotEqual(t, epoch, generation)
+	require.Zero(t, start, "a same-length replacement invalidates an otherwise valid offset")
+	require.Len(t, page, 1)
+	require.Equal(t, "replacement", page[0].TextContent())
+	_, _, _, page, err = rt.TailPage(generation, 1)
+	require.NoError(t, err)
+	require.Empty(t, page)
+}
+
 func TestConversationEditPreservesTurn(t *testing.T) {
 	rt, conversation := editTestRuntime(t)
 	rt.started, rt.turnOpen = true, true

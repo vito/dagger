@@ -1294,6 +1294,9 @@ type AgentRuntime struct {
 	// never abandons a turn or changes the caller's pause/start decisions.
 	edit         *agentConversationEdit
 	lastRevision uint64
+	// Nonzero only after a prototype cursor reader has attached. Messages
+	// are immutable, so replacing any pointer in a consumed prefix resets it.
+	tailEpoch int
 
 	// Mailbox, guarded by mu. mailbox is the FIFO of pending (not yet
 	// consumed) message IDs; messages holds every record ever enqueued —
@@ -1419,6 +1422,12 @@ func (rt *AgentRuntime) publishStateLocked() {
 // the turn) are one transition, and splitting them would let a reader observe
 // a state that no longer matches the conversation it is reading.
 func (rt *AgentRuntime) commitLast(ctx context.Context, next dagql.ObjectResult[*LLM]) {
+	if rt.tailEpoch != 0 && rt.last.Self() != nil {
+		old := rt.last.Self().Messages
+		if next.Self() == nil || len(next.Self().Messages) < len(old) || !slices.Equal(old, next.Self().Messages[:len(old)]) {
+			rt.tailEpoch++
+		}
+	}
 	rt.last = next
 	rt.lastRevision++
 	// Whatever input the new commit holds is the loop's own to step; only
@@ -1428,6 +1437,25 @@ func (rt *AgentRuntime) commitLast(ctx context.Context, next dagql.ObjectResult[
 	// idleEventDue.
 	rt.idleEventDue = true
 	rt.associateConversationLocked(ctx)
+}
+
+// TailPage reads an immutable slice of the current committed prefix. Epoch
+// and offsets are scoped to this handle in the live session (no history).
+func (rt *AgentRuntime) TailPage(epoch, after int) (gen, start, total int, page []*LLMMessage, err error) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.composing || rt.last.Self() == nil {
+		return 0, 0, 0, nil, errors.New("agent snapshot not ready")
+	}
+	if rt.tailEpoch == 0 {
+		rt.tailEpoch = 1
+	}
+	msgs := rt.last.Self().Messages
+	if epoch != rt.tailEpoch || after < 0 || after > len(msgs) {
+		after = 0
+	}
+	end := after + min(32, len(msgs)-after)
+	return rt.tailEpoch, after, len(msgs), msgs[after:end:end], nil
 }
 
 // State projects the entry's lifecycle state from its facts.

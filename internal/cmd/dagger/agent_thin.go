@@ -60,9 +60,12 @@ func thinAgentMode() bool {
 var (
 	protoThinFlag  bool
 	protoModelFlag string
+	protoDeltaFlag bool
 )
 
 func init() {
+	agentCmd.Flags().BoolVar(&protoDeltaFlag, "proto-delta", false, "Use cursor pages instead of full lists in thin mode")
+	_ = agentCmd.Flags().MarkHidden("proto-delta")
 	agentCmd.Flags().BoolVar(&protoThinFlag, "proto-thin", false, "PROTOTYPE: thin client (DAGGER_AGENT_THIN)")
 	agentCmd.Flags().StringVar(&protoModelFlag, "proto-model", "", "PROTOTYPE: the spawned agent's model (DAGGER_AGENT_MODEL)")
 	_ = agentCmd.Flags().MarkHidden("proto-thin")
@@ -256,6 +259,7 @@ type thinMessage struct {
 }
 
 type thinSnapshot struct {
+	Tail     string `json:"tail"`
 	State    string `json:"state"`
 	Error    string `json:"error"`
 	Snapshot struct {
@@ -287,6 +291,13 @@ const thinSnapshotQuery = `query ThinSnapshot($handle: String!, $name: String!) 
   }
 }`
 
+const thinDeltaQuery = `query ThinDelta($handle: String!, $name: String!, $epoch: Int!, $after: Int!) {
+  llm { agent(handle: $handle, name: $name) {
+    state error tail: __protoTail(epoch: $epoch, after: $after)
+    snapshot { tokenUsage { inputTokens outputTokens totalTokens } }
+  } }
+}`
+
 const thinStateQuery = `query ThinState($handle: String!, $name: String!) {
   llm { agent(handle: $handle, name: $name) { state } }
 }`
@@ -315,7 +326,9 @@ type thinController struct {
 	seq     int
 	fetches int
 	// fetched is the message count last rendered for the focus.
-	fetched int
+	fetched  int
+	epoch    int
+	focusGen int
 
 	wake chan struct{}
 	quit context.CancelFunc
@@ -426,36 +439,68 @@ func (c *thinController) fetch(ctx context.Context) error {
 			Agent thinSnapshot `json:"agent"`
 		} `json:"llm"`
 	}
+	c.mu.Lock()
+	epoch, after, gen := c.epoch, c.fetched, c.focusGen
+	c.mu.Unlock()
+	query, op, vars := thinSnapshotQuery, "ThinSnapshot", c.vars(a)
+	if protoDeltaFlag {
+		query, op = thinDeltaQuery, "ThinDelta"
+		vars["epoch"], vars["after"] = epoch, after
+	}
 	start := time.Now()
-	err := c.do(engine.ContextWithTelemetrySuppression(ctx), thinSnapshotQuery, "ThinSnapshot", c.vars(a), &res)
+	err := c.do(engine.ContextWithTelemetrySuppression(ctx), query, op, vars, &res)
 	took := time.Since(start)
 	if err != nil {
 		return err
 	}
 	snap := res.LLM.Agent
+	msgs := snap.Snapshot.Messages
+	startIndex, n := 0, len(msgs)
+	if protoDeltaFlag {
+		var page struct {
+			Epoch, Start, Total int
+			Messages            []thinMessage
+		}
+		if err := json.Unmarshal([]byte(snap.Tail), &page); err != nil {
+			return err
+		}
+		if page.Epoch != epoch && page.Start != 0 || page.Start != 0 && page.Start != after || page.Start+len(page.Messages) > page.Total {
+			return fmt.Errorf("inconsistent transcript cursor: %d:%d", page.Epoch, page.Start)
+		}
+		msgs, epoch, startIndex = page.Messages, page.Epoch, page.Start
+		n = startIndex + len(msgs)
+		if n < page.Total {
+			c.poke()
+		}
+	}
 	c.mu.Lock()
-	if c.focus != a.handle {
+	if c.focus != a.handle || c.focusGen != gen {
 		c.mu.Unlock()
 		return nil
 	}
 	c.fetches++
 	fetches := c.fetches
 	from := c.fetched
-	if from > len(snap.Snapshot.Messages) {
-		from = 0
+	if protoDeltaFlag {
+		from = startIndex
+	} else {
+		if from > n {
+			from = 0
+		}
+		msgs = msgs[from:]
 	}
-	c.fetched = len(snap.Snapshot.Messages)
+	c.fetched, c.epoch = n, epoch
 	if cur := c.agents[a.handle]; cur != nil && snap.State != "" {
 		cur.state = snap.State
 	}
 	c.mu.Unlock()
 
 	var lines []string
-	for _, m := range snap.Snapshot.Messages[from:] {
+	for _, m := range msgs {
 		lines = append(lines, thinMessageLines(m)...)
 	}
 	status := fmt.Sprintf("%s (%s) %s · %d messages · tokens in %d out %d · fetch #%d %s",
-		a.name, shortHandle(a.handle), strings.ToLower(snap.State), len(snap.Snapshot.Messages),
+		a.name, shortHandle(a.handle), strings.ToLower(snap.State), n,
 		snap.Snapshot.TokenUsage.InputTokens, snap.Snapshot.TokenUsage.OutputTokens, fetches, took.Round(time.Millisecond))
 	if snap.Error != "" {
 		status += " · error: " + firstLine(snap.Error)
@@ -573,6 +618,22 @@ func (c *thinController) command(ctx context.Context, line string) {
 		notice("focused " + arg)
 		c.poke()
 		return
+	case line == "/verify-tail" && c.ui != nil:
+		// Once, AFTER the heap and result-count samples: compare the actual
+		// accumulated render with a fresh render of the original full query.
+		var full struct{ LLM struct{ Agent thinSnapshot } }
+		if err := c.do(engine.ContextWithTelemetrySuppression(ctx), thinSnapshotQuery, "ThinSnapshot", c.vars(c.focused()), &full); err != nil {
+			notice(err.Error())
+			return
+		}
+		var want []string
+		for _, msg := range full.LLM.Agent.Snapshot.Messages {
+			want = append(want, thinMessageLines(msg)...)
+		}
+		c.ui.update(func(v *thinView) {
+			v.notice = fmt.Sprintf("full snapshot: %d messages, lines got/want %d/%d, exact ordered match: %t", len(full.LLM.Agent.Snapshot.Messages), len(v.lines), len(want), slices.Equal(v.lines, want))
+		})
+		return
 	case line == "/interrupt":
 		c.interrupt(ctx)
 		return
@@ -633,6 +694,8 @@ func (c *thinController) setFocus(arg string) error {
 	}
 	c.mu.Lock()
 	c.focus = target.handle
+	c.focusGen++
+	c.epoch = 0
 	c.fetched = 0
 	c.mu.Unlock()
 	if c.ui != nil {

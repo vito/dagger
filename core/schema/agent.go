@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 
 	"github.com/dagger/dagger/core"
@@ -35,6 +36,7 @@ func (s agentSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	dagql.Fields[*core.Agent]{
+		dagql.NodeFunc("__protoTail", s.tail).DoNotCache("Reads the live committed message cursor."),
 		// Private CLI control protocol: edits suspend at a step boundary, not
 		// by injecting a prompt or abandoning the consumed turn via reseed.
 		dagql.NodeFunc("__beginEdit", s.beginEdit).
@@ -252,6 +254,44 @@ func agentSelfID(ctx context.Context, parent dagql.ObjectResult[*core.Agent]) (r
 		return res, fmt.Errorf("agent ID: %w", err)
 	}
 	return dagql.NewResultForCurrentCall(ctx, dagql.NewID[*core.Agent](parentID))
+}
+
+// tail deliberately returns a single uncached scalar. Selecting messages or
+// their content through dagql creates result nodes for each snapshot receiver.
+func (s agentSchema) tail(ctx context.Context, parent dagql.ObjectResult[*core.Agent], args struct{ Epoch, After int }) (string, error) {
+	agents, err := agentRuntimes(ctx)
+	if err != nil {
+		return "", err
+	}
+	rt, found, err := agents.Get(ctx, parent)
+	if err != nil {
+		return "", err
+	}
+	if !found {
+		return "", fmt.Errorf("no runtime for %q", parent.Self().Handle)
+	}
+	epoch, start, total, msgs, err := rt.TailPage(args.Epoch, args.After)
+	if err != nil {
+		return "", err
+	}
+	page := struct {
+		Epoch, Start, Total int
+		Messages            []map[string]any
+	}{Epoch: epoch, Start: start, Total: total}
+	for _, m := range msgs {
+		row := map[string]any{"role": m.Role}
+		if o := m.Origin; o != nil {
+			row["origin"] = map[string]any{"kind": o.Kind, "agentName": o.AgentName, "ref": o.Ref}
+		}
+		blocks := make([]map[string]any, 0, len(m.Content))
+		for _, b := range m.Content {
+			blocks = append(blocks, map[string]any{"kind": b.Kind, "text": b.Text, "toolName": b.ToolName, "arguments": string(b.Arguments), "errored": b.Errored})
+		}
+		row["content"] = blocks
+		page.Messages = append(page.Messages, row)
+	}
+	data, err := json.Marshal(page)
+	return string(data), err
 }
 
 func (s agentSchema) state(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (core.AgentState, error) {
