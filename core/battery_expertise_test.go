@@ -1,7 +1,6 @@
 package core
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
@@ -59,6 +58,22 @@ func TestBatteryExpertiseExactRole(t *testing.T) {
 	require.ErrorContains(t, err, "provenance")
 }
 
+func TestBatteryExpertiseProjectedDependencies(t *testing.T) {
+	p := batteryExpertise{Module: &batteryDangModule{Manifest: snapshotEdge{Row: 3}, Program: snapshotEdge{Row: 7}}, URI: "dag://staff/worker", ContextWorkspace: snapshotEdge{Row: 5}, Receiver: snapshotEdge{Row: 11}}
+	var visited []uint64
+	err := p.snapshotEdges(func(e *snapshotEdge) error {
+		visited = append(visited, e.Row)
+		e.Row += 100
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []uint64{3, 7, 5, 11}, visited)
+	require.True(t, p.Workspace.Empty())
+	require.Equal(t, uint64(105), p.ContextWorkspace.Row)
+	require.Equal(t, uint64(111), p.Receiver.Row)
+	require.Equal(t, "dag://staff/worker", p.URI)
+}
+
 func TestBatteryExpertiseRejectBeforeModuleLoad(t *testing.T) {
 	r := new(BatteryReader) // no server or slot reader: must not attempt a load
 	for _, desc := range []batteryExpertise{
@@ -66,12 +81,10 @@ func TestBatteryExpertiseRejectBeforeModuleLoad(t *testing.T) {
 		{Module: &batteryDangModule{Name: "staff"}, URI: "dag://editor/agent", Identity: "anything"},
 		{Module: &batteryDangModule{Name: "staff"}, URI: "dag://staff/worker?tool=*", Identity: "anything"},
 		{Module: &batteryDangModule{Name: "editor"}, URI: "dag://editor/worker", Identity: "anything"},
-		{Module: &batteryDangModule{Name: "staff"}, URI: "dag://staff/agent", Identity: "anything", Workspace: "a", ContextWorkspace: "b"},
+		{Module: &batteryDangModule{Name: "staff"}, URI: "dag://staff/agent", Identity: "anything", Workspace: snapshotEdge{Row: 1}, ContextWorkspace: snapshotEdge{Row: 2}},
 		{},
 	} {
-		b, err := json.Marshal(desc)
-		require.NoError(t, err)
-		_, err = r.expertise(t.Context(), b)
+		_, err := r.expertise(t.Context(), &desc)
 		require.Error(t, err)
 	}
 }

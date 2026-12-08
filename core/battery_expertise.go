@@ -1,11 +1,8 @@
 package core
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"io"
 	"slices"
 
 	"github.com/dagger/dagger/core/artifact"
@@ -36,9 +33,25 @@ type batteryExpertise struct {
 	URI              string             `json:"uri"`                     // exact module-qualified path, relative to its captured workspace
 	Identity         string             `json:"identity"`                // must match the actual reconstructed entry
 	TypeDimension    string             `json:"typeDimension,omitempty"` // workspace-local display name, never used to select code
-	Workspace        string             `json:"workspace,omitempty"`
-	ContextWorkspace string             `json:"contextWorkspace,omitempty"`
-	Receiver         string             `json:"receiver,omitempty"`
+	Workspace        snapshotEdge       `json:"workspace,omitempty"`
+	ContextWorkspace snapshotEdge       `json:"contextWorkspace,omitempty"`
+	Receiver         snapshotEdge       `json:"receiver,omitempty"`
+}
+
+func (*batteryExpertise) snapshotName() string { return "FrozenExpertise" }
+
+func (p *batteryExpertise) snapshotEdges(visit func(*snapshotEdge) error) error {
+	if err := p.Module.snapshotEdges(visit); err != nil {
+		return err
+	}
+	for _, edge := range []*snapshotEdge{&p.Workspace, &p.ContextWorkspace, &p.Receiver} {
+		if !edge.Empty() {
+			if err := visit(edge); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func describeBatteryExpertise(e *Expertise) (*batteryExpertise, error) {
@@ -94,7 +107,7 @@ func describeBatteryExpertise(e *Expertise) (*batteryExpertise, error) {
 	return &batteryExpertise{URI: uri, Identity: id, TypeDimension: a.DimensionNames["type:"+a.TypeName]}, nil
 }
 
-func (w *BatteryWriter) expertise(ctx context.Context, obj dagql.ObjectResult[*Expertise]) (json.RawMessage, error) {
+func (w *BatteryWriter) expertise(ctx context.Context, obj dagql.ObjectResult[*Expertise]) (dagql.AnyObjectResult, error) {
 	e := obj.Self()
 	p, err := describeBatteryExpertise(e)
 	if err != nil {
@@ -106,31 +119,25 @@ func (w *BatteryWriter) expertise(ctx context.Context, obj dagql.ObjectResult[*E
 		return nil, err
 	}
 	if a.Workspace.Self() != nil {
-		p.Workspace, err = w.put(ctx, a.Workspace)
+		p.Workspace, err = w.edge(ctx, a.Workspace)
 	} else if a.ContextWorkspace.Self() != nil {
-		p.ContextWorkspace, err = w.put(ctx, a.ContextWorkspace)
+		p.ContextWorkspace, err = w.edge(ctx, a.ContextWorkspace)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if v := a.Node.Parent.RootValue; v != nil {
-		p.Receiver, err = w.put(ctx, v)
+		p.Receiver, err = w.edge(ctx, v)
 		if err != nil {
 			return nil, err
 		}
 	}
-	return json.Marshal(p)
+	return freezePayload(ctx, w, p)
 }
 
-func (r *BatteryReader) expertise(ctx context.Context, raw json.RawMessage) (dagql.ObjectResult[*Expertise], error) {
+func (r *BatteryReader) expertise(ctx context.Context, p *batteryExpertise) (dagql.ObjectResult[*Expertise], error) {
 	var zero dagql.ObjectResult[*Expertise]
-	var p batteryExpertise
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&p); err != nil {
-		return zero, err
-	}
-	if dec.Decode(new(any)) != io.EOF || p.Module == nil || p.Identity == "" || (p.Workspace != "" && p.ContextWorkspace != "") {
+	if p == nil || p.Module == nil || p.Identity == "" || (!p.Workspace.Empty() && !p.ContextWorkspace.Empty()) {
 		return zero, fmt.Errorf("invalid expertise descriptor")
 	}
 	field, ok := batteryRole(p.Module.Name, p.URI)
@@ -147,8 +154,8 @@ func (r *BatteryReader) expertise(ctx context.Context, raw json.RawMessage) (dag
 	// Schema metadata only, from the verified module plus core. No workspace
 	// discovery, constructor evaluation, module transport or role invocation.
 	var receiver dagql.AnyObjectResult
-	if p.Receiver != "" {
-		v, err := r.get(ctx, p.Receiver)
+	if !p.Receiver.Empty() {
+		v, err := r.value(ctx, p.Receiver)
 		if err != nil {
 			return zero, err
 		}
@@ -156,13 +163,13 @@ func (r *BatteryReader) expertise(ctx context.Context, raw json.RawMessage) (dag
 			return zero, fmt.Errorf("missing expertise receiver")
 		}
 		o, ok := dagql.UnwrapAs[*ModuleObject](v)
-		// Module-object slots are restored by the same exact pinned codec. A
-		// new result per slot need not have the very same engine handle.
+		// The receiver's schema belongs to its own rebuilt module. Its handle
+		// may differ, but its code and authority-bearing origin must match.
 		if !ok || o == nil || o.Module.Self() == nil || o.Module.Self().Name() != p.Module.Name || o.ArtifactView != nil || o.CollectionBase != nil {
 			return zero, fmt.Errorf("expertise receiver provenance mismatch")
 		}
 		src := o.Module.Self().GetSource()
-		if src == nil || src.Git == nil || src.Git.Commit != p.Module.Commit {
+		if src == nil || !p.Module.matchesOrigin(src.Git) {
 			return zero, fmt.Errorf("expertise receiver pin mismatch")
 		}
 		mod, receiver = o.Module, v
@@ -179,20 +186,16 @@ func (r *BatteryReader) expertise(ctx context.Context, raw json.RawMessage) (dag
 	if err != nil {
 		return zero, err
 	}
-	slot := p.Workspace
-	if slot == "" {
-		slot = p.ContextWorkspace
+	edge := p.Workspace
+	if edge.Empty() {
+		edge = p.ContextWorkspace
 	}
-	if slot != "" {
-		v, err := r.get(ctx, slot)
+	if !edge.Empty() {
+		ws, err := thawEdge[*Workspace](ctx, r, edge)
 		if err != nil {
 			return zero, err
 		}
-		ws, ok := v.(dagql.ObjectResult[*Workspace])
-		if !ok || ws.Self() == nil {
-			return zero, fmt.Errorf("expertise workspace slot is not a Workspace")
-		}
-		if p.Workspace != "" {
+		if !p.Workspace.Empty() {
 			entry.Artifact.Workspace = ws
 		} else {
 			entry.Artifact.ContextWorkspace = ws

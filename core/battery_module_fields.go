@@ -12,6 +12,127 @@ import (
 	"github.com/dagger/dagger/dagql/call"
 )
 
+// storeState takes the already layout-checked, detached map returned by
+// batteryDangFields. Move the two Workspace-bearing fields out of SDK JSON;
+// their positions are fixed by this pin, not by the strings in the value.
+func (p *batteryDangObject) storeState(fields map[string]any) error {
+	if p.Module.Name == "committer" && p.Type == "Committer" {
+		saved, ok := fields["savedWorkspaces"].(map[string]any)
+		if !ok {
+			return fmt.Errorf("missing saved workspaces")
+		}
+		ws := &batteryCommitterWorkspaces{Saved: make(map[string]*snapshotEdge, len(saved))}
+		for k, val := range saved {
+			edge, ok := val.(snapshotEdge)
+			if !ok || edge.Empty() {
+				return fmt.Errorf("saved workspace %q missing projected edge", k)
+			}
+			ws.Saved[k] = &edge
+		}
+		if origin := fields["rebaseOrigin"]; origin != nil {
+			edge, ok := origin.(snapshotEdge)
+			if !ok || edge.Empty() {
+				return fmt.Errorf("rebase origin missing projected edge")
+			}
+			ws.Origin = edge
+		}
+		p.Workspaces = ws
+		delete(fields, "savedWorkspaces")
+		delete(fields, "rebaseOrigin")
+	}
+	p.Fields = fields
+	return nil
+}
+
+func (p *batteryDangObject) loadState() (map[string]any, error) {
+	fields := maps.Clone(p.Fields) // don't mutate the immutable projection
+	if fields == nil {
+		return nil, fmt.Errorf("missing module state")
+	}
+	if (p.Module.Name == "committer" && p.Type == "Committer") != (p.Workspaces != nil) {
+		return nil, fmt.Errorf("wrong workspace state for %s.%s", p.Module.Name, p.Type)
+	}
+	if ws := p.Workspaces; ws != nil {
+		for _, k := range []string{"savedWorkspaces", "rebaseOrigin"} {
+			if _, ok := fields[k]; ok {
+				return nil, fmt.Errorf("unexpected workspace field %q in SDK JSON", k)
+			}
+		}
+		if ws.Saved == nil {
+			return nil, fmt.Errorf("missing saved workspaces")
+		}
+		saved := make(map[string]any, len(ws.Saved))
+		for k, e := range ws.Saved {
+			if e == nil || e.Empty() {
+				return nil, fmt.Errorf("empty saved workspace edge for %q", k)
+			}
+			saved[k] = *e
+		}
+		fields["savedWorkspaces"] = saved
+		fields["rebaseOrigin"] = nil
+		if !ws.Origin.Empty() {
+			fields["rebaseOrigin"] = ws.Origin
+		}
+	}
+	return fields, nil
+}
+
+// Logical references are capability requirements, not graph children. Only
+// these two positions in the pinned Staff implementation can contain them.
+// The reader separately validates each field's exact SDK representation.
+func (p *batteryDangObject) snapshotPeerHandles() []string {
+	if p.Module == nil || p.Module.Name != "staff" {
+		return nil
+	}
+	switch p.Type {
+	case "StaffPeers":
+		h, _ := p.Fields["me"].(string)
+		return []string{h}
+	case "Staff":
+		agents, _ := p.Fields["agents"].(map[string]any)
+		hs := make([]string, 0, len(agents))
+		for _, v := range agents {
+			h, _ := v.(string)
+			hs = append(hs, h)
+		}
+		slices.Sort(hs)
+		return slices.Compact(hs)
+	default:
+		return nil
+	}
+}
+
+func (d *batteryDangModule) snapshotEdges(visit func(*snapshotEdge) error) error {
+	if d == nil || d.Manifest.Empty() || d.Program.Empty() {
+		return fmt.Errorf("missing pinned module files")
+	}
+	if err := visit(&d.Manifest); err != nil {
+		return err
+	}
+	return visit(&d.Program)
+}
+
+func (p *batteryDangObject) snapshotEdges(visit func(*snapshotEdge) error) error {
+	if err := p.Module.snapshotEdges(visit); err != nil {
+		return err
+	}
+	if ws := p.Workspaces; ws != nil {
+		for _, k := range slices.Sorted(maps.Keys(ws.Saved)) {
+			e := ws.Saved[k]
+			if e == nil || e.Empty() {
+				return fmt.Errorf("missing edge for saved workspace %q", k)
+			}
+			if err := visit(e); err != nil {
+				return err
+			}
+		}
+		if !ws.Origin.Empty() {
+			return visit(&ws.Origin)
+		}
+	}
+	return nil
+}
+
 // Private Dang fields (let) are SDK state, absent from the GraphQL schema.
 // These layouts go with the content pins in batteryDangPins, not with a type
 // name from the caller's workspace. The checkpoint cannot supply a layout.
@@ -166,15 +287,15 @@ func (w *BatteryWriter) encodeDangRef(ctx context.Context, t string, v any) (any
 	if obj.Type().Name() != t {
 		return nil, fmt.Errorf("handle resolved to %s, not %s", obj.Type().Name(), t)
 	}
-	return w.put(ctx, obj)
+	return w.edge(ctx, obj)
 }
 
 func (r *BatteryReader) decodeDangRef(ctx context.Context, t string, v any) (any, error) {
-	key, ok := v.(string)
-	if !ok || key == "" {
-		return nil, fmt.Errorf("expected %s checkpoint reference", t)
-	}
 	if t == "Agent" {
+		key, ok := v.(string)
+		if !ok || key == "" {
+			return nil, fmt.Errorf("expected logical Agent reference")
+		}
 		id, err := BatteryAgentID(ctx, key)
 		if err != nil {
 			return nil, err
@@ -184,12 +305,9 @@ func (r *BatteryReader) decodeDangRef(ctx context.Context, t string, v any) (any
 		}
 		return r.srv.Load(ctx, id)
 	}
-	obj, err := r.get(ctx, key)
-	if err != nil {
-		return nil, err
+	edge, ok := v.(snapshotEdge)
+	if t != "Workspace" || !ok || edge.Empty() {
+		return nil, fmt.Errorf("expected Workspace edge, got %T", v)
 	}
-	if obj == nil || obj.Type().Name() != t {
-		return nil, fmt.Errorf("slot %q is not %s", key, t)
-	}
-	return obj, nil
+	return thawEdge[*Workspace](ctx, r, edge)
 }

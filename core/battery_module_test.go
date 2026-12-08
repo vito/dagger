@@ -3,11 +3,11 @@ package core
 import (
 	"context"
 	"encoding/json"
-	"github.com/dagger/dagger/dagql"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/stretchr/testify/require"
 )
@@ -61,6 +61,58 @@ func TestBatteryDangReferencePositions(t *testing.T) {
 	require.Equal(t, []any{[]any{"Agent", "peer-id"}, []any{"Agent", "self-id"}}, refs)
 }
 
+func TestBatteryDangPeerRequirements(t *testing.T) {
+	p := batteryDangObject{Module: &batteryDangModule{Name: "staff"}, Type: "Staff", Fields: map[string]any{
+		"agents": map[string]any{"chief": "aa", "worker": "zz", "same": "aa"}, "workerPrompt": "not-a-capability",
+	}}
+	require.Equal(t, []string{"aa", "zz"}, p.snapshotPeerHandles())
+	p.Type = "StaffPeers"
+	p.Fields = map[string]any{"me": "aa"}
+	require.Equal(t, []string{"aa"}, p.snapshotPeerHandles())
+	p.Module.Name = "editor"
+	require.Empty(t, p.snapshotPeerHandles())
+}
+
+func TestBatteryDangProjectWorkspaceEdges(t *testing.T) {
+	// saved map keys and scalar SDK fields may themselves look like wire refs.
+	// They remain unchanged even while every declared child is relocated.
+	p := batteryDangObject{Module: &batteryDangModule{Name: "committer", Manifest: snapshotEdge{Row: 2}, Program: snapshotEdge{Row: 9}}, Type: "Committer"}
+	const literal = `{"row":3}`
+	err := p.storeState(map[string]any{
+		"savedWorkspaces": map[string]any{literal: snapshotEdge{Row: 5}, "a": snapshotEdge{Row: 3}},
+		"rebaseOrigin":    snapshotEdge{Row: 3}, "systemPrompt": literal,
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{"systemPrompt": literal}, p.Fields)
+	var visited []uint64
+	err = p.snapshotEdges(func(e *snapshotEdge) error {
+		visited = append(visited, e.Row)
+		e.Row += 100
+		return nil
+	})
+	require.NoError(t, err)
+	require.Equal(t, []uint64{2, 9, 3, 5, 3}, visited) // sorted map keys
+	fields, err := p.loadState()
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{literal: snapshotEdge{Row: 105}, "a": snapshotEdge{Row: 103}}, fields["savedWorkspaces"])
+	require.Equal(t, snapshotEdge{Row: 103}, fields["rebaseOrigin"])
+	require.Equal(t, literal, fields["systemPrompt"])
+	p.Fields["rebaseOrigin"] = "s0"
+	_, err = p.loadState()
+	require.ErrorContains(t, err, "unexpected workspace field")
+	p.Type = "Staff"
+	_, err = p.loadState()
+	require.ErrorContains(t, err, "wrong workspace state")
+}
+
+func TestBatteryExpertiseReceiverOrigin(t *testing.T) {
+	p := batteryDangModule{Name: "staff", Commit: batteryDangPins["staff"].commit, Clone: "https://github.com/vito/agents", Version: "main", Ref: "refs/heads/main"}
+	g := GitModuleSource{Commit: p.Commit, CloneRef: p.Clone, Version: p.Version, Ref: p.Ref}
+	require.True(t, p.matchesOrigin(&g))
+	g.Version = "other" // pinned code alone doesn't bind the receiver's origin
+	require.False(t, p.matchesOrigin(&g))
+}
+
 func TestBatteryDangExecutableInventory(t *testing.T) {
 	root := t.TempDir()
 	write := func(name string) {
@@ -103,7 +155,7 @@ func TestBatteryDangRefusesUnknownState(t *testing.T) {
 	require.Error(t, err)
 	_, err = (&BatteryReader{}).decodeDangRef(t.Context(), "Agent", "unstaged")
 	require.Error(t, err)
-	_, err = (&BatteryReader{}).pinnedDangModule(t.Context(), &batteryDangModule{Name: "editor", Commit: "unknown", Manifest: "f", Program: "p"})
+	_, err = (&BatteryReader{}).pinnedDangModule(t.Context(), &batteryDangModule{Name: "editor", Commit: "unknown"})
 	require.Error(t, err)
 	require.Error(t, batteryCheckDangFile([]byte("something else"), batteryDangPins["editor"].programHash))
 }

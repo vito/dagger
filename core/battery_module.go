@@ -1,13 +1,10 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
-	"io"
 	"path"
 	"strings"
 
@@ -29,10 +26,10 @@ var batteryDangPins = map[string]batteryDangPin{
 }
 
 type batteryDangModule struct {
-	Name     string `json:"name"`
-	Commit   string `json:"commit"`
-	Manifest string `json:"manifest"` // File slots
-	Program  string `json:"program"`
+	Name     string       `json:"name"`
+	Commit   string       `json:"commit"`
+	Manifest snapshotEdge `json:"manifest"` // verified File values, not source recipes
+	Program  snapshotEdge `json:"program"`
 	// Labels used in permission checks and provenance, never evaluated as refs.
 	Clone    string              `json:"clone"`
 	Version  string              `json:"version"`
@@ -42,7 +39,20 @@ type batteryDangModule struct {
 type batteryDangObject struct {
 	Module *batteryDangModule `json:"module"`
 	Type   string             `json:"type"`
-	Fields map[string]any     `json:"fields"`
+	// Private state follows the pinned SDK layout. Logical Agent names and
+	// ordinary JSON live here, never engine handles or ValueBundle references.
+	Fields     map[string]any              `json:"fields"`
+	Workspaces *batteryCommitterWorkspaces `json:"workspaces,omitempty"`
+}
+
+func (*batteryDangObject) snapshotName() string { return "FrozenModuleObject" }
+
+// Only the pinned Committer carries Workspace values. Model these slots as
+// ordinary declared edges; their map keys are user data, not reference paths.
+// Keep nil saved maps invalid and empty saved maps distinct from missing state.
+type batteryCommitterWorkspaces struct {
+	Saved  map[string]*snapshotEdge `json:"saved"`
+	Origin snapshotEdge             `json:"origin,omitempty"`
 }
 
 // Reject unrelated origins and injected URL/fragment syntax. Version and ref
@@ -66,6 +76,10 @@ func (d *batteryDangModule) validOrigin(p batteryDangPin) bool {
 		}
 	}
 	return true
+}
+
+func (d *batteryDangModule) matchesOrigin(g *GitModuleSource) bool {
+	return g != nil && g.CloneRef == d.Clone && g.Commit == d.Commit && g.Version == d.Version && g.Ref == d.Ref && g.Selector == d.Selector
 }
 
 func (d *batteryDangModule) symbolic(p batteryDangPin) string {
@@ -108,20 +122,20 @@ func (w *BatteryWriter) pinnedDangModule(ctx context.Context, mod dagql.ObjectRe
 	if src.ContextDirectory.Self() == nil || src.Git.UnfilteredContextDir.Self() == nil {
 		return nil, fmt.Errorf("module %s missing captured directories", m.Name())
 	}
-	fileSlot := func(dir dagql.ObjectResult[*Directory], name, hash string) (string, error) {
+	fileEdge := func(dir dagql.ObjectResult[*Directory], name, hash string) (snapshotEdge, error) {
 		var file dagql.ObjectResult[*File]
 		err := w.srv.Select(ctx, dir, &file, dagql.Selector{Field: "file", Args: []dagql.NamedInput{{Name: "path", Value: dagql.String(path.Join(p.root, name))}}})
 		if err != nil {
-			return "", err
+			return snapshotEdge{}, err
 		}
 		b, err := file.Self().Contents(ctx, file, nil, nil)
 		if err != nil {
-			return "", err
+			return snapshotEdge{}, err
 		}
 		if err := batteryCheckDangFile(b, hash); err != nil {
-			return "", err
+			return snapshotEdge{}, err
 		}
-		return w.put(ctx, file)
+		return w.edge(ctx, file)
 	}
 	payload := &batteryDangModule{Name: m.Name(), Commit: p.commit, Clone: src.Git.CloneRef, Version: src.Git.Version, Ref: src.Git.Ref, Selector: src.Git.Selector}
 	if !payload.validOrigin(p) || src.Git.Symbolic != payload.symbolic(p) || src.Git.VersionQuery != "" || src.Workspace.Self() != nil {
@@ -131,11 +145,11 @@ func (w *BatteryWriter) pinnedDangModule(ctx context.Context, mod dagql.ObjectRe
 		return nil, fmt.Errorf("verify %s source inventory: %w", m.Name(), err)
 	}
 	var err error
-	payload.Manifest, err = fileSlot(src.ContextDirectory, "dagger-module.toml", p.manifestHash)
+	payload.Manifest, err = fileEdge(src.ContextDirectory, "dagger-module.toml", p.manifestHash)
 	if err != nil {
 		return nil, fmt.Errorf("capture %s manifest: %w", m.Name(), err)
 	}
-	payload.Program, err = fileSlot(src.ContextDirectory, "main.dang", p.programHash)
+	payload.Program, err = fileEdge(src.ContextDirectory, "main.dang", p.programHash)
 	if err != nil {
 		return nil, fmt.Errorf("capture %s program: %w", m.Name(), err)
 	}
@@ -147,21 +161,20 @@ func (r *BatteryReader) pinnedDangModule(ctx context.Context, data *batteryDangM
 		return mod, fmt.Errorf("missing module descriptor")
 	}
 	p, ok := batteryDangPins[data.Name]
-	if !ok || !data.validOrigin(p) || data.Commit != p.commit || data.Manifest == "" || data.Program == "" {
+	if !ok || !data.validOrigin(p) || data.Commit != p.commit || data.Manifest.Empty() || data.Program.Empty() {
 		return mod, fmt.Errorf("unknown module pin or missing executable inputs for %q", data.Name)
 	}
 	var dir dagql.ObjectResult[*Directory]
 	if err := r.srv.Select(ctx, r.srv.Root(), &dir, dagql.Selector{Field: "directory"}); err != nil {
 		return mod, err
 	}
-	for _, f := range []struct{ slot, name, hash string }{{data.Manifest, "dagger-module.toml", p.manifestHash}, {data.Program, "main.dang", p.programHash}} {
-		res, err := r.get(ctx, f.slot)
+	for _, f := range []struct {
+		edge       snapshotEdge
+		name, hash string
+	}{{data.Manifest, "dagger-module.toml", p.manifestHash}, {data.Program, "main.dang", p.programHash}} {
+		file, err := thawEdge[*File](ctx, r, f.edge)
 		if err != nil {
-			return mod, err
-		}
-		file, ok := res.(dagql.ObjectResult[*File])
-		if !ok || file.Self() == nil {
-			return mod, fmt.Errorf("module %s: slot for %s not File", data.Name, f.name)
+			return mod, fmt.Errorf("module %s: %s: %w", data.Name, f.name, err)
 		}
 		b, err := file.Self().Contents(ctx, file, nil, nil)
 		if err != nil {
@@ -200,7 +213,7 @@ func (r *BatteryReader) pinnedDangModule(ctx context.Context, data *batteryDangM
 	return mod, err
 }
 
-func (w *BatteryWriter) moduleObject(ctx context.Context, obj dagql.AnyObjectResult) (json.RawMessage, error) {
+func (w *BatteryWriter) moduleObject(ctx context.Context, obj dagql.AnyObjectResult) (dagql.AnyObjectResult, error) {
 	v, ok := dagql.UnwrapAs[*ModuleObject](obj)
 	if !ok || v == nil || v.TypeDef == nil || v.Module.Self() == nil {
 		return nil, fmt.Errorf("module object: missing module or type definition")
@@ -216,24 +229,22 @@ func (w *BatteryWriter) moduleObject(ctx context.Context, obj dagql.AnyObjectRes
 	if err != nil {
 		return nil, err
 	}
-	return json.Marshal(batteryDangObject{m, v.TypeDef.Name, fields})
-}
-
-func (r *BatteryReader) moduleObject(ctx context.Context, data json.RawMessage) (dagql.AnyObjectResult, error) {
-	var payload batteryDangObject
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&payload); err != nil {
+	p := &batteryDangObject{Module: m, Type: v.TypeDef.Name}
+	if err := p.storeState(fields); err != nil {
 		return nil, err
 	}
-	if dec.Decode(new(any)) != io.EOF {
-		return nil, fmt.Errorf("trailing module object data")
-	}
-	if payload.Module == nil {
+	return freezePayload(ctx, w, p)
+}
+
+func (r *BatteryReader) moduleObject(ctx context.Context, payload *batteryDangObject) (dagql.AnyObjectResult, error) {
+	if payload == nil || payload.Module == nil {
 		return nil, fmt.Errorf("missing defining module")
 	}
-	fields, err := batteryDangFields(ctx, payload.Module.Name, payload.Type, payload.Fields, r.decodeDangRef)
+	stored, err := payload.loadState()
+	if err != nil {
+		return nil, err
+	}
+	fields, err := batteryDangFields(ctx, payload.Module.Name, payload.Type, stored, r.decodeDangRef)
 	if err != nil {
 		return nil, err
 	}
