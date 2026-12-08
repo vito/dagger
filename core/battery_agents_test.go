@@ -43,7 +43,7 @@ func TestBatteryMailboxCommittedCut(t *testing.T) {
 	cut := func(rt *AgentRuntime) batteryAgent {
 		a, err := rt.batteryAgentLocked()
 		require.NoError(t, err)
-		a.Conversation = "llm"
+		a.Conversation = snapshotEdge{Row: 1}
 		g := batteryRoster{Version: batteryRosterVersion, Agents: []batteryAgent{a}}
 		require.NoError(t, g.validate())
 		raw, err := json.Marshal(g)

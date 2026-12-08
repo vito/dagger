@@ -2,7 +2,9 @@ package schema
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -15,6 +17,16 @@ import (
 // Runtime/codec boundary test, not a fixture for staff or workspace persistence.
 // The codec callback uses a fresh owner-marked conversation in another cache.
 func TestBatteryAgentsFreshRegistry(t *testing.T) {
+	testBatteryRegistry(t, core.CaptureBatteryAgents, core.RestoreBatteryAgents)
+}
+
+// Infer core's private roster and edge types. The fixture assigns each tip a
+// test-only row, never a source engine ID; the runtime test needn't export or
+// duplicate the projection codec.
+func testBatteryRegistry[R any, E comparable](t *testing.T,
+	capture func(context.Context, func(dagql.ObjectResult[*core.LLM]) (E, error)) (*R, error),
+	restore func(context.Context, *R, func(context.Context, E) (dagql.ObjectResult[*core.LLM], error)) error,
+) {
 	makeCache := func() *dagql.Cache {
 		cache, err := dagql.NewCache(t.Context(), "", nil, nil)
 		require.NoError(t, err)
@@ -45,9 +57,21 @@ func TestBatteryAgentsFreshRegistry(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, agent.Self().Handle, h)
 	}
-	put := func(llm dagql.ObjectResult[*core.LLM]) (string, error) { return llm.Self().OwnerAgentHandle, nil }
-	var cut []byte
-	require.Eventually(t, func() bool { cut, err = core.CaptureBatteryAgents(srcCtx, put); return err == nil }, time.Second, 5*time.Millisecond, "%v", err)
+	owners := map[E]string{}
+	put := func(llm dagql.ObjectResult[*core.LLM]) (E, error) {
+		h := llm.Self().OwnerAgentHandle
+		for edge, owner := range owners {
+			if h == owner {
+				return edge, nil
+			}
+		}
+		var edge E
+		err := json.Unmarshal([]byte(fmt.Sprintf(`{"row":%d}`, len(owners)+1)), &edge)
+		owners[edge] = h
+		return edge, err
+	}
+	var cut *R
+	require.Eventually(t, func() bool { cut, err = capture(srcCtx, put); return err == nil }, time.Second, 5*time.Millisecond, "%v", err)
 	destCache := makeCache()
 	dstCtx, dst, dstArs := agentIdentitySession(t, destCache, "battery-dest")
 	// No partially restored peers, even when get needs a cyclic reference or
@@ -56,7 +80,7 @@ func TestBatteryAgentsFreshRegistry(t *testing.T) {
 	var peerID, abortedID *call.ID
 	var peerRecipe *call.ID
 	broken := errors.New("missing conversation")
-	open := func(ctx context.Context, h string) (dagql.ObjectResult[*core.LLM], error) {
+	open := func(ctx context.Context, edge E) (dagql.ObjectResult[*core.LLM], error) {
 		for _, member := range []string{chief.Self().Handle, worker.Self().Handle} {
 			id, err := core.BatteryAgentID(ctx, member)
 			require.NoError(t, err)
@@ -70,20 +94,20 @@ func TestBatteryAgentsFreshRegistry(t *testing.T) {
 			peerRecipe, err = obj.RecipeID(ctx)
 			require.NoError(t, err)
 		}
-		return core.WithLLMOwnerAgent(ctx, agentIdentityLLM(t, ctx, dst), h)
+		return core.WithLLMOwnerAgent(ctx, agentIdentityLLM(t, ctx, dst), owners[edge])
 	}
-	err = core.RestoreBatteryAgents(dstCtx, cut, func(ctx context.Context, h string) (dagql.ObjectResult[*core.LLM], error) {
+	err = restore(dstCtx, cut, func(ctx context.Context, edge E) (dagql.ObjectResult[*core.LLM], error) {
 		n++
 		if n == 2 {
 			return dagql.ObjectResult[*core.LLM]{}, broken
 		}
-		return open(ctx, h)
+		return open(ctx, edge)
 	})
 	require.ErrorIs(t, err, broken)
 	abortedID = peerID
 	_, err = dst.Load(dstCtx, abortedID)
 	require.Error(t, err, "a failed stage must not leave an agent authority")
-	require.NoError(t, core.RestoreBatteryAgents(dstCtx, cut, open))
+	require.NoError(t, restore(dstCtx, cut, open))
 	_, err = dst.Load(dstCtx, abortedID)
 	require.Error(t, err, "a successful retry must not revive the aborted grant")
 	for _, id := range []*call.ID{peerRecipe, peerID} {
@@ -98,7 +122,7 @@ func TestBatteryAgentsFreshRegistry(t *testing.T) {
 	resource := dagql.SessionResourceHandle("agent-reference:" + inc + ":" + worker.Self().Handle)
 	_, err = destCache.ResolveSessionResource(dstCtx, "battery-dest", "battery-dest", resource)
 	require.NoError(t, err)
-	require.ErrorContains(t, core.RestoreBatteryAgents(dstCtx, cut, open), "empty open registry")
+	require.ErrorContains(t, restore(dstCtx, cut, open), "empty open registry")
 	restored, err := core.AgentReference(dstCtx, worker.Self().Handle)
 	require.NoError(t, err)
 	runtime, err := dstArs.Require(dstCtx, restored)
@@ -110,7 +134,7 @@ func TestBatteryAgentsFreshRegistry(t *testing.T) {
 	d, err := dstArs.MessageDelivery(dstCtx, rmsg)
 	require.NoError(t, err)
 	require.Equal(t, core.AgentMessageQueued, d)
-	again, err := core.CaptureBatteryAgents(dstCtx, put)
+	again, err := capture(dstCtx, put)
 	require.NoError(t, err)
-	require.JSONEq(t, string(cut), string(again), "dormant restore must not consume or re-notify")
+	require.Equal(t, cut, again, "dormant restore must not consume or re-notify")
 }

@@ -7,7 +7,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -33,7 +32,7 @@ type batteryAgent struct {
 	Handle        string                         `json:"handle"`
 	Name          string                         `json:"name"`
 	Parent        string                         `json:"parent,omitempty"`
-	Conversation  string                         `json:"conversation"`
+	Conversation  snapshotEdge                   `json:"conversation"`
 	State         AgentState                     `json:"state"`
 	Held          bool                           `json:"held,omitempty"`
 	IdleEventDue  bool                           `json:"idleEventDue,omitempty"`
@@ -64,7 +63,7 @@ type batteryMessage struct {
 // captured together. An active step, edit, turn or event dispatch is refused.
 // The storage layer must keep each referenced tip immutable and publish its
 // containing roster only once every put succeeds.
-func CaptureBatteryAgents(ctx context.Context, put func(dagql.ObjectResult[*LLM]) (string, error)) (json.RawMessage, error) {
+func CaptureBatteryAgents(ctx context.Context, put func(dagql.ObjectResult[*LLM]) (snapshotEdge, error)) (*batteryRoster, error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
@@ -85,12 +84,12 @@ func CaptureBatteryAgents(ctx context.Context, put func(dagql.ObjectResult[*LLM]
 		if err != nil {
 			return nil, fmt.Errorf("agent %q conversation: %w", graph.Agents[i].Name, err)
 		}
-		if ref == "" {
+		if ref.Empty() {
 			return nil, errors.New("empty conversation reference")
 		}
 		graph.Agents[i].Conversation = ref
 	}
-	return json.Marshal(graph)
+	return &graph, nil
 }
 
 func (ars *AgentRuntimes) batteryCut() (batteryRoster, []dagql.ObjectResult[*LLM], error) {
@@ -185,7 +184,7 @@ func (a batteryAgent) checkDormantTip(tip *LLM) error {
 
 func (r batteryRoster) validate() error {
 	for _, a := range r.Agents {
-		if a.Conversation == "" {
+		if a.Conversation.Empty() {
 			return fmt.Errorf("agent %q has no conversation reference", a.Handle)
 		}
 	}
@@ -334,10 +333,9 @@ func BatteryAgentID(ctx context.Context, handle string) (*call.ID, error) {
 // in one publication. No Notify, Send, Resume, spawn or composition is replayed.
 // get is a synchronous private decoder; it must not publish partial values or
 // leave work using staged bindings running on return, including on error.
-func RestoreBatteryAgents(ctx context.Context, raw json.RawMessage, get func(context.Context, string) (dagql.ObjectResult[*LLM], error)) error {
-	var r batteryRoster
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return err
+func RestoreBatteryAgents(ctx context.Context, r *batteryRoster, get func(context.Context, snapshotEdge) (dagql.ObjectResult[*LLM], error)) error {
+	if r == nil {
+		return errors.New("missing battery roster")
 	}
 	if err := r.validate(); err != nil {
 		return err
