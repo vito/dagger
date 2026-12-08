@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/pkg/labels"
 	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
+	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
@@ -21,12 +23,13 @@ import (
 // of its entire backing chain (including lower layers) and record. A subpath
 // alone doesn't grant that authority. The caller publishes the returned bundle
 // only after success and retains the blobs independently of the source cache.
-// Use uncompressed tar layers; this subset binds the snapshot's diff IDs
-// directly to the bytes checked on import.
+// It always requests uncompressed tar layers, binding the snapshot's diff IDs
+// directly to the bytes checked on import; cfg controls the layer build limits.
 func (c *Cache) ExportSnapshotValue(ctx context.Context, result AnyResult, part PersistedPartAddress, cfg config.RefConfig, blobs content.Ingester) (ValueBundle, error) {
 	if blobs == nil {
 		return ValueBundle{}, errors.New("export snapshot value: missing blob store")
 	}
+	cfg = config.RefConfig{Builds: cfg.Builds, Compression: compression.New(compression.Uncompressed).SetForce(true)}
 	var bundle ValueBundle
 	err := c.WithExportedValues(ctx, ValueSelection{
 		Roots: []AnyResult{result}, Outputs: []SelectedValueOutput{{Result: result, Address: part}}, EveryRoot: true,
@@ -119,7 +122,7 @@ func standaloneSnapshot(bundle ValueBundle) (TransferredOutput, error) {
 	if out.Ordinal != root.Ordinal || out.Address.Part != "snapshot" || len(out.Address.OutputPath) != 0 ||
 		out.State != "completed" || out.Value == nil || out.Value.Kind != "directory" || out.Value.Path != "/" ||
 		len(out.Value.Services) != 0 || out.Owner == nil || len(out.Owner.DependencyIDs) != 0 ||
-		out.Chain == nil || len(out.Chain.Layers) == 0 || out.Prefix != nil || out.Layers != nil {
+		out.Chain == nil || out.Prefix != nil || out.Layers != nil {
 		return zero, errors.New("snapshot value: need a completed, whole directory chain")
 	}
 	if len(out.Chain.Addresses) != 0 || len(out.Chain.Packs) != 0 || out.Chain.RenewalKey != "" {
@@ -127,6 +130,15 @@ func standaloneSnapshot(bundle ValueBundle) (TransferredOutput, error) {
 	}
 	if _, err := validateValueBundle(bundle); err != nil {
 		return zero, fmt.Errorf("snapshot value: %w", err)
+	}
+	parts, err := mapTransferredOutputs(row.Record)
+	if err != nil {
+		return zero, err
+	}
+	// A reusable cache offer can replace a pending descriptor; the exact
+	// materialized value cannot. Check its path, platform and bindings.
+	if len(parts) != 1 || !reflect.DeepEqual(parts[0].Value, out.Value) {
+		return zero, errors.New("snapshot value: output disagrees with its recorded value")
 	}
 	for _, layer := range out.Chain.Layers {
 		desc := layer.Descriptor

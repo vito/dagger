@@ -29,7 +29,11 @@ func TestStandaloneSnapshotValue(t *testing.T) {
 		ref, _ := producer.Build(t, nil, "contents", "exact snapshot bytes")
 		dir := attachTransferObject(t, ctx, cache, srv, "producer", "producerOnly", partTestDirectory(ref, "/"))
 		require.NoError(t, cache.Evaluate(ctx, dir))
-		b, err := cache.ExportSnapshotValue(ctx, dir, dagql.PersistedPartAddress{Part: "snapshot"}, config.RefConfig{Compression: compression.New(compression.Uncompressed)}, blobs)
+		// A prior export may have recorded a compressed blob for this ref.
+		prior, err := ref.ExportChain(ctx, config.RefConfig{Compression: compression.New(compression.Gzip)})
+		require.NoError(t, err)
+		require.NoError(t, prior.Release(ctx))
+		b, err := cache.ExportSnapshotValue(ctx, dir, dagql.PersistedPartAddress{Part: "snapshot"}, config.RefConfig{}, blobs)
 		require.NoError(t, err)
 		wire, err = json.Marshal(b)
 		require.NoError(t, err)
@@ -56,6 +60,14 @@ func TestStandaloneSnapshotValue(t *testing.T) {
 		{"missing output", func(b *dagql.ValueBundle) { b.Outputs = nil }},
 		{"pending", func(b *dagql.ValueBundle) { b.Outputs[0].State = "pending" }},
 		{"subpath", func(b *dagql.ValueBundle) { b.Outputs[0].Value.Path = "/only" }},
+		{"record path", func(b *dagql.ValueBundle) {
+			var payload persistedDirectoryPayload
+			require.NoError(t, json.Unmarshal(b.Values[0].Record.Envelope.ObjectJSON, &payload))
+			payload.Dir = "/elsewhere"
+			b.Values[0].Record.Envelope.ObjectJSON, err = json.Marshal(payload)
+			require.NoError(t, err)
+		}},
+		{"platform", func(b *dagql.ValueBundle) { b.Outputs[0].Value.Platform.OS = "other" }},
 		{"dependency", func(b *dagql.ValueBundle) { b.Values[0].DependencyIDs = []uint64{99} }},
 		{"authority", func(b *dagql.ValueBundle) { b.Values[0].Record.Envelope.BoundSession = "producer" }},
 		{"expired", func(b *dagql.ValueBundle) { b.Roots[0].ExpiresAtUnix = 1 }},
@@ -81,7 +93,9 @@ func TestStandaloneSnapshotValue(t *testing.T) {
 	}
 	// Warm engine state must not mask corrupt or missing bytes. Alter
 	// one actual blob without changing its size or descriptor.
-	f, err := os.OpenFile(filepath.Join(root, "blobs", layer.Algorithm().String(), layer.Encoded()), os.O_WRONLY, 0)
+	filename := filepath.Join(root, "blobs", layer.Algorithm().String(), layer.Encoded())
+	require.NoError(t, os.Chmod(filename, 0o600))
+	f, err := os.OpenFile(filename, os.O_WRONLY, 0)
 	require.NoError(t, err)
 	_, err = f.WriteAt([]byte{0xff}, 0)
 	require.NoError(t, err)
@@ -93,4 +107,24 @@ func TestStandaloneSnapshotValue(t *testing.T) {
 	_, r, err = dagql.ImportSnapshotValue(ctx, wire, d, blobs, consumer.Manager)
 	require.ErrorContains(t, err, layer.String())
 	require.Nil(t, r)
+}
+
+func TestStandaloneSnapshotValueScratch(t *testing.T) {
+	producer := testutil.NewStore(t)
+	ctx, cache, srv := transferCache(t, producer, "", "producer")
+	scratch, err := producer.Manager.Scratch(ctx)
+	require.NoError(t, err)
+	dir := attachTransferObject(t, ctx, cache, srv, "producer", "empty", partTestDirectory(scratch, "/"))
+	require.NoError(t, cache.Evaluate(ctx, dir))
+	blobs, err := local.NewStore(t.TempDir())
+	require.NoError(t, err)
+	b, err := cache.ExportSnapshotValue(ctx, dir, dagql.PersistedPartAddress{Part: "snapshot"}, config.RefConfig{}, blobs)
+	require.NoError(t, err)
+	require.Empty(t, b.Outputs[0].Chain.Layers)
+	wire, err := json.Marshal(b)
+	require.NoError(t, err)
+	consumer := testutil.NewStore(t)
+	_, ref, err := dagql.ImportSnapshotValue(t.Context(), wire, digest.FromBytes(wire), blobs, consumer.Manager)
+	require.NoError(t, err)
+	require.NoError(t, ref.Release(t.Context()))
 }
