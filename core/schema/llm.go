@@ -3,6 +3,7 @@ package schema
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -37,6 +38,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		dagql.Func("__llmFromCheckpoint", s.llmFromCheckpoint).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("(Prototype) Open a conversation written by LLM.__checkpoint, with no dependency on the conversation it was written from."),
+		dagql.NodeFunc("__llmFromJournal", s.llmFromJournal).
+			View(AfterVersion("v1.0.0-0")).
+			DoNotCache("prototype: reads the journal file").
+			Doc("(Prototype) Open the last checkpoint of an agent's journal."),
 		dagql.Func("llmContent", s.llmContent).
 			View(AfterVersion("v1.0.0-0")).
 			Experimental("LLM support is not yet stabilized").
@@ -348,6 +353,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			View(AfterVersion("v1.0.0-0")).
 			DoNotCache("prototype: may mint re-materialized results").
 			Doc("(Prototype) The conversation as data plus references to its current state."),
+		dagql.NodeFunc("__journal", s.journal).
+			View(AfterVersion("v1.0.0-0")).
+			DoNotCache("prototype: appends to the agent's journal on engine disk").
+			Doc("(Prototype) Append this conversation's checkpoint to the agent's journal on engine disk, anchored so it outlives the session."),
 		dagql.NodeFunc("__recipe", func(ctx context.Context, self dagql.ObjectResult[*core.LLM], _ struct{}) (dagql.String, error) {
 			id, err := self.RecipeID(ctx)
 			if err != nil {
@@ -435,6 +444,69 @@ func (s *llmSchema) llmFromCheckpoint(ctx context.Context, _ *core.Query, args s
 		return nil, fmt.Errorf("decode checkpoint: %w", err)
 	}
 	return core.LLMFromCheckpoint(ctx, srv, cp)
+}
+
+func (s *llmSchema) journal(ctx context.Context, self dagql.ObjectResult[*core.LLM], args struct {
+	Handle        string
+	Rematerialize bool `default:"true"`
+}) (dagql.String, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return "", err
+	}
+	open := func(ctx context.Context, cp *core.LLMCheckpoint) (dagql.AnyResult, error) {
+		enc, err := core.EncodeLLMCheckpoint(cp)
+		if err != nil {
+			return nil, err
+		}
+		var opened dagql.ObjectResult[*core.LLM]
+		err = srv.Select(ctx, srv.Root(), &opened, dagql.Selector{
+			Field: "__llmFromCheckpoint",
+			Args:  []dagql.NamedInput{{Name: "checkpoint", Value: dagql.NewString(enc)}},
+		})
+		return opened, err
+	}
+	report, err := core.AppendLLMJournal(ctx, srv, self.Self(), args.Handle, args.Rematerialize, open)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(report)
+	return dagql.String(b), err
+}
+
+// llmFromJournal returns the journal's anchored conversation while its anchor
+// is alive (a handle load), and otherwise opens the last checkpoint (which
+// needs its state references alive).
+func (s *llmSchema) llmFromJournal(ctx context.Context, _ dagql.ObjectResult[*core.Query], args struct {
+	Handle string
+}) (inst dagql.ObjectResult[*core.LLM], _ error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	cp, anchor, err := core.ReadLLMJournal(args.Handle)
+	if err != nil {
+		return inst, err
+	}
+	if anchor != "" {
+		var id call.ID
+		if err := id.Decode(anchor); err == nil {
+			if obj, err := srv.Load(ctx, &id); err == nil {
+				if llm, ok := obj.(dagql.ObjectResult[*core.LLM]); ok {
+					return llm, nil
+				}
+			}
+		}
+	}
+	enc, err := core.EncodeLLMCheckpoint(cp)
+	if err != nil {
+		return inst, err
+	}
+	err = srv.Select(ctx, srv.Root(), &inst, dagql.Selector{
+		Field: "__llmFromCheckpoint",
+		Args:  []dagql.NamedInput{{Name: "checkpoint", Value: dagql.NewString(enc)}},
+	})
+	return inst, err
 }
 
 func (s *llmSchema) messageOrigin(_ context.Context, msg *core.LLMMessage, _ struct{}) (dagql.Nullable[*core.LLMMessageOrigin], error) {
