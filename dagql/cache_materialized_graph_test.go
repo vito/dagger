@@ -21,7 +21,8 @@ type graphTestPayload struct {
 	Children []uint64 `json:"children,omitempty"`
 }
 
-func (*graphTestNode) Type() *ast.Type { return &ast.Type{NamedType: "GraphTestNode", NonNull: true} }
+func (n *graphTestNode) CachePayloadBytes() int64 { return int64(len(n.Name)) }
+func (*graphTestNode) Type() *ast.Type            { return &ast.Type{NamedType: "GraphTestNode", NonNull: true} }
 func (n *graphTestNode) EncodePersistedObject(_ context.Context, enc *PersistEncodeContext) (PersistedObjectEncoding, error) {
 	p := graphTestPayload{Name: n.Name}
 	for _, child := range n.Children {
@@ -36,6 +37,7 @@ func (n *graphTestNode) EncodePersistedObject(_ context.Context, enc *PersistEnc
 }
 
 type graphTestCount struct{}
+type graphTestImplicitID struct{}
 
 func (*graphTestNode) DecodePersistedObject(ctx context.Context, dec *PersistDecodeContext, raw json.RawMessage) (Typed, error) {
 	var p graphTestPayload
@@ -49,8 +51,8 @@ func (*graphTestNode) DecodePersistedObject(ctx context.Context, dec *PersistDec
 		return nil, errors.New("node decode refused")
 	}
 	if p.Name == "implicit" {
-		_, err := dec.ResultRef(ctx, 1)
-		return nil, err
+		child, err := dec.ResultRef(ctx, ctx.Value(graphTestImplicitID{}).(uint64))
+		return &graphTestNode{Name: p.Name, Children: []AnyResult{child}}, err
 	}
 	n := &graphTestNode{Name: p.Name}
 	for _, id := range p.Children {
@@ -109,13 +111,17 @@ func graphTestApprove(name, family string, p json.RawMessage) error {
 func TestMaterializedGraph(t *testing.T) {
 	var wire []byte
 	producers := 0
-	t.Run("export only declared edges", func(t *testing.T) {
+	{
 		ctx, c, srv := persistedListTestCache(t, "")
 		srv.InstallObject(NewClass(srv, ClassOpts[*graphTestNode]{}))
 		c.takeResultIDs(50)
+		var producerReceiver AnyResult
 		makeNode := func(name string, children ...AnyResult) AnyResult {
 			v := &graphTestNode{name, children}
 			frame := persistCodecFrame("producer_"+name, v)
+			if producerReceiver != nil {
+				frame.Receiver = &ResultCallRef{ResultID: rowNumber(producerReceiver)}
+			}
 			r, err := c.GetOrInitCall(ctx, "test-session", srv, &CallRequest{ResultCall: frame}, func(context.Context) (AnyResult, error) { producers++; return NewObjectResultForCall(v, srv, frame) })
 			require.NoError(t, err)
 			return r
@@ -123,9 +129,9 @@ func TestMaterializedGraph(t *testing.T) {
 		shared := makeNode("shared")
 		left := makeNode("left", shared)
 		right := makeNode("right", shared)
-		root := makeNode("root", left, right)
 		history := makeNode("history")
-		require.NoError(t, c.AddExplicitDependency(ctx, root, history, "not a value reference"))
+		producerReceiver = history
+		root := makeNode("root", left, right)
 		b, err := c.ExportMaterializedGraph(ctx, root, graphTestApprove)
 		require.NoError(t, err)
 		require.Len(t, b.Values, 4)
@@ -134,6 +140,11 @@ func TestMaterializedGraph(t *testing.T) {
 		require.NotContains(t, string(wire), "producer_")
 		require.NotContains(t, string(wire), "history")
 		require.Equal(t, 5, producers)
+		_, err = c.ExportMaterializedGraph(ctx, root.NullableWrapped(), graphTestApprove)
+		require.ErrorContains(t, err, "non-null")
+		require.Panics(t, func() {
+			_, _ = c.ExportMaterializedGraph(ctx, root, func(string, string, json.RawMessage) error { panic("policy") })
+		})
 		// A transitive session requirement isn't lifted merely because its edge
 		// was provenance rather than a payload reference.
 		secret := persistCodecFrame("scoped-node", &graphTestNode{})
@@ -148,7 +159,9 @@ func TestMaterializedGraph(t *testing.T) {
 		require.NoError(t, c.AddExplicitDependency(ctx, history, scoped, "session scope"))
 		_, err = c.ExportMaterializedGraph(ctx, root, graphTestApprove)
 		require.ErrorContains(t, err, "scoped")
-	})
+		require.NoError(t, c.ReleaseSession(ctx, "test-session"))
+		require.Zero(t, c.MetadataEstimate().ResultCount)
+	}
 	require.NotEmpty(t, wire)
 	ctx, c, srv := persistedListTestCache(t, "")
 	srv.InstallObject(NewClass(srv, ClassOpts[*graphTestNode]{}))
@@ -176,12 +189,27 @@ func TestMaterializedGraph(t *testing.T) {
 	require.Equal(t, wire, rewire)
 	require.Zero(t, c.MetadataEstimate().TermCount, "no recipe installed")
 	require.Equal(t, 4, c.MetadataEstimate().ResultCount)
+	require.EqualValues(t, len("rootleft rightshared")-1, c.MetadataEstimate().PayloadBytes)
+	// Distinct calls may all return the same imported object concurrently.
+	aliases := make(chan error, 16)
+	for i := range cap(aliases) {
+		go func() {
+			_, err := c.GetOrInitCall(ctx, "import", srv, &CallRequest{ResultCall: persistCodecFrame(fmt.Sprintf("alias%d", i), node)}, func(context.Context) (AnyResult, error) { return root, nil })
+			aliases <- err
+		}()
+	}
+	for range cap(aliases) {
+		require.NoError(t, <-aliases)
+	}
 	// The locally attached root and children behave as exact handles. Release
 	// of the root session collects the closed graph through its owned edges.
 	_, err = c.LoadResultByResultID(ctx, "import", srv, rowNumber(root))
 	require.NoError(t, err)
 	require.NoError(t, c.ReleaseSession(ctx, "import"))
 	require.Zero(t, c.MetadataEstimate().ResultCount)
+	require.Zero(t, c.MetadataEstimate().PayloadBytes)
+	unrelated := persistedListTestResult(t, ctx, c, srv, "outside", String("unrelated"))
+	ctx = context.WithValue(ctx, graphTestImplicitID{}, rowNumber(unrelated))
 	for _, tc := range []struct {
 		name    string
 		edit    func(*ValueBundle)
@@ -215,7 +243,10 @@ func TestMaterializedGraph(t *testing.T) {
 			require.Error(t, err)
 			require.Nil(t, r)
 			require.Equal(t, tc.decoded, decodes > 0)
-			require.Zero(t, c.MetadataEstimate().ResultCount)
+			if tc.name == "decoder requested undeclared row" {
+				require.ErrorContains(t, err, "not a declared child")
+			}
+			require.Equal(t, 1, c.MetadataEstimate().ResultCount)
 		})
 	}
 	badDigest := digest.FromString(fmt.Sprintf("bad:%s", d))

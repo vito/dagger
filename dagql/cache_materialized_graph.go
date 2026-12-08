@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 )
@@ -130,6 +131,9 @@ func (c *Cache) ExportMaterializedGraph(ctx context.Context, root AnyResult, app
 	if root == nil || approve == nil {
 		return ValueBundle{}, errors.New("materialized graph: missing root or policy")
 	}
+	if t := root.Type(); t == nil || !t.NonNull || t.Elem != nil {
+		return ValueBundle{}, errors.New("materialized graph: expected non-null concrete root")
+	}
 	op, err := c.beginCacheOperation()
 	if err != nil {
 		return ValueBundle{}, err
@@ -201,19 +205,16 @@ func (c *Cache) ExportMaterializedGraph(ctx context.Context, root AnyResult, app
 	return b, nil
 }
 
-func (c *Cache) materializedRecord(ctx context.Context, row *sharedResult, approve MaterializedGraphPolicy) (PersistedRecord, error) {
+func (c *Cache) materializedRecord(ctx context.Context, row *sharedResult, approve MaterializedGraphPolicy) (record PersistedRecord, rerr error) {
 	// Hold the row across encoding, but neither walk nor copy its frame. Restrict
 	// this route to live values: it is never a reason to load a persisted body.
 	held, release := c.holdRowsForCapture(ctx, []*sharedResult{row})
-	var record PersistedRecord
+	defer func() { rerr = errors.Join(rerr, release()) }()
 	_, err := held[0].run(func(imported bool, offers []PersistedPartOffer, v *capturedRowRevision) error {
 		p := row.loadPayloadState()
 		v.payload = p
 		if imported || len(offers) != 0 || !p.hasValue || p.self == nil || p.persistedEnvelope != nil || p.snapshotLinkIntent != nil || len(p.snapshotOwnerLinks) != 0 {
 			return errors.New("materialized graph: expected live object without external state")
-		}
-		if err := inertGraphValue(p.self); err != nil {
-			return err
 		}
 		family, ok := PersistedObjectFamilyFor(p.self)
 		if !ok {
@@ -226,24 +227,31 @@ func (c *Cache) materializedRecord(ctx context.Context, row *sharedResult, appro
 		if err := approve(name, family.Name, nil); err != nil {
 			return err
 		}
-		value := capturedRowValue(row, p, nil)
+		if err := inertGraphValue(p.self); err != nil {
+			return err
+		}
+		// Invoke the exact approved encoder, not a nullable/list dispatch which
+		// could select a different, unapproved concrete value.
+		encoder, ok := p.self.(PersistedObject)
+		if !ok {
+			return errors.New("materialized graph: missing persisted object encoder")
+		}
 		enc := NewPersistEncodeContext(graphExportIDs{c}, uint64(row.id), nil)
-		encoding, err := encodePersistedResultEnvelope(ctx, enc, value, true)
+		encoding, err := encoder.EncodePersistedObject(ctx, enc)
 		if err != nil {
 			return err
 		}
 		if len(encoding.SnapshotLinks) != 0 {
 			return errors.New("materialized graph: object has backing storage")
 		}
-		env := encoding.Envelope
-		env.ObjectJSON = slices.Clone(env.ObjectJSON)
+		env := PersistedResultEnvelope{Version: persistedResultEnvelopeVersion, Kind: persistedResultKindObject, TypeName: name, ObjectCodec: family.Name, ResultID: uint64(row.id), ObjectJSON: slices.Clone(encoding.JSON)}
 		if err := approve(env.TypeName, env.ObjectCodec, env.ObjectJSON); err != nil {
 			return err
 		}
 		record = PersistedRecord{ResultID: uint64(row.id), Envelope: env}
 		return nil
 	})
-	return record, errors.Join(err, release())
+	return record, err
 }
 
 func inertGraphValue(v Typed) error {
@@ -333,6 +341,14 @@ func (c *Cache) ImportMaterializedGraph(ctx context.Context, dag *Server, sessio
 			return nil, errors.New("materialized graph: decoder changed concrete type")
 		}
 		shared := res.cacheSharedResult()
+		// A subsequent call may return this entry concurrently with another.
+		// Initialize all ordinary publication metadata before either can see it.
+		shared.recordType = internString(env.TypeName)
+		shared.description = internString("materialized " + env.TypeName)
+		shared.createdAtUnixNano = time.Now().UnixNano()
+		touchSharedResultLastUsed(shared, shared.createdAtUnixNano)
+		shared.payloadBytes.Store(cachePayloadBytes(self))
+		shared.payloadRevision++
 		shared.id = sharedResultID(local(n))
 		shared.isObject = true
 		shared.setObjClass(res.(AnyObjectResult).ObjectType())
