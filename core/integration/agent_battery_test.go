@@ -267,9 +267,30 @@ func testBatteryGraph(ctx context.Context, t *testctx.T, remote bool) {
 	sink := newAgentTraceSink(t) // destination timing only, never used to restore
 	target := batteryConnect(ctx, t, endpoint, sink)
 	t.Logf("fresh client connected: %s", time.Since(start))
+	const loadQuery = `{revision:__batteryLoad(name:"acceptance")}`
+	if !remote {
+		// Leave the receipt and graph intact, but remove a required data blob.
+		// Even a sibling whose own state is complete must not become visible.
+		exe, err := os.Executable()
+		require.NoError(t, err)
+		probe := core.NewQuery(outer).Container().From(alpineImage).WithMountedCache("/battery", battery).
+			WithFile("/probe", core.NewQuery(outer).Host().File(exe)).WithEnvVariable("BATTERY_RECEIPT", save.Revision).
+			WithEnvVariable("BATTERY_TEST_SIDECAR", "withhold").WithEnvVariable("BATTERY_TEST_NONCE", rand.Text())
+		out, err := probe.WithExec([]string{"/probe", "-test.v", "-test.run=^TestBatterySyncSidecar$"}).Stdout(ctx)
+		require.NoError(t, err)
+		t.Log(out)
+		err = target.Do(ctx, &dagger.Request{Query: loadQuery}, &dagger.Response{})
+		require.ErrorContains(t, err, "corrupt")
+		for _, handle := range []string{"chief", "worker"} {
+			err = target.Do(ctx, &dagger.Request{Query: `query($h:String!){__agentReference(handle:$h){id}}`, Variables: map[string]any{"h": handle}}, &dagger.Response{})
+			require.ErrorContains(t, err, "has no runtime entry in this session")
+		}
+		_, err = probe.WithExec([]string{"sh", "-ec", "mv /battery/withheld/* /battery/checkpoints/blobs/"}).Sync(ctx)
+		require.NoError(t, err)
+	}
 	start = time.Now()
 	var load struct{ Revision string }
-	batteryQuery(ctx, t, target, `{revision:__batteryLoad(name:"acceptance")}`, nil, &load)
+	batteryQuery(ctx, t, target, loadQuery, nil, &load)
 	require.Equal(t, save.Revision, load.Revision)
 	t.Logf("cold load: %s", time.Since(start))
 	chief = batteryLookup(ctx, t, target, "chief")

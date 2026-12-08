@@ -17,6 +17,7 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/agentcheckpoint"
 	"github.com/dagger/testctx"
 	"github.com/opencontainers/go-digest"
@@ -79,10 +80,59 @@ func verifiedSyncRevision(t *testing.T, raw []byte, id digest.Digest) syncRevisi
 	return r
 }
 
+// Inspect the wire format independently of LoadBattery. A cold round trip
+// alone also passes on v1's slot dictionary. Require a genuine graph with
+// separate conversation rows, not a single value wrapping that dictionary.
+func requireNativeGraph(ctx context.Context, t *testing.T, store *agentcheckpoint.Store, r syncRevision) digest.Digest {
+	t.Helper()
+	var manifest struct {
+		Version int           `json:"version"`
+		Graph   digest.Digest `json:"graph"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(r.Manifest))
+	dec.DisallowUnknownFields()
+	require.NoError(t, dec.Decode(&manifest))
+	require.Equal(t, 2, manifest.Version)
+	require.Contains(t, r.Required, manifest.Graph)
+	f, err := store.OpenBlob(ctx, manifest.Graph)
+	require.NoError(t, err)
+	defer f.Close()
+	var graph dagql.ValueBundle
+	require.NoError(t, json.NewDecoder(io.LimitReader(f, maxSyncBody+1)).Decode(&graph))
+	require.Equal(t, dagql.ValueBundleVersion, graph.Version)
+	require.Len(t, graph.Roots, 1)
+	require.Empty(t, graph.Calls, "no producer calls to replay")
+	types := map[string]int{}
+	root := ""
+	for _, v := range graph.Values {
+		e := v.Record.Envelope
+		require.Equal(t, "core.checkpoint."+e.TypeName, e.ObjectCodec)
+		require.Empty(t, e.SessionResourceHandle)
+		require.Empty(t, e.BoundSession)
+		require.Empty(t, v.Held, "must not assume the target holds this row")
+		types[e.TypeName]++
+		if v.Ordinal == graph.Roots[0].Ordinal {
+			root = e.TypeName
+		}
+	}
+	require.Equal(t, "FrozenRoster", root)
+	require.Equal(t, 2, types["FrozenConversation"], "one conversation for each agent")
+	require.NotZero(t, types["FrozenWorkspace"])
+	require.NotZero(t, types["FrozenGitRef"])
+	t.Logf("native v%d graph %s: %d values %v, %d required blobs", graph.Version, manifest.Graph, len(graph.Values), types, len(r.Required))
+	for _, d := range r.Required {
+		if d != manifest.Graph {
+			return d // a required data blob, NOT the manifest or the graph
+		}
+	}
+	t.Fatal("real workspace fixture unexpectedly has no data blobs")
+	return ""
+}
+
 func TestBatterySyncSidecar(t *testing.T) {
 	mode := os.Getenv("BATTERY_TEST_SIDECAR")
 	if mode == "" {
-		t.Skip("only invoked in a disposable, bound sidecar by TestBatteryRemoteGraph")
+		t.Skip("only invoked with an isolated test battery volume")
 	}
 	ctx := t.Context()
 	id, err := digest.Parse(os.Getenv("BATTERY_RECEIPT"))
@@ -90,6 +140,23 @@ func TestBatterySyncSidecar(t *testing.T) {
 	require.Equal(t, digest.SHA256, id.Algorithm())
 	store, err := agentcheckpoint.Open(syncDir)
 	require.NoError(t, err)
+	var source syncRevision
+	if mode == "upload" || mode == "withhold" {
+		head, _, err := store.Load(ctx, syncName)
+		require.NoError(t, err)
+		require.Equal(t, id, head)
+		raw, err := os.ReadFile(filepath.Join(syncDir, "revisions", id.Encoded()))
+		require.NoError(t, err)
+		source = verifiedSyncRevision(t, raw, id)
+		data := requireNativeGraph(ctx, t, store, source)
+		if mode == "withhold" {
+			// A valid receipt and graph remain; simulate losing one dependency.
+			require.NoError(t, os.Mkdir("/battery/withheld", 0700))
+			require.NoError(t, os.Rename(filepath.Join(syncDir, "blobs", data.Encoded()), filepath.Join("/battery/withheld", data.Encoded())))
+			t.Logf("withheld required data blob %s", data)
+			return
+		}
+	}
 	ip := net.ParseIP(os.Getenv("BATTERY_TEST_IP"))
 	require.NotNil(t, ip.To4())
 	s := checkpointClient{&http.Client{Timeout: time.Minute, Transport: &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -97,12 +164,7 @@ func TestBatterySyncSidecar(t *testing.T) {
 	}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	switch mode {
 	case "upload":
-		head, _, err := store.Load(ctx, syncName)
-		require.NoError(t, err)
-		require.Equal(t, id, head)
-		raw, err := os.ReadFile(filepath.Join(syncDir, "revisions", id.Encoded()))
-		require.NoError(t, err)
-		r := verifiedSyncRevision(t, raw, id)
+		r := source
 		p, err := json.Marshal(map[string]any{"manifest": r.Manifest, "required": r.Required, "ttlSeconds": 600})
 		require.NoError(t, err)
 		// A fresh backend can't publish a head for blobs not yet staged.
@@ -114,7 +176,7 @@ func TestBatterySyncSidecar(t *testing.T) {
 			s.request(ctx, t, "PUT", "blobs/"+d.String(), f, http.StatusNoContent)
 			_ = f.Close()
 		}
-		raw = s.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusOK)
+		raw := s.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusOK)
 		var receipt struct {
 			Revision  digest.Digest
 			ExpiresAt time.Time
@@ -147,9 +209,9 @@ func TestBatterySyncSidecar(t *testing.T) {
 
 type batteryTransfer struct{ sidecar *core.Container }
 
-// Stage the remote-cache dev fixture context (7eaab7e) under testdata or
-// pass its directory. This builds the real handler backed by S3 on Moto, not
-// a replacement implementation. Never accept a server URL.
+// Stage the remote-cache dev fixture context (953c06c5) under testdata or
+// pass its directory. Build its real handler, S3 adapter and isolated local
+// object store; never accept a server URL.
 func startBatteryTransfer(ctx context.Context, t *testctx.T, outer *dagger.Client) *batteryTransfer {
 	t.Helper()
 	q := core.NewQuery(outer)
