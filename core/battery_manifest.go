@@ -121,7 +121,7 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 		return "", err
 	}
 	var img batteryImage
-	if err = json.Unmarshal(data, &img); err != nil {
+	if err = decodeSnapshotJSON(data, &img); err != nil {
 		return "", err
 	}
 	if img.Version != 2 || img.Graph.Validate() != nil {

@@ -1,10 +1,13 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"reflect"
+	"slices"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/vektah/gqlparser/v2/ast"
@@ -63,7 +66,7 @@ func (v *frozen[P]) EncodePersistedObject(_ context.Context, enc *dagql.PersistE
 	}
 	if len(refs) > 0 {
 		var cp frozen[P]
-		if err := dagql.UnmarshalLosslessJSON(raw, &cp); err != nil {
+		if err := decodeSnapshotJSON(raw, &cp); err != nil {
 			return dagql.PersistedObjectEncoding{}, err
 		}
 		err = walkSnapshotEdges(cp.State, func(e *snapshotEdge) error {
@@ -86,10 +89,10 @@ func (v *frozen[P]) EncodePersistedObject(_ context.Context, enc *dagql.PersistE
 }
 func (*frozen[P]) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeContext, raw json.RawMessage) (dagql.Typed, error) {
 	var v frozen[P]
-	if err := dagql.UnmarshalLosslessJSON(raw, &v); err != nil {
+	if err := decodeSnapshotJSON(raw, &v); err != nil {
 		return nil, err
 	}
-	if any(v.State) == nil || isNilSnapshot(v.State) {
+	if isNilSnapshot(v.State) {
 		return nil, fmt.Errorf("empty snapshot payload")
 	}
 	err := walkSnapshotEdges(v.State, func(e *snapshotEdge) error {
@@ -131,11 +134,14 @@ func (*frozen[P]) VisitPersistedReferences(v dagql.PersistedPayloadVisit, visit 
 		return nil, fmt.Errorf("unexpected projected snapshot link")
 	}
 	var p frozen[P]
-	if err := dagql.UnmarshalLosslessJSON(v.Payload, &p); err != nil {
+	if err := decodeSnapshotJSON(v.Payload, &p); err != nil {
 		return nil, err
 	}
 	if isNilSnapshot(p.State) {
 		return nil, fmt.Errorf("missing snapshot state")
+	}
+	if err := checkSnapshotPeers(p.State, p.Peers); err != nil {
+		return nil, err
 	}
 	i := 0
 	changed := false
@@ -178,3 +184,29 @@ func freezePayload[P snapshotPayload](ctx context.Context, w *BatteryWriter, p P
 type snapshotPeersKey struct{}
 
 func isNilSnapshot(p snapshotPayload) bool { return p == nil || reflect.ValueOf(p).IsNil() }
+
+func decodeSnapshotJSON(raw []byte, dst any) error {
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	d.DisallowUnknownFields()
+	if err := d.Decode(dst); err != nil {
+		return err
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return fmt.Errorf("checkpoint: trailing input")
+	}
+	return nil
+}
+
+// A live peer ID in a projected semantic field must correspond to authority
+// on the original row. Decoding cannot grant a capability just by naming it.
+func checkSnapshotPeers(p snapshotPayload, peers []string) error {
+	if v, ok := p.(interface{ snapshotPeerHandles() []string }); ok {
+		for _, h := range v.snapshotPeerHandles() {
+			if h == "" || !slices.Contains(peers, h) {
+				return fmt.Errorf("checkpoint: undeclared peer reference")
+			}
+		}
+	}
+	return nil
+}
