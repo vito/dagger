@@ -24,6 +24,7 @@ The last sentence above applies only to the first run. In `0596d5f`, reading at 
 | Engine HeapAlloc after forced GC (bytes) | 2,418,031,112 | 50,701,272 |
 | LLMMessage results / total egraph results | 136,260 / 955,732 | 0 / 3,105 |
 | CLI sampled inuse_space (MiB; no forced GC) | 16.1 | 10.8 |
+| Fetch count at final idle (step notifications coalesce) | 241 | 134 |
 
 **Reproduce:** Build the CLI and engine from `0596d5f`. Start engine-lab and point tui-qa's `engineAddress` at its endpoint. In the empty `/tmp` workspace, run the following in separate sessions, restarting the engine between them and using its new endpoint. Use the usual configured agent startup environment; `proto-steps` generates a `recording/` model, so the workload makes no live model calls.
 
@@ -33,4 +34,4 @@ dagger --workdir /tmp agent --proto-thin --proto-delta --proto-model proto-steps
 dagger --workdir /tmp agent --proto-thin --proto-model proto-steps:200:3:ab
 ```
 
-In each TUI submit `run ab-1`, `run ab-2`, then `run ab-3`, waiting for idle and 402, 804, then 1,206 displayed messages before proceeding. At final idle, request `GET /debug/gc` on the engine and wait for it to return; read `.memstats.HeapAlloc` from `/debug/vars`. Count `.results` and entries with `type_name == "LLMMessage"` in `/debug/dagql/egraph`; sample the CLI with `tuiQa.heapProfile`. **Only after collecting heaps and counts**, enter `/verify-tail`: it invokes the original full query, which itself materializes message results. Both runs reported 1,206 rendered lines against 1,206 expected, with exact ordered equality (no missing or duplicated lines).
+In each TUI submit `run ab-1`, `run ab-2`, then `run ab-3`, waiting for idle and 402, 804, then 1,206 displayed messages before proceeding. At final idle, request `GET /debug/gc` on the engine and wait for it to return; read `.memstats.HeapAlloc` from `/debug/vars`. Sample the CLI with `tuiQa.heapProfile` (alongside HeapAlloc in the full run, alongside the egraph count in the cursor run). Count `.results` and entries with `type_name == "LLMMessage"` in `/debug/dagql/egraph`. **Only after collecting heaps and counts**, enter `/verify-tail`: it invokes the original full query, which itself materializes message results. Both runs reported 1,206 rendered lines against 1,206 expected, with exact ordered equality (no missing or duplicated lines).
