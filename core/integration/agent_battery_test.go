@@ -273,14 +273,16 @@ func testBatteryGraph(ctx context.Context, t *testctx.T, remote bool) {
 		// Even a sibling whose own state is complete must not become visible.
 		exe, err := os.Executable()
 		require.NoError(t, err)
-		probe := core.NewQuery(outer).Container().From(alpineImage).WithMountedCache("/battery", battery).
+		probe := core.NewQuery(outer).Container().From(wolfiImage).WithMountedCache("/battery", battery).
 			WithFile("/probe", core.NewQuery(outer).Host().File(exe)).WithEnvVariable("BATTERY_RECEIPT", save.Revision).
 			WithEnvVariable("BATTERY_TEST_SIDECAR", "withhold").WithEnvVariable("BATTERY_TEST_NONCE", rand.Text())
 		out, err := probe.WithExec([]string{"/probe", "-test.v", "-test.run=^TestBatterySyncSidecar$"}).Stdout(ctx)
 		require.NoError(t, err)
 		t.Log(out)
 		err = target.Do(ctx, &dagger.Request{Query: loadQuery}, &dagger.Response{})
-		require.ErrorContains(t, err, "corrupt")
+		require.ErrorContains(t, err, "corrupt checkpoint")
+		err = target.Do(ctx, &dagger.Request{Query: `{__batteryLoad(name:"incomplete")}`}, &dagger.Response{})
+		require.ErrorContains(t, err, `restore agent "worker"`, "failed to materialize the second member")
 		for _, handle := range []string{"chief", "worker"} {
 			err = target.Do(ctx, &dagger.Request{Query: `query($h:String!){__agentReference(handle:$h){id}}`, Variables: map[string]any{"h": handle}}, &dagger.Response{})
 			require.ErrorContains(t, err, "has no runtime entry in this session")

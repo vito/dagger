@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -103,30 +104,62 @@ func requireNativeGraph(ctx context.Context, t *testing.T, store *agentcheckpoin
 	require.Len(t, graph.Roots, 1)
 	require.Empty(t, graph.Calls, "no producer calls to replay")
 	types := map[string]int{}
-	root := ""
-	for _, v := range graph.Values {
+	rows := map[uint64]dagql.TransferredValue{}
+	for i, v := range graph.Values {
+		id := uint64(i + 1)
+		require.Equal(t, id, uint64(v.Ordinal))
+		require.Equal(t, id, v.SenderNumber)
+		require.Equal(t, id, v.Record.ResultID)
+		require.Nil(t, v.Record.Call, "producer frame traveled in checkpoint")
+		rows[id] = v
 		e := v.Record.Envelope
 		require.Equal(t, "core.checkpoint."+e.TypeName, e.ObjectCodec)
 		require.Empty(t, e.SessionResourceHandle)
 		require.Empty(t, e.BoundSession)
 		require.Empty(t, v.Held, "must not assume the target holds this row")
 		types[e.TypeName]++
-		if v.Ordinal == graph.Roots[0].Ordinal {
-			root = e.TypeName
+	}
+	// Read the payload edges, not just the row inventory. The worker's
+	// committed history is different from the chief's (still uncommitted).
+	type edge struct{ Row uint64 }
+	readState := func(id uint64, typ string, state any) {
+		t.Helper()
+		e := rows[id].Record.Envelope
+		require.Equal(t, typ, e.TypeName)
+		var object struct{ State json.RawMessage }
+		require.NoError(t, json.Unmarshal(e.ObjectJSON, &object))
+		require.NoError(t, json.Unmarshal(object.State, state))
+	}
+	var roster struct {
+		Agents []struct {
+			Handle       string
+			Conversation edge
 		}
 	}
-	require.Equal(t, "FrozenRoster", root)
-	require.Equal(t, 2, types["FrozenConversation"], "one conversation for each agent")
-	require.NotZero(t, types["FrozenWorkspace"])
-	require.NotZero(t, types["FrozenGitRef"])
+	readState(uint64(graph.Roots[0].Ordinal), "FrozenRoster", &roster)
+	require.Len(t, roster.Agents, 2)
+	packs := map[string]digest.Digest{}
+	for _, a := range roster.Agents {
+		var conversation struct {
+			Owner     string
+			Workspace edge
+		}
+		readState(a.Conversation.Row, "FrozenConversation", &conversation)
+		require.Equal(t, a.Handle, conversation.Owner)
+		var ws struct{ Git edge }
+		readState(conversation.Workspace.Row, "FrozenWorkspace", &ws)
+		var ref struct{ Pack edge }
+		readState(ws.Git.Row, "FrozenGitRef", &ref)
+		var fs struct{ Bundle digest.Digest }
+		readState(ref.Pack.Row, "FrozenFilesystem", &fs)
+		require.Contains(t, r.Required, fs.Bundle)
+		packs[a.Handle] = fs.Bundle
+	}
+	require.NotEmpty(t, packs["chief"])
+	require.NotEmpty(t, packs["worker"])
+	require.NotEqual(t, packs["chief"], packs["worker"])
 	t.Logf("native v%d graph %s: %d values %v, %d required blobs", graph.Version, manifest.Graph, len(graph.Values), types, len(r.Required))
-	for _, d := range r.Required {
-		if d != manifest.Graph {
-			return d // a required data blob, NOT the manifest or the graph
-		}
-	}
-	t.Fatal("real workspace fixture unexpectedly has no data blobs")
-	return ""
+	return packs["worker"]
 }
 
 func TestBatterySyncSidecar(t *testing.T) {
@@ -150,7 +183,11 @@ func TestBatterySyncSidecar(t *testing.T) {
 		source = verifiedSyncRevision(t, raw, id)
 		data := requireNativeGraph(ctx, t, store, source)
 		if mode == "withhold" {
-			// A valid receipt and graph remain; simulate losing one dependency.
+			// Also exercise a fault past Store.Load's required-blob preflight:
+			// a separate revision with the original graph but an incomplete pin set.
+			pins := slices.DeleteFunc(slices.Clone(source.Required), func(d digest.Digest) bool { return d == data })
+			_, err := store.Commit(ctx, "incomplete", "", source.Manifest, pins)
+			require.NoError(t, err)
 			require.NoError(t, os.Mkdir("/battery/withheld", 0700))
 			require.NoError(t, os.Rename(filepath.Join(syncDir, "blobs", data.Encoded()), filepath.Join("/battery/withheld", data.Encoded())))
 			t.Logf("withheld required data blob %s", data)
@@ -224,7 +261,7 @@ func startBatteryTransfer(ctx context.Context, t *testctx.T, outer *dagger.Clien
 			t.Skip("opt-in: stage the real remote-cache dev context at testdata/battery-remote-context")
 		}
 	}
-	base := q.Container().From(alpineImage).WithExec([]string{"apk", "add", "--no-cache", "iptables"})
+	base := q.Container().From(wolfiImage).WithExec([]string{"apk", "add", "--no-cache", "iptables", "cmd:getent"})
 	// Random isolate: never reuse a server or a ledger from an earlier run.
 	backend, err := q.Host().Directory(path).DockerBuild(core.DirectoryDockerBuildOpts{Dockerfile: "hack/checkpoint-dev/Dockerfile"}).WithoutExposedPort(5000).WithEnvVariable("BATTERY_TEST_NONCE", rand.Text()).WithExposedPort(8080).AsService(core.ContainerAsServiceOpts{UseEntrypoint: true}).Start(ctx)
 	require.NoError(t, err)
