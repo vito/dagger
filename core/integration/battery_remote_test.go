@@ -1,0 +1,188 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"dagger.io/dagger"
+	"dagger.io/dagger/core"
+	"github.com/dagger/dagger/engine/agentcheckpoint"
+	"github.com/dagger/testctx"
+	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/require"
+)
+
+// A test-only client for the disposable checkpoint service. It runs with just
+// one engine's battery volume: upload cannot see the destination, download
+// cannot see the source. No endpoint or credentials from the host are used.
+const syncDir = "/battery/checkpoints"
+const syncURL = "http://checkpoint:8080/v1/checkpoints/"
+const syncName = "acceptance"
+const syncToken = "battery-org-a-test-only"
+const maxSyncBody = 64 << 20
+
+type syncRevision struct {
+	Version  int             `json:"version"`
+	Name     string          `json:"name"`
+	Previous digest.Digest   `json:"previous,omitempty"`
+	Required []digest.Digest `json:"required,omitempty"`
+	Manifest []byte          `json:"manifest"`
+}
+
+type checkpointClient struct{ client *http.Client }
+
+func (s checkpointClient) request(ctx context.Context, t *testing.T, method, path string, body io.Reader, code int) []byte {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, method, syncURL+path, body)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+syncToken)
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	} else if method == http.MethodPut {
+		req.Header.Set("Content-Type", "application/octet-stream")
+	}
+	resp, err := s.client.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSyncBody+1))
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(raw), maxSyncBody)
+	require.Equalf(t, code, resp.StatusCode, "%s %s", method, path)
+	return raw
+}
+func verifiedSyncRevision(t *testing.T, raw []byte, id digest.Digest) syncRevision {
+	t.Helper()
+	var r syncRevision
+	require.NoError(t, json.Unmarshal(raw, &r))
+	canonical, err := json.Marshal(r)
+	require.NoError(t, err)
+	require.Equal(t, id, digest.FromBytes(canonical))
+	require.Equal(t, 1, r.Version)
+	require.Equal(t, syncName, r.Name)
+	require.Empty(t, r.Previous, "first revision fixture")
+	require.NotEmpty(t, r.Required)
+	for _, d := range r.Required {
+		require.NoError(t, d.Validate())
+		require.Equal(t, digest.SHA256, d.Algorithm())
+	}
+	return r
+}
+
+func TestBatterySyncSidecar(t *testing.T) {
+	mode := os.Getenv("BATTERY_TEST_SIDECAR")
+	if mode == "" {
+		t.Skip("only invoked in a disposable, bound sidecar by TestBatteryRemoteGraph")
+	}
+	ctx := t.Context()
+	id, err := digest.Parse(os.Getenv("BATTERY_RECEIPT"))
+	require.NoError(t, err)
+	require.Equal(t, digest.SHA256, id.Algorithm())
+	store, err := agentcheckpoint.Open(syncDir)
+	require.NoError(t, err)
+	ip := net.ParseIP(os.Getenv("BATTERY_TEST_IP"))
+	require.NotNil(t, ip.To4())
+	s := checkpointClient{&http.Client{Timeout: time.Minute, Transport: &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), "8080"))
+	}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	switch mode {
+	case "upload":
+		head, _, err := store.Load(ctx, syncName)
+		require.NoError(t, err)
+		require.Equal(t, id, head)
+		raw, err := os.ReadFile(filepath.Join(syncDir, "revisions", id.Encoded()))
+		require.NoError(t, err)
+		r := verifiedSyncRevision(t, raw, id)
+		p, err := json.Marshal(map[string]any{"manifest": r.Manifest, "required": r.Required, "ttlSeconds": 600})
+		require.NoError(t, err)
+		// A fresh backend can't publish a head for blobs not yet staged.
+		s.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusConflict)
+		s.request(ctx, t, "GET", "heads/"+syncName, nil, http.StatusNotFound)
+		for _, d := range r.Required {
+			f, err := store.OpenBlob(ctx, d)
+			require.NoError(t, err)
+			s.request(ctx, t, "PUT", "blobs/"+d.String(), f, http.StatusNoContent)
+			_ = f.Close()
+		}
+		raw = s.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusOK)
+		var receipt struct {
+			Revision  digest.Digest
+			ExpiresAt time.Time
+		}
+		require.NoError(t, json.Unmarshal(raw, &receipt))
+		require.Equal(t, id, receipt.Revision)
+		require.True(t, receipt.ExpiresAt.After(time.Now()))
+		t.Logf("remote committed %s (%d blobs)", id, len(r.Required))
+	case "download":
+		_, _, err := store.Load(ctx, syncName)
+		require.True(t, errors.Is(err, os.ErrNotExist), "destination must start empty")
+		raw := s.request(ctx, t, "GET", "heads/"+syncName, nil, http.StatusOK)
+		r := verifiedSyncRevision(t, raw, id)
+		for _, d := range r.Required {
+			raw := s.request(ctx, t, "GET", fmt.Sprintf("revisions/%s/blobs/%s", id, d), nil, http.StatusOK)
+			require.Equal(t, d, digest.FromBytes(raw))
+			got, err := store.PutBlob(ctx, bytes.NewReader(raw))
+			require.NoError(t, err)
+			require.Equal(t, d, got)
+		}
+		// The local engine must not observe a head unless *all* authorized blob
+		// reads and verifications succeeded. Use its ordinary fsync+CAS writer.
+		got, err := store.Commit(ctx, syncName, "", r.Manifest, r.Required)
+		require.NoError(t, err)
+		require.Equal(t, id, got)
+	default:
+		t.Fatalf("invalid sidecar operation %q", mode)
+	}
+}
+
+type batteryTransfer struct{ sidecar *core.Container }
+
+// Stage a self-contained dev handler executable under testdata (or select its
+// local path with _DAGGER_TEST_BATTERY_SERVER). Never accept a server URL.
+func startBatteryTransfer(ctx context.Context, t *testctx.T, outer *dagger.Client) *batteryTransfer {
+	t.Helper()
+	q := core.NewQuery(outer)
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	path := os.Getenv("_DAGGER_TEST_BATTERY_SERVER")
+	if path == "" {
+		path = "./testdata/battery-remote-server"
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			t.Skip("opt-in: stage the real remote-cache dev handler at testdata/battery-remote-server")
+		}
+	}
+	base := q.Container().From(alpineImage).WithExec([]string{"apk", "add", "--no-cache", "iptables"})
+	// Random isolate: never reuse a server or a ledger from an earlier run.
+	backend, err := base.WithFile("/checkpointd", q.Host().File(path)).WithEnvVariable("BATTERY_TEST_NONCE", rand.Text()).WithExposedPort(8080).AsService(core.ContainerAsServiceOpts{Args: []string{"/checkpointd"}}).Start(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _, _ = backend.Stop(context.WithoutCancel(ctx)) })
+	return &batteryTransfer{base.WithFile("/battery-sync.test", q.Host().File(exe)).WithServiceBinding("checkpoint", backend)}
+}
+
+const syncOffline = `set -eu
+iface=$(awk '$2=="00000000"{print $1;exit}' /proc/net/route)
+test -n "$iface"
+host=$(getent hosts checkpoint | awk 'NR==1 {print $1}')
+test -n "$host"
+export BATTERY_TEST_IP="$host"
+iptables -I OUTPUT 1 -o "$iface" -j REJECT
+iptables -I OUTPUT 1 -o "$iface" -d "$host" -p tcp --dport 8080 -j ACCEPT
+if [ -e /proc/net/if_inet6 ] && grep -qw "$iface" /proc/net/if_inet6; then echo 1 > "/proc/sys/net/ipv6/conf/$iface/disable_ipv6"; fi
+exec /battery-sync.test -test.v -test.run='^TestBatterySyncSidecar$'`
+
+func (s *batteryTransfer) sync(ctx context.Context, t *testctx.T, mode, receipt string, vol *core.CacheVolume) {
+	t.Helper()
+	out, err := s.sidecar.WithMountedCache("/battery", vol).WithEnvVariable("BATTERY_TEST_SIDECAR", mode).WithEnvVariable("BATTERY_RECEIPT", receipt).WithEnvVariable("BATTERY_TEST_NONCE", rand.Text()).WithExec([]string{"sh", "-ec", syncOffline}, core.ContainerWithExecOpts{InsecureRootCapabilities: true}).Stdout(ctx)
+	require.NoError(t, err)
+	t.Logf("%s: %s", mode, out)
+}
