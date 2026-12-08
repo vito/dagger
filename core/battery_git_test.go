@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -146,6 +147,7 @@ func TestBatteryWorkspaceOverlayEdges(t *testing.T) {
 	require.NoError(t, err)
 	ws := directoryWorkspace(before, "directory://base")
 	ws.Cwd, ws.ConfigFile = "sub", "sub/dagger.toml"
+	ws.SetModuleClients(map[string][]string{"sub": {"original"}})
 	ws.SetSource(NewWorkspaceSourceOverlay(ws.Source(), nil, nil, ch))
 	obj, err := batteryAttach(ctx, f.srv, ws)
 	require.NoError(t, err)
@@ -153,27 +155,53 @@ func TestBatteryWorkspaceOverlayEdges(t *testing.T) {
 		snapshotClasses[name](f.srv)
 	}
 	w := &BatteryWriter{srv: f.srv, frozen: f.srv, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
-	r := &BatteryReader{srv: f.srv, seen: map[uint64]dagql.AnyObjectResult{}}
 	// Focus on the workspace and changeset graph: pre-seed independently
 	// projected leaves rather than needing a daemon to transfer real layers.
-	for _, dir := range []dagql.ObjectResult[*Directory]{before, after} {
-		leaf, err := freezePayload(ctx, w, &batteryFilesystem{})
+	for name, dir := range map[string]dagql.ObjectResult[*Directory]{"before": before, "after": after} {
+		leaf, err := freezePayload(ctx, w, &batteryFilesystem{Kind: "Directory", Name: name, Bundle: digest.FromString(name)})
 		require.NoError(t, err)
 		ref, err := leaf.ID()
 		require.NoError(t, err)
 		id, err := dir.ID()
 		require.NoError(t, err)
 		w.seen[id.EngineResultID()] = snapshotEdge{Row: ref.EngineResultID(), value: leaf}
-		r.seen[ref.EngineResultID()] = dir
 	}
 	root, err := w.workspace(ctx, obj)
 	require.NoError(t, err)
+	ws.ModuleClients("sub")[0] = "edited-after-freeze"
 	bundle, err := f.cache.ExportMaterializedGraph(ctx, root, snapshotPolicy)
 	require.NoError(t, err)
 	// Workspace, Changeset and two leaves: Before aliases the workspace base.
 	require.Len(t, bundle.Values, 4)
-	p, ok := dagql.UnwrapAs[*frozen[*batteryWorkspace]](root)
+	wire, err := json.Marshal(bundle)
+	require.NoError(t, err)
+	cold := newWorkspaceRelationFixture(t)
+	cold.srv.InstallObject(dagql.NewClass(cold.srv, dagql.ClassOpts[*Workspace]{}))
+	cold.srv.InstallObject(dagql.NewClass(cold.srv, dagql.ClassOpts[*Changeset]{}))
+	for _, name := range []string{"FrozenFilesystem", "FrozenChangeset", "FrozenWorkspace"} {
+		snapshotClasses[name](cold.srv)
+	}
+	ctx = engine.ContextWithClientMetadata(cold.ctx, &engine.ClientMetadata{SessionID: "workspace-relation", ClientID: "opening"})
+	imported, err := cold.cache.ImportMaterializedGraph(ctx, cold.srv, "workspace-relation", wire, digest.FromBytes(wire), snapshotPolicy)
+	require.NoError(t, err)
+	p, ok := dagql.UnwrapAs[*frozen[*batteryWorkspace]](imported)
 	require.True(t, ok)
+	cp, ok := dagql.UnwrapAs[*frozen[*batteryChangeset]](p.State.Changes.value)
+	require.True(t, ok)
+	r := &BatteryReader{srv: cold.srv, seen: map[uint64]dagql.AnyObjectResult{}}
+	before, after = batteryTestEmptyDir(t, ctx, cold.srv), batteryTestEmptyDir(t, ctx, cold.srv)
+	for name, edge := range map[string]snapshotEdge{"before": cp.State.Before, "after": cp.State.After} {
+		leaf, ok := dagql.UnwrapAs[*frozen[*batteryFilesystem]](edge.value)
+		require.True(t, ok)
+		require.Equal(t, digest.FromString(name), leaf.State.Bundle)
+		id, err := edge.value.ID()
+		require.NoError(t, err)
+		if name == "before" {
+			r.seen[id.EngineResultID()] = before
+		} else {
+			r.seen[id.EngineResultID()] = after
+		}
+	}
 	restored, err := r.workspace(ctx, p.State)
 	require.NoError(t, err)
 	o, ok := restored.Self().OverlayChanges()
@@ -182,6 +210,9 @@ func TestBatteryWorkspaceOverlayEdges(t *testing.T) {
 	require.Equal(t, after.Self(), restored.Self().Rootfs().Self())
 	require.True(t, restored.Self().IsValueWorkspace())
 	require.Empty(t, restored.Self().HostPath())
+	require.Equal(t, []string{"original"}, restored.Self().ModuleClients("sub"))
+	restored.Self().ModuleClients("sub")[0] = "edited-after-thaw"
+	require.Equal(t, []string{"original"}, p.State.ModuleClients["sub"])
 	require.Equal(t, "sub", restored.Self().Cwd)
 	require.Equal(t, "sub/dagger.toml", restored.Self().ConfigFile)
 	_, err = r.workspace(ctx, &batteryWorkspace{Directory: p.State.Directory, Cwd: "../host"})

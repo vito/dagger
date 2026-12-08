@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/dagger/dagger/dagql"
@@ -42,6 +43,19 @@ func (p *batteryWorkspace) snapshotEdges(visit func(*snapshotEdge) error) error 
 		}
 	}
 	return nil
+}
+
+// Freeze and thaw each cross an ownership boundary. Neither the source nor
+// the reopened workspace may mutate a frozen module-client list.
+func cloneSnapshotModuleClients(clients map[string][]string) map[string][]string {
+	if clients == nil {
+		return nil
+	}
+	out := make(map[string][]string, len(clients))
+	for scope, targets := range clients {
+		out[scope] = slices.Clone(targets)
+	}
+	return out
 }
 
 func (p batteryWorkspace) validatePaths() error {
@@ -123,7 +137,7 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 	if ws.mounts.Self() != nil || len(ws.mountPoints) != 0 || ws.userConfigOverlay != nil || ws.compatWorkspace != nil || len(ws.clientModules) != 0 {
 		return nil, fmt.Errorf("checkpoint does not support mounted content, user config overlays, compat workspaces or client modules")
 	}
-	p := batteryWorkspace{Cwd: ws.Cwd, ConfigFile: ws.ConfigFile, LockFile: ws.LockFile, SelectedEnv: ws.selectedEnv, ModuleClients: ws.moduleClients}
+	p := batteryWorkspace{Cwd: ws.Cwd, ConfigFile: ws.ConfigFile, LockFile: ws.LockFile, SelectedEnv: ws.selectedEnv, ModuleClients: cloneSnapshotModuleClients(ws.moduleClients)}
 	if err := p.validatePaths(); err != nil {
 		return nil, err
 	}
@@ -176,7 +190,7 @@ func (r *BatteryReader) workspace(ctx context.Context, p *batteryWorkspace) (out
 	if p.Git.Empty() == p.Directory.Empty() {
 		return out, fmt.Errorf("checkpoint workspace requires exactly one base")
 	}
-	ws := &Workspace{Cwd: p.Cwd, ConfigFile: p.ConfigFile, LockFile: p.LockFile, selectedEnv: p.SelectedEnv, moduleClients: p.ModuleClients}
+	ws := &Workspace{Cwd: p.Cwd, ConfigFile: p.ConfigFile, LockFile: p.LockFile, selectedEnv: p.SelectedEnv, moduleClients: cloneSnapshotModuleClients(p.ModuleClients)}
 	if !p.Git.Empty() {
 		ref, err := thawEdge[*GitRef](ctx, r, p.Git)
 		if err != nil {
