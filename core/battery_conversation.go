@@ -2,7 +2,7 @@ package core
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
 	"strings"
 	"sync"
@@ -10,8 +10,17 @@ import (
 	"github.com/dagger/dagger/dagql"
 )
 
-func batteryRecordingEndpoint(model,provider,effort string)(*LLMEndpoint,error){
- if provider!=""||(!strings.HasPrefix(model,"recording/")&&!strings.HasPrefix(model,"recording-")){return nil,fmt.Errorf("battery: only keyless recording models without provider overrides are supported")};ep,err:=new(LLMRouter).routeRecordingModel(model);if err!=nil{return nil,fmt.Errorf("battery: invalid recorded model: %w",err)};ep.Model=model;ep.ReasoningEffort=effort;return ep,nil
+func batteryRecordingEndpoint(model, provider, effort string) (*LLMEndpoint, error) {
+	if provider != "" || (!strings.HasPrefix(model, "recording/") && !strings.HasPrefix(model, "recording-")) {
+		return nil, fmt.Errorf("battery: only keyless recording models without provider overrides are supported")
+	}
+	ep, err := new(LLMRouter).routeRecordingModel(model)
+	if err != nil {
+		return nil, fmt.Errorf("battery: invalid recorded model: %w", err)
+	}
+	ep.Model = model
+	ep.ReasoningEffort = effort
+	return ep, nil
 }
 
 type batteryConversation struct {
@@ -19,21 +28,27 @@ type batteryConversation struct {
 	NoDefaultPrompt                bool
 	MaxSteps                       int
 	Messages                       []*LLMMessage
-	Workspace                      string
+	Workspace                      snapshotEdge
 	Tools                          []batteryTool
 	Skills                         []batterySkill
-	Expertise                      []string
+	Expertise                      []snapshotEdge
 }
-type batterySkill struct{ Slot, Owner string }
+type batterySkill struct {
+	Value snapshotEdge
+	Owner string
+}
 type batteryTool struct {
-	Slot, Owner, Type string
-	Except            []string
-	Version           int
+	Value       snapshotEdge
+	Owner, Type string
+	Except      []string
+	Version     int
 }
 
-func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult[*LLM]) (json.RawMessage, error) {
+func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult[*LLM]) (dagql.AnyObjectResult, error) {
 	l := res.Self()
-	if _,err:=batteryRecordingEndpoint(l.model,l.provider,l.reasoningEffort);err!=nil{return nil,err}
+	if _, err := batteryRecordingEndpoint(l.model, l.provider, l.reasoningEffort); err != nil {
+		return nil, err
+	}
 	if len(l.ComposingExpertise) != 0 {
 		return nil, fmt.Errorf("battery: composition still in progress")
 	}
@@ -44,7 +59,7 @@ func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult
 	d := batteryConversation{Model: l.model, Provider: l.provider, Effort: l.reasoningEffort, Owner: l.OwnerAgentHandle, NoDefaultPrompt: l.disableDefaultSystemPrompt, MaxSteps: l.maxSteps, Messages: l.Messages}
 	var err error
 	if m.workspace.Self() != nil {
-		d.Workspace, err = w.put(ctx, m.workspace)
+		d.Workspace, err = w.edge(ctx, m.workspace)
 		if err != nil {
 			return nil, fmt.Errorf("workspace: %w", err)
 		}
@@ -60,34 +75,32 @@ func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult
 				return nil, err
 			}
 		}
-		s, err := w.put(ctx, obj)
+		s, err := w.edge(ctx, obj)
 		if err != nil {
 			return nil, fmt.Errorf("tool %s: %w", b.typeName(), err)
 		}
 		d.Tools = append(d.Tools, batteryTool{s, b.Owner, b.typeName(), b.Except, b.Version})
 	}
 	for _, sk := range m.skillDirs {
-		s, err := w.put(ctx, sk.Directory)
+		s, err := w.edge(ctx, sk.Directory)
 		if err != nil {
 			return nil, err
 		}
 		d.Skills = append(d.Skills, batterySkill{s, sk.Owner})
 	}
 	for _, e := range l.Expertise {
-		s, err := w.put(ctx, e)
+		s, err := w.edge(ctx, e)
 		if err != nil {
 			return nil, fmt.Errorf("expertise: %w", err)
 		}
 		d.Expertise = append(d.Expertise, s)
 	}
-	return json.Marshal(d)
+	return freezePayload(ctx, w, &d)
 }
-func (r *BatteryReader) conversation(ctx context.Context, raw json.RawMessage) (out dagql.ObjectResult[*LLM], err error) {
-	var d batteryConversation
-	if err := json.Unmarshal(raw, &d); err != nil {
+func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation) (out dagql.ObjectResult[*LLM], err error) {
+	if _, err := batteryRecordingEndpoint(d.Model, d.Provider, d.Effort); err != nil {
 		return out, err
 	}
-	if _,err:=batteryRecordingEndpoint(d.Model,d.Provider,d.Effort);err!=nil{return out,err}
 	for i, m := range d.Messages {
 		if m == nil {
 			return out, fmt.Errorf("nil message %d", i)
@@ -96,10 +109,10 @@ func (r *BatteryReader) conversation(ctx context.Context, raw json.RawMessage) (
 			return out, err
 		}
 	}
-	l := &LLM{batteryRecordingOnly:true,model: d.Model, provider: d.Provider, reasoningEffort: d.Effort, maxSteps: d.MaxSteps, disableDefaultSystemPrompt: d.NoDefaultPrompt, OwnerAgentHandle: d.Owner, Messages: d.Messages, mcp: newMCP(), endpointMtx: new(sync.Mutex)}
+	l := &LLM{batteryRecordingOnly: true, model: d.Model, provider: d.Provider, reasoningEffort: d.Effort, maxSteps: d.MaxSteps, disableDefaultSystemPrompt: d.NoDefaultPrompt, OwnerAgentHandle: d.Owner, Messages: d.Messages, mcp: newMCP(), endpointMtx: new(sync.Mutex)}
 	l.mcp.ownerAgent = d.Owner
-	if d.Workspace != "" {
-		v, err := r.get(ctx, d.Workspace)
+	if !d.Workspace.Empty() {
+		v, err := r.value(ctx, d.Workspace)
 		if err != nil {
 			return out, err
 		}
@@ -110,7 +123,7 @@ func (r *BatteryReader) conversation(ctx context.Context, raw json.RawMessage) (
 		l.mcp.workspace = ws
 	}
 	for _, s := range d.Expertise {
-		o, err := r.get(ctx, s)
+		o, err := r.value(ctx, s)
 		if err != nil {
 			return out, err
 		}
@@ -121,7 +134,7 @@ func (r *BatteryReader) conversation(ctx context.Context, raw json.RawMessage) (
 		l.Expertise = append(l.Expertise, e)
 	}
 	for _, t := range d.Tools {
-		o, err := r.get(ctx, t.Slot)
+		o, err := r.value(ctx, t.Value)
 		if err != nil {
 			return out, err
 		}
@@ -149,7 +162,7 @@ func (r *BatteryReader) conversation(ctx context.Context, raw json.RawMessage) (
 		l.mcp = l.mcp.withToolsOwner(o, srv.Schema(), t.Except, t.Owner, t.Version)
 	}
 	for _, s := range d.Skills {
-		o, err := r.get(ctx, s.Slot)
+		o, err := r.value(ctx, s.Value)
 		if err != nil {
 			return out, err
 		}
@@ -160,4 +173,27 @@ func (r *BatteryReader) conversation(ctx context.Context, raw json.RawMessage) (
 		l.mcp = l.mcp.withSkillsOwner(dir, s.Owner)
 	}
 	return batteryAttach(ctx, r.srv, l)
+}
+
+func (*batteryConversation) snapshotName() string { return "FrozenConversation" }
+func (p *batteryConversation) snapshotEdges(visit func(*snapshotEdge) error) error {
+	if err := visit(&p.Workspace); err != nil {
+		return err
+	}
+	for i := range p.Tools {
+		if err := visit(&p.Tools[i].Value); err != nil {
+			return err
+		}
+	}
+	for i := range p.Skills {
+		if err := visit(&p.Skills[i].Value); err != nil {
+			return err
+		}
+	}
+	for i := range p.Expertise {
+		if err := visit(&p.Expertise[i]); err != nil {
+			return err
+		}
+	}
+	return nil
 }

@@ -1,10 +1,12 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -17,14 +19,15 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
+// The publication is deliberately not a serialization of the registry or a
+// second object dictionary. Its sole graph root is a verified native bundle.
 type batteryImage struct {
-	Version int                    `json:"version"`
-	Agents  json.RawMessage        `json:"agents"`
-	Slots   map[string]batterySlot `json:"slots"`
+	Version int           `json:"version"`
+	Graph   digest.Digest `json:"graph"`
 }
 
-// Both the environment switch and main-client check are required. This
-// private local battery is one trust domain, not a shared engine API.
+const maxBatteryGraphBytes = 64 << 20
+
 func batteryStore(ctx context.Context, q *Query) (*agentcheckpoint.Store, error) {
 	if err := q.RequireMainClient(ctx); err != nil {
 		return nil, err
@@ -42,7 +45,19 @@ func batteryStore(ctx context.Context, q *Query) (*agentcheckpoint.Store, error)
 	}
 	return agentcheckpoint.Open(filepath.Join(p, "checkpoints"))
 }
-
+func frozenSchema(ctx context.Context, q *Query, srv *dagql.Server) (*dagql.Server, error) {
+	s, err := srv.Fork(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range slices.Sorted(maps.Keys(snapshotClasses)) {
+		if _, ok := s.ObjectType(name); ok {
+			return nil, fmt.Errorf("snapshot type collision: %s", name)
+		}
+		snapshotClasses[name](s)
+	}
+	return s, nil
+}
 func SaveBattery(ctx context.Context, q *Query, name string) (string, error) {
 	store, err := batteryStore(ctx, q)
 	if err != nil {
@@ -56,109 +71,46 @@ func SaveBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	w := &BatteryWriter{srv: srv, store: store, required: map[digest.Digest]bool{}}
-	img := batteryImage{Version: 1, Slots: map[string]batterySlot{}}
-	seen := map[uint64]string{}
-	visiting := map[uint64]bool{}
+	s, err := frozenSchema(ctx, q, srv)
+	if err != nil {
+		return "", err
+	}
+	w := &BatteryWriter{srv: srv, frozen: s, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
+	p, err := CaptureBatteryAgents(ctx, func(l dagql.ObjectResult[*LLM]) (snapshotEdge, error) { return w.edge(ctx, l) })
+	if err != nil {
+		return "", err
+	}
+	root, err := freezePayload(ctx, w, p)
+	if err != nil {
+		return "", err
+	}
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
 		return "", err
 	}
-	w.put = func(ctx context.Context, o dagql.AnyObjectResult) (string, error) {
-		if o == nil {
-			return "", fmt.Errorf("battery: missing object")
-		}
-		id, err := o.ID()
-		if err != nil {
-			return "", err
-		}
-		key := id.EngineResultID()
-		if s := seen[key]; s != "" {
-			return s, nil
-		}
-		if visiting[key] {
-			return "", fmt.Errorf("battery: cycle at %s", o.Type().Name())
-		}
-		visiting[key] = true
-		defer delete(visiting, key)
-		reqs, err := cache.BatteryRequirements(ctx, o)
-		if err != nil {
-			return "", err
-		}
-		var peers []string
-		for _, req := range reqs {
-			p := strings.SplitN(string(req), ":", 3)
-			if len(p) != 3 || p[0] != "agent-reference" || p[2] == "" {
-				return "", fmt.Errorf("battery: %s needs nonportable session resources", o.Type().Name())
-			}
-			ars, err := q.Agents(ctx)
-			if err != nil {
-				return "", err
-			}
-			ars.mu.Lock()
-			known := ars.incarnation == p[1] && ars.entries[p[2]] != nil
-			ars.mu.Unlock()
-			if !known {
-				return "", fmt.Errorf("battery: foreign agent resource on %s", o.Type().Name())
-			}
-			peers = append(peers, p[2])
-		}
-		var kind string
-		var raw json.RawMessage
-		switch v := o.(type) {
-		case dagql.ObjectResult[*LLM]:
-			kind = "LLM"
-			raw, err = w.conversation(ctx, v)
-		case dagql.ObjectResult[*Expertise]:
-			kind = "Expertise"
-			raw, err = w.expertise(ctx, v)
-		case dagql.ObjectResult[*Workspace]:
-			kind = "Workspace"
-			raw, err = w.workspace(ctx, v)
-		case dagql.ObjectResult[*GitRef]:
-			kind = "GitRef"
-			raw, err = w.gitRef(ctx, v)
-		case dagql.ObjectResult[*Directory], dagql.ObjectResult[*File]:
-			kind = o.Type().Name()
-			raw, err = w.filesystem(ctx, o)
-		case dagql.ObjectResult[*Changeset]:
-			kind = "Changeset"
-			b, e := w.put(ctx, v.Self().Before)
-			if e != nil {
-				return "", e
-			}
-			a, e := w.put(ctx, v.Self().After)
-			if e != nil {
-				return "", e
-			}
-			raw, err = json.Marshal([2]string{b, a})
-		default:
-			if _, ok := dagql.UnwrapAs[*ModuleObject](o); !ok {
-				return "", fmt.Errorf("battery: unsupported root %s", o.Type().Name())
-			}
-			kind = "ModuleObject"
-			raw, err = w.moduleObject(ctx, o)
-		}
-		if err != nil {
-			return "", fmt.Errorf("capture %s: %w", kind, err)
-		}
-		slot := fmt.Sprintf("s%d", len(img.Slots))
-		img.Slots[slot] = batterySlot{Kind: kind, Data: raw, PeerRequirements: peers}
-		seen[key] = slot
-		return slot, nil
+	bundle, err := cache.ExportMaterializedGraph(ctx, root, snapshotPolicy)
+	if err != nil {
+		return "", fmt.Errorf("capture checkpoint graph: %w", err)
 	}
-	img.Agents, err = CaptureBatteryAgents(ctx, func(o dagql.ObjectResult[*LLM]) (string, error) { return w.put(ctx, o) })
+	wire, err := json.Marshal(bundle)
 	if err != nil {
 		return "", err
 	}
-	data, err := json.Marshal(img)
+	if len(wire) > maxBatteryGraphBytes {
+		return "", fmt.Errorf("checkpoint graph exceeds %d bytes", maxBatteryGraphBytes)
+	}
+	d, err := store.PutBlob(ctx, bytes.NewReader(wire))
 	if err != nil {
 		return "", err
 	}
-	revision, err := store.Commit(ctx, name, prev, data, slices.Sorted(maps.Keys(w.required)))
-	return revision.String(), err
+	w.required[d] = true
+	manifest, err := json.Marshal(batteryImage{Version: 2, Graph: d})
+	if err != nil {
+		return "", err
+	}
+	rev, err := store.Commit(ctx, name, prev, manifest, slices.Sorted(maps.Keys(w.required)))
+	return rev.String(), err
 }
-
 func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 	store, err := batteryStore(ctx, q)
 	if err != nil {
@@ -172,99 +124,227 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err = json.Unmarshal(data, &img); err != nil {
 		return "", err
 	}
-	if img.Version != 1 {
-		return "", fmt.Errorf("battery: unknown manifest version %d", img.Version)
+	if img.Version != 2 || img.Graph.Validate() != nil {
+		return "", fmt.Errorf("battery: invalid snapshot manifest version/digest")
+	}
+	blob, err := store.OpenBlob(ctx, img.Graph)
+	if err != nil {
+		return "", err
+	}
+	wire, err := io.ReadAll(io.LimitReader(blob, maxBatteryGraphBytes+1))
+	err = errors.Join(err, blob.Close())
+	if err != nil {
+		return "", err
+	}
+	if len(wire) > maxBatteryGraphBytes {
+		return "", fmt.Errorf("checkpoint graph too large")
 	}
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {
 		return "", err
 	}
-	r := &BatteryReader{srv: srv, store: store}
-	done := map[string]dagql.AnyObjectResult{}
-	visiting := map[string]bool{}
+	s, err := frozenSchema(ctx, q, srv)
+	if err != nil {
+		return "", err
+	}
 	cache, err := dagql.EngineCache(ctx)
 	if err != nil {
 		return "", err
 	}
-	r.get = func(ctx context.Context, slot string) (dagql.AnyObjectResult, error) {
-		if out := done[slot]; out != nil {
-			return out, nil
-		}
-		v, ok := img.Slots[slot]
-		if !ok || visiting[slot] {
-			return nil, fmt.Errorf("battery: missing or cyclic slot %q", slot)
-		}
-		visiting[slot] = true
-		defer delete(visiting, slot)
-		var out dagql.AnyObjectResult
-		var err error
-		switch v.Kind {
-		case "LLM":
-			out, err = r.conversation(ctx, v.Data)
-		case "Expertise":
-			out, err = r.expertise(ctx, v.Data)
-		case "Workspace":
-			out, err = r.workspace(ctx, v.Data)
-		case "GitRef":
-			out, err = r.gitRef(ctx, v.Data)
-		case "File", "Directory":
-			out, err = r.filesystem(ctx, v.Kind, v.Data)
-		case "ModuleObject":
-			out, err = r.moduleObject(ctx, v.Data)
-		case "Changeset":
-			var s []string
-			if err = json.Unmarshal(v.Data, &s); err != nil || len(s) != 2 {
-				return nil, fmt.Errorf("battery: malformed changeset")
-			}
-			ds := [2]dagql.ObjectResult[*Directory]{}
-			for i, k := range s {
-				o, e := r.get(ctx, k)
-				if e != nil {
-					return nil, e
-				}
-				var ok bool
-				ds[i], ok = o.(dagql.ObjectResult[*Directory])
-				if !ok {
-					return nil, fmt.Errorf("battery: changeset needs Directory")
-				}
-			}
-			c, e := NewChangeset(ctx, ds[0], ds[1])
-			if e != nil {
-				return nil, e
-			}
-			out, err = batteryAttach(ctx, srv, c)
-		default:
-			return nil, fmt.Errorf("battery: unknown slot kind %q", v.Kind)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("restore %s %s: %w", slot, v.Kind, err)
-		}
-		for _, h := range v.PeerRequirements {
-			id, err := BatteryAgentID(ctx, h)
-			if err != nil {
-				return nil, err
-			}
-			peer, err := srv.Load(ctx, id)
-			if err != nil {
-				return nil, err
-			}
-			if err = cache.AddExplicitDependency(ctx, out, peer, "battery restored capability"); err != nil {
-				return nil, err
-			}
-		}
-		done[slot] = out
-		return out, nil
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return "", err
 	}
-	err = RestoreBatteryAgents(ctx, img.Agents, func(ctx context.Context, key string) (out dagql.ObjectResult[*LLM], err error) {
-		v, e := r.get(ctx, key)
-		if e != nil {
-			return out, e
-		}
-		out, ok := v.(dagql.ObjectResult[*LLM])
-		if !ok {
-			return out, fmt.Errorf("battery: conversation slot has type %s", v.Type().Name())
-		}
-		return out, nil
+	res, err := cache.ImportMaterializedGraph(ctx, s, md.SessionID, wire, img.Graph, snapshotPolicy)
+	if err != nil {
+		return "", fmt.Errorf("import checkpoint graph: %w", err)
+	}
+	root, ok := dagql.UnwrapAs[*frozen[*batteryRoster]](res)
+	if !ok || root.State == nil || len(root.Peers) != 0 {
+		return "", fmt.Errorf("checkpoint graph must root at a roster")
+	}
+	r := &BatteryReader{srv: srv, store: store, seen: map[uint64]dagql.AnyObjectResult{}}
+	err = RestoreBatteryAgents(ctx, root.State, func(ctx context.Context, e snapshotEdge) (dagql.ObjectResult[*LLM], error) {
+		return thawEdge[*LLM](ctx, r, e)
 	})
 	return rev.String(), err
+}
+
+// Projection is a domain operation: freeze the approved state of the live
+// value, not its producer or dependency closure. dagql handles relocation
+// and wire sharing between the resulting immutable typed values.
+func (w *BatteryWriter) edge(ctx context.Context, o dagql.AnyObjectResult) (snapshotEdge, error) {
+	var empty snapshotEdge
+	if o == nil {
+		return empty, fmt.Errorf("nil checkpoint value")
+	}
+	id, err := o.ID()
+	if err != nil {
+		return empty, err
+	}
+	key := id.EngineResultID()
+	if key == 0 {
+		return empty, fmt.Errorf("detached checkpoint value")
+	}
+	if e, ok := w.seen[key]; ok {
+		return e, nil
+	}
+	if w.visiting[key] {
+		return empty, fmt.Errorf("cyclic checkpoint state: %s", o.Type().Name())
+	}
+	w.visiting[key] = true
+	defer delete(w.visiting, key)
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return empty, err
+	}
+	reqs, err := cache.RequiredSessionResources(ctx, o)
+	if err != nil {
+		return empty, err
+	}
+	var peers []string
+	for _, req := range reqs {
+		p := strings.SplitN(string(req), ":", 3)
+		if len(p) != 3 || p[0] != "agent-reference" || p[2] == "" {
+			return empty, fmt.Errorf("battery: %s needs nonportable session resources", o.Type().Name())
+		}
+		q, err := CurrentQuery(ctx)
+		if err != nil {
+			return empty, err
+		}
+		ars, err := q.Agents(ctx)
+		if err != nil {
+			return empty, err
+		}
+		ars.mu.Lock()
+		known := ars.incarnation == p[1] && ars.entries[p[2]] != nil
+		ars.mu.Unlock()
+		if !known {
+			return empty, fmt.Errorf("battery: foreign agent resource on %s", o.Type().Name())
+		}
+		peers = append(peers, p[2])
+	}
+	slices.Sort(peers)
+	ctx = context.WithValue(ctx, snapshotPeersKey{}, peers)
+	var v dagql.AnyObjectResult
+	switch x := o.(type) {
+	case dagql.ObjectResult[*LLM]:
+		v, err = w.conversation(ctx, x)
+	case dagql.ObjectResult[*Workspace]:
+		v, err = w.workspace(ctx, x)
+	case dagql.ObjectResult[*GitRef]:
+		v, err = w.gitRef(ctx, x)
+	case dagql.ObjectResult[*Expertise]:
+		v, err = w.expertise(ctx, x)
+	case dagql.ObjectResult[*Changeset]:
+		v, err = w.changeset(ctx, x)
+	case dagql.ObjectResult[*Directory], dagql.ObjectResult[*File]:
+		v, err = w.filesystem(ctx, o)
+	default:
+		if _, ok := dagql.UnwrapAs[*ModuleObject](o); !ok {
+			return empty, fmt.Errorf("unsupported checkpoint value %s", o.Type().Name())
+		}
+		v, err = w.moduleObject(ctx, o)
+	}
+	if err != nil {
+		return empty, fmt.Errorf("freeze %s: %w", o.Type().Name(), err)
+	}
+	ref, err := v.ID()
+	if err != nil {
+		return empty, err
+	}
+	e := snapshotEdge{Row: ref.EngineResultID(), value: v}
+	w.seen[key] = e
+	return e, nil
+}
+func (r *BatteryReader) value(ctx context.Context, e snapshotEdge) (dagql.AnyObjectResult, error) {
+	if e.value == nil {
+		return nil, fmt.Errorf("missing checkpoint edge")
+	}
+	id, err := e.value.ID()
+	if err != nil {
+		return nil, err
+	}
+	key := id.EngineResultID()
+	if o, ok := r.seen[key]; ok {
+		return o, nil
+	}
+	v, ok := e.value.Unwrap().(interface {
+		projected() (snapshotPayload, []string)
+	})
+	if !ok {
+		return nil, fmt.Errorf("unexpected checkpoint value %s", e.value.Type().Name())
+	}
+	state, peers := v.projected()
+	var o dagql.AnyObjectResult
+	switch p := state.(type) {
+	case *batteryWorkspace:
+		o, err = r.workspace(ctx, p)
+	case *batteryGitRef:
+		o, err = r.gitRef(ctx, p)
+	case *batteryChangeset:
+		o, err = r.changeset(ctx, p)
+	case *batteryFilesystem:
+		o, err = r.filesystem(ctx, p)
+	case *batteryExpertise:
+		o, err = r.expertise(ctx, p)
+	case *batteryDangObject:
+		o, err = r.moduleObject(ctx, p)
+	case *batteryConversation:
+		o, err = r.conversation(ctx, p)
+	default:
+		return nil, fmt.Errorf("unsupported checkpoint state %T", p)
+	}
+	if err != nil {
+		return nil, err
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, h := range peers {
+		id, err := BatteryAgentID(ctx, h)
+		if err != nil {
+			return nil, err
+		}
+		peer, err := r.srv.Load(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if err = cache.AddExplicitDependency(ctx, o, peer, "restored checkpoint capability"); err != nil {
+			return nil, err
+		}
+	}
+	r.seen[key] = o
+	return o, nil
+}
+func thawEdge[T dagql.Typed](ctx context.Context, r *BatteryReader, e snapshotEdge) (out dagql.ObjectResult[T], err error) {
+	v, err := r.value(ctx, e)
+	if err != nil {
+		return out, err
+	}
+	out, ok := v.(dagql.ObjectResult[T])
+	if !ok {
+		return out, fmt.Errorf("checkpoint edge expected %T, got %s", out, v.Type().Name())
+	}
+	return out, nil
+}
+func (*batteryRoster) snapshotName() string { return "FrozenRoster" }
+func (p *batteryRoster) snapshotEdges(visit func(*snapshotEdge) error) error {
+	for i := range p.Agents {
+		if err := visit(&p.Agents[i].Conversation); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+func init() {
+	registerFrozen[*batteryRoster]()
+	registerFrozen[*batteryConversation]()
+	registerFrozen[*batteryChangeset]()
+	registerFrozen[*batteryWorkspace]()
+	registerFrozen[*batteryGitRef]()
+	registerFrozen[*batteryDangObject]()
+	registerFrozen[*batteryExpertise]()
+	registerFrozen[*batteryFilesystem]()
 }

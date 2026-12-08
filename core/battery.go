@@ -3,33 +3,28 @@ package core
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
+
 	"fmt"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
- "github.com/dagger/dagger/engine/agentcheckpoint"
- "github.com/opencontainers/go-digest"
+	"github.com/dagger/dagger/engine/agentcheckpoint"
+	"github.com/opencontainers/go-digest"
 )
 
-// BatteryWriter and BatteryReader are scoped to one offline checkpoint. Slot
-// names index a manifest, never the source or destination dagql cache.
+// Frozen values live in a private serialization schema. Live tools and
+// restored conversation values belong to srv, not to that schema.
 type BatteryWriter struct {
- store *agentcheckpoint.Store
- required map[digest.Digest]bool
-	srv *dagql.Server
-	put func(context.Context, dagql.AnyObjectResult) (string, error)
+	store       *agentcheckpoint.Store
+	required    map[digest.Digest]bool
+	srv, frozen *dagql.Server
+	seen        map[uint64]snapshotEdge
+	visiting    map[uint64]bool
 }
 type BatteryReader struct {
- store *agentcheckpoint.Store
-	srv *dagql.Server
-	get func(context.Context, string) (dagql.AnyObjectResult, error)
-}
-
-type batterySlot struct {
- PeerRequirements []string `json:"peers,omitempty"`
-	Kind string          `json:"kind"`
-	Data json.RawMessage `json:"data"`
+	store *agentcheckpoint.Store
+	srv   *dagql.Server
+	seen  map[uint64]dagql.AnyObjectResult
 }
 
 // batteryAttach installs a reconstructed core value without a receiver, ID
