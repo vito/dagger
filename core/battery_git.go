@@ -1,0 +1,264 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/dagger/dagger/dagql"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/util/gitutil"
+)
+
+// Only the pinned commit's closure travels. Copying a checkout's .git (or a
+// shared mirror's packs) could disclose unrelated history, configuration and
+// credentials. The destination intentionally has no remote or push route.
+type batteryGitRef struct {
+	SHA           string `json:"sha"`
+	Pack          string `json:"pack"`
+	DiscardGitDir bool   `json:"discardGitDir,omitempty"`
+}
+
+func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitRef]) (json.RawMessage, error) {
+	ref := obj.Self()
+	if ref == nil || ref.Ref == nil || !IsFullGitSHA(ref.Ref.SHA) || ref.Repo.Self() == nil {
+		return nil, fmt.Errorf("checkpoint requires a pinned Git ref")
+	}
+	switch backend := ref.Backend.(type) {
+	case *LocalGitRef:
+		if backend.Ref == nil || backend.SHA != ref.Ref.SHA {
+			return nil, fmt.Errorf("checkpoint Git pin does not match its backend")
+		}
+		if backend.repo == nil || backend.repo.Directory.Self() == nil || len(backend.repo.Directory.Self().Services) != 0 {
+			return nil, fmt.Errorf("checkpoint requires local Git storage without services")
+		}
+		if err := backend.repo.ValidateSelfContained(ctx); err != nil {
+			return nil, err
+		}
+		if anchor := backend.repo.HistorySource.Self(); anchor != nil {
+			remote, ok := anchor.Backend.(*RemoteGitRef)
+			if !ok || !batteryRemoteReadable(remote.repo) {
+				return nil, fmt.Errorf("checkpoint cannot hydrate credential- or service-bound Git history")
+			}
+		}
+	case *RemoteGitRef:
+		if backend.Ref == nil || backend.SHA != ref.Ref.SHA {
+			return nil, fmt.Errorf("checkpoint Git pin does not match its backend")
+		}
+		if !batteryRemoteReadable(backend.repo) {
+			return nil, fmt.Errorf("checkpoint cannot capture credential- or service-bound Git history")
+		}
+	default:
+		return nil, fmt.Errorf("checkpoint does not support Git backend %T", ref.Backend)
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, gitBundleCommandTimeout)
+	defer cancel()
+	q, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := batteryGitSnapshot(ctx, q, func(root string) error {
+		return ref.Backend.mount(ctx, 0, false, func(ctx context.Context, git *gitutil.GitCLI) error {
+			if _, local := ref.Backend.(*LocalGitRef); local {
+				// Run after a legitimate owned shallow base has hydrated. In
+				// particular, never reinterpret a grafted/replaced local history
+				// as the larger, unmodified commit closure.
+				if err := workspaceExportBaseStorageReady(ctx, git, ref.Ref.SHA); err != nil {
+					return err
+				}
+			}
+			return writeBatteryGitPack(ctx, git, ref.Ref.SHA, root)
+		})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("checkpoint Git history: %w", err)
+	}
+	f := &File{Platform: q.Platform(), File: new(LazyAccessor[string, *File]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *File])}
+	f.SetPath("/history.pack")
+	f.SetSnapshot(snap)
+	file, err := batteryAttach(ctx, w.srv, f)
+	if err != nil {
+		// The synthetic frame is private and never published on failure.
+		// ImmutableRef.Release is idempotent if cache teardown won a race.
+		return nil, errors.Join(err, f.OnRelease(context.WithoutCancel(ctx)))
+	}
+	packSlot, err := w.put(ctx, file)
+	if err != nil {
+		return nil, fmt.Errorf("checkpoint Git pack file: %w", err)
+	}
+	return json.Marshal(batteryGitRef{SHA: ref.Ref.SHA, Pack: packSlot, DiscardGitDir: ref.Repo.Self().DiscardGitDir})
+}
+
+func batteryRemoteReadable(repo *RemoteGitRepository) bool {
+	return repo != nil && repo.URL != nil && repo.URL.User == nil && repo.AuthUsername == "" && len(repo.Services) == 0 && repo.SSHAuthSocket.Self() == nil && repo.AuthToken.Self() == nil && repo.AuthHeader.Self() == nil
+}
+
+func batteryGitSnapshot(ctx context.Context, q *Query, populate func(string) error) (bkcache.ImmutableRef, error) {
+	mut, err := q.SnapshotManager().New(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := MountRef(ctx, mut, func(root string, _ *mount.Mount) error { return populate(root) }); err != nil {
+		return nil, errors.Join(err, mut.Release(context.WithoutCancel(ctx)))
+	}
+	snap, err := mut.Commit(ctx)
+	if err != nil {
+		return nil, errors.Join(err, mut.Release(context.WithoutCancel(ctx)))
+	}
+	return snap, nil
+}
+
+func batteryGitInit(ctx context.Context, dir, sha string) error {
+	// The Git schema currently resolves pinned commits by SHA-1. A
+	// SHA-256 pack would import but the restored workspace could not
+	// select its tree by commit.
+	if !IsFullGitSHA(sha) || len(sha) != 40 {
+		return fmt.Errorf("checkpoint Git commit must be a full SHA-1")
+	}
+	_, err := runGitEnv(ctx, dir, "init", "--bare", "--quiet", "--template=", "--object-format=sha1")
+	return err
+}
+
+// The scratch repository borrows only objects, never Git's config, replace
+// refs, grafts or shallow boundary. A missing parent fails the pack walk.
+func writeBatteryGitPack(ctx context.Context, source *gitutil.GitCLI, sha, root string) error {
+	scratch, err := os.MkdirTemp(root, "scratch-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+	if err := batteryGitInit(ctx, scratch, sha); err != nil {
+		return err
+	}
+	if err := packGitBundlePrerequisites(ctx, source, scratch, []*gitutil.Ref{{SHA: sha}}); err != nil {
+		return err
+	}
+	if err := batteryGitTreeIsOffline(ctx, scratch, sha); err != nil {
+		return err
+	}
+	packs, err := filepath.Glob(filepath.Join(scratch, "objects", "pack", "*.pack"))
+	if err != nil || len(packs) != 1 {
+		return fmt.Errorf("expected one Git history pack, found %d (%v)", len(packs), err)
+	}
+	// Match the reader's policy before publishing: even a valid modern
+	// tip can have an ancestor that fails strict Git object validation.
+	if _, err := runGitEnv(ctx, scratch, "index-pack", "--verify", "--strict", packs[0]); err != nil {
+		return fmt.Errorf("invalid checkpoint Git pack: %w", err)
+	}
+	return os.Rename(packs[0], filepath.Join(root, "history.pack"))
+}
+
+// A checkout that needs a gitlink would initialize its submodule from an
+// external repository. A single-repository pack cannot authorize that read.
+func batteryGitTreeIsOffline(ctx context.Context, dir, sha string) error {
+	modes, err := runGitEnv(ctx, dir, "ls-tree", "--format=%(objectmode)", "-r", sha)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(modes, "160000\n") {
+		return fmt.Errorf("checkpoint Git trees with submodules are not supported")
+	}
+	// Historical refs are selectable too. Don't publish a repository that
+	// can initialize a removed dependency by its URL on a later checkout.
+	last, err := runGitEnv(ctx, dir, "rev-list", "--full-history", "--max-count=1", sha, "--", ".gitmodules")
+	if err != nil {
+		return err
+	}
+	if last != "" {
+		return fmt.Errorf("checkpoint Git history with submodule configuration is not supported")
+	}
+	return nil
+}
+
+// A fresh bare repo has no alternates, shallow boundaries, hooks, or
+// upstreams. Verify the pack and its connectivity before publishing the ref.
+func readBatteryGitPack(ctx context.Context, pack io.Reader, sha, root string) error {
+	if err := batteryGitInit(ctx, root, sha); err != nil {
+		return err
+	}
+	if _, err := runWorkspaceCommitGitInput(ctx, root, nil, pack, "index-pack", "--stdin", "--strict"); err != nil {
+		return fmt.Errorf("import checkpoint Git pack: %w", err)
+	}
+	kind, err := runGitEnv(ctx, root, "cat-file", "-t", sha)
+	if err != nil || strings.TrimSpace(kind) != "commit" {
+		return fmt.Errorf("checkpoint Git pack does not contain expected commit %s", sha)
+	}
+	if err := batteryGitTreeIsOffline(ctx, root, sha); err != nil {
+		return err
+	}
+	if _, err := runGitEnv(ctx, root, "update-ref", "--no-deref", "HEAD", sha); err != nil {
+		return err
+	}
+	out, err := runGitEnv(ctx, root, "fsck", "--connectivity-only", "--no-reflogs", "--unreachable")
+	if err != nil {
+		return fmt.Errorf("invalid checkpoint Git history: %w", err)
+	}
+	if strings.TrimSpace(out) != "" {
+		return fmt.Errorf("checkpoint Git pack includes objects outside the pinned commit")
+	}
+	return nil
+}
+
+func (r *BatteryReader) gitRef(ctx context.Context, payload json.RawMessage) (res dagql.ObjectResult[*GitRef], _ error) {
+	var p batteryGitRef
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return res, err
+	}
+	if !IsFullGitSHA(p.SHA) || p.Pack == "" {
+		return res, fmt.Errorf("invalid checkpoint Git ref")
+	}
+	file, err := getBatteryGitSlot[*File](ctx, r, p.Pack)
+	if err != nil {
+		return res, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, gitBundleCommandTimeout)
+	defer cancel()
+	q, err := CurrentQuery(ctx)
+	if err != nil {
+		return res, err
+	}
+	pack, err := file.Self().Open(ctx, file)
+	if err != nil {
+		return res, err
+	}
+	defer pack.Close()
+	snap, err := batteryGitSnapshot(ctx, q, func(root string) error { return readBatteryGitPack(ctx, pack, p.SHA, root) })
+	if err != nil {
+		return res, err
+	}
+	d := &Directory{Platform: q.Platform(), Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
+	d.SetPath("/")
+	d.SetSnapshot(snap)
+	dir, err := batteryAttach(ctx, r.srv, d)
+	if err != nil {
+		return res, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
+	}
+	local := &LocalGitRepository{Directory: dir}
+	pinned := &gitutil.Ref{SHA: p.SHA}
+	// A recorded empty selection means detached, with no remote. Do not
+	// sample the opening client's Git config to replace it.
+	repo, err := batteryAttach(ctx, r.srv, &GitRepository{Backend: local, Remote: &gitutil.Remote{Head: pinned}, DiscardGitDir: p.DiscardGitDir, UpstreamRemote: new(string)})
+	if err != nil {
+		return res, err
+	}
+	return batteryAttach(ctx, r.srv, &GitRef{Repo: repo, Ref: pinned, Backend: &LocalGitRef{Ref: pinned, repo: local}})
+}
+
+func getBatteryGitSlot[T dagql.Typed](ctx context.Context, r *BatteryReader, key string) (out dagql.ObjectResult[T], _ error) {
+	obj, err := r.get(ctx, key)
+	if err != nil {
+		return out, err
+	}
+	out, ok := obj.(dagql.ObjectResult[T])
+	if !ok {
+		return out, fmt.Errorf("checkpoint slot %q: expected %T, got %T", key, out, obj)
+	}
+	return out, nil
+}

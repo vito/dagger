@@ -1,0 +1,171 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/util/gitutil"
+	"github.com/opencontainers/go-digest"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBatteryGitPackOffline(t *testing.T) {
+	ctx := t.Context()
+	f := newPullFixture(t)
+	base := f.git("rev-parse", "HEAD")
+	f.git("switch", "source")
+	wanted := f.commit("worker.txt", "from worker\n", "worker")
+	f.git("switch", "main")
+	receiver := f.commit("receiver.txt", "receiver\n", "receiver")
+	f.git("switch", "-c", "unrelated")
+	private := f.commit("private.txt", "not reachable\n", "private")
+	f.git("remote", "add", "origin", "https://token:secret@example.invalid/private.git")
+	f.git("gc", "--quiet") // One source pack now mixes all three histories.
+
+	pack := func(sha string) string {
+		t.Helper()
+		dir := t.TempDir()
+		require.NoError(t, writeBatteryGitPack(ctx, gitutil.NewGitCLI(gitutil.WithDir(f.dir)), sha, dir))
+		return filepath.Join(dir, "history.pack")
+	}
+	sourcePack, receiverPack := pack(wanted), pack(receiver)
+	require.NoError(t, os.RemoveAll(f.dir))
+	unpack := func(packPath, sha string) string {
+		t.Helper()
+		dir := t.TempDir()
+		r, err := os.Open(packPath)
+		require.NoError(t, err)
+		defer r.Close()
+		require.NoError(t, readBatteryGitPack(ctx, r, sha, dir))
+		require.Equal(t, sha, gitBundleTestRun(t, dir, "rev-parse", "HEAD"))
+		require.Equal(t, base, gitBundleTestRun(t, dir, "rev-parse", "HEAD^"))
+		require.Empty(t, gitBundleTestRun(t, dir, "remote"))
+		_, err = runGitEnv(ctx, dir, "cat-file", "-e", private)
+		require.Error(t, err)
+		return dir
+	}
+	source, dest := unpack(sourcePack, wanted), unpack(receiverPack, receiver)
+	worktree := t.TempDir()
+	gitBundleTestRun(t, dest, "worktree", "add", "--detach", worktree, receiver)
+	gitBundleTestRun(t, worktree, "fetch", "--no-tags", source, wanted)
+	picks, err := foldWorkspacePull(ctx, worktree, wanted, nil, WorkspacePullOpts{MaxCommits: 10, Commits: []string{wanted}})
+	require.NoError(t, err)
+	require.Len(t, picks, 1)
+	require.Equal(t, WorkspaceCommitPickable, picks[0].Status)
+	require.Equal(t, receiver, gitBundleTestRun(t, worktree, "rev-parse", "HEAD^"))
+	require.Equal(t, "from worker", gitBundleTestRun(t, worktree, "show", "HEAD:worker.txt"))
+}
+
+func TestBatteryGitPackRefusesIncompleteHistoryAndSubmodules(t *testing.T) {
+	f := newPullFixture(t)
+	base := f.git("rev-parse", "HEAD")
+	f.git("update-index", "--add", "--cacheinfo", "160000,"+base+",dependency")
+	f.git("commit", "-m", "gitlink")
+	head := f.git("rev-parse", "HEAD")
+	source := gitutil.NewGitCLI(gitutil.WithDir(f.dir))
+	require.ErrorContains(t, writeBatteryGitPack(t.Context(), source, head, t.TempDir()), "submodules")
+	require.NoError(t, os.WriteFile(filepath.Join(f.dir, ".git", "shallow"), []byte(head+"\n"), 0o600))
+	require.NoError(t, os.Remove(filepath.Join(f.dir, ".git", "objects", base[:2], base[2:])))
+	require.ErrorContains(t, writeBatteryGitPack(t.Context(), source, head, t.TempDir()), "pack git bundle prerequisites")
+}
+
+func TestBatteryGitPackRejectsNonportableHistory(t *testing.T) {
+	f := newPullFixture(t)
+	sha := f.commit(".gitmodules", "[submodule \"old\"]\n path = dep\n url = https://example.invalid/repo\n", "old submodule config")
+	f.git("rm", ".gitmodules")
+	f.git("commit", "-m", "remove submodule config")
+	cli := gitutil.NewGitCLI(gitutil.WithDir(f.dir))
+	require.ErrorContains(t, writeBatteryGitPack(t.Context(), cli, f.git("rev-parse", "HEAD"), t.TempDir()), "submodule configuration")
+	require.ErrorContains(t, batteryGitInit(t.Context(), t.TempDir(), sha+sha[:24]), "SHA-1")
+}
+
+func TestBatteryWorkspaceRejectsEmbeddedGit(t *testing.T) {
+	for _, bare := range []bool{false, true} {
+		root := t.TempDir()
+		require.NoError(t, checkBatteryWorkspaceTree(root))
+		dir := filepath.Join(root, "source")
+		require.NoError(t, os.Mkdir(dir, 0o700))
+		args := []string{"init", "--quiet"}
+		if bare {
+			args = append(args, "--bare")
+		}
+		gitBundleTestRun(t, dir, args...)
+		require.ErrorContains(t, checkBatteryWorkspaceTree(root), "use a GitRef base")
+	}
+}
+
+func batteryTestEmptyDir(t *testing.T, ctx context.Context, srv *dagql.Server) dagql.ObjectResult[*Directory] {
+	t.Helper()
+	d := &Directory{Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
+	d.SetPath("/")
+	d.SetSnapshot(nil)
+	res, err := batteryAttach(ctx, srv, d)
+	require.NoError(t, err)
+	return res
+}
+
+func TestBatteryWorkspaceDirectoryAddressAcrossRestores(t *testing.T) {
+	f := newWorkspaceRelationFixture(t)
+	ctx := engine.ContextWithClientMetadata(f.ctx, &engine.ClientMetadata{SessionID: "workspace-relation", ClientID: "opening"})
+	f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*Workspace]{}))
+	r := &BatteryReader{srv: f.srv, get: func(ctx context.Context, _ string) (dagql.AnyObjectResult, error) {
+		// Each independent load imports the same content into a new result.
+		return batteryTestEmptyDir(t, ctx, f.srv), nil
+	}}
+	data := json.RawMessage(`{"directory":"s0","cwd":"."}`)
+	first, err := r.workspace(ctx, data)
+	require.NoError(t, err)
+	second, err := r.workspace(ctx, data)
+	require.NoError(t, err)
+	firstRecipe, err := first.Self().Rootfs().RecipeDigest(ctx)
+	require.NoError(t, err)
+	secondRecipe, err := second.Self().Rootfs().RecipeDigest(ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, firstRecipe, secondRecipe)
+	require.Equal(t, "directory://"+digest.FromBytes(nil).String(), first.Self().Address)
+	require.Equal(t, first.Self().Address, second.Self().Address)
+}
+
+func TestBatteryWorkspaceOverlaySlots(t *testing.T) {
+	f := newWorkspaceRelationFixture(t)
+	ctx := engine.ContextWithClientMetadata(f.ctx, &engine.ClientMetadata{SessionID: "workspace-relation", ClientID: "opening"})
+	f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*Workspace]{}))
+	f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*Changeset]{}))
+	before, after := batteryTestEmptyDir(t, ctx, f.srv), batteryTestEmptyDir(t, ctx, f.srv)
+	changes, err := NewChangeset(ctx, before, after)
+	require.NoError(t, err)
+	ch, err := batteryAttach(ctx, f.srv, changes)
+	require.NoError(t, err)
+	ws := directoryWorkspace(before, "directory://base")
+	ws.Cwd, ws.ConfigFile = "sub", "sub/dagger.toml"
+	ws.SetSource(NewWorkspaceSourceOverlay(ws.Source(), nil, nil, ch))
+	obj, err := batteryAttach(ctx, f.srv, ws)
+	require.NoError(t, err)
+	slots := map[string]dagql.AnyObjectResult{}
+	w := &BatteryWriter{srv: f.srv, put: func(_ context.Context, v dagql.AnyObjectResult) (string, error) {
+		key := fmt.Sprint(len(slots) + 1)
+		slots[key] = v
+		return key, nil
+	}}
+	data, err := w.workspace(ctx, obj)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"directory":"1","changes":"2","cwd":"sub","configFile":"sub/dagger.toml"}`, string(data))
+	r := &BatteryReader{srv: f.srv, get: func(_ context.Context, key string) (dagql.AnyObjectResult, error) { return slots[key], nil }}
+	restored, err := r.workspace(ctx, data)
+	require.NoError(t, err)
+	o, ok := restored.Self().OverlayChanges()
+	require.True(t, ok)
+	require.Equal(t, before.Self(), o.Self().Before.Self())
+	require.Equal(t, after.Self(), restored.Self().Rootfs().Self())
+	require.True(t, restored.Self().IsValueWorkspace())
+	require.Empty(t, restored.Self().HostPath())
+	_, err = r.workspace(ctx, json.RawMessage(`{"directory":"1","cwd":"../host"}`))
+	require.ErrorContains(t, err, "invalid checkpoint workspace path")
+}

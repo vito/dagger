@@ -1,0 +1,163 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/dagger/dagger/dagql"
+)
+
+func batteryRecordingEndpoint(model,provider,effort string)(*LLMEndpoint,error){
+ if provider!=""||(!strings.HasPrefix(model,"recording/")&&!strings.HasPrefix(model,"recording-")){return nil,fmt.Errorf("battery: only keyless recording models without provider overrides are supported")};ep,err:=new(LLMRouter).routeRecordingModel(model);if err!=nil{return nil,fmt.Errorf("battery: invalid recorded model: %w",err)};ep.Model=model;ep.ReasoningEffort=effort;return ep,nil
+}
+
+type batteryConversation struct {
+	Model, Provider, Effort, Owner string
+	NoDefaultPrompt                bool
+	MaxSteps                       int
+	Messages                       []*LLMMessage
+	Workspace                      string
+	Tools                          []batteryTool
+	Skills                         []batterySkill
+	Expertise                      []string
+}
+type batterySkill struct{ Slot, Owner string }
+type batteryTool struct {
+	Slot, Owner, Type string
+	Except            []string
+	Version           int
+}
+
+func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult[*LLM]) (json.RawMessage, error) {
+	l := res.Self()
+	if _,err:=batteryRecordingEndpoint(l.model,l.provider,l.reasoningEffort);err!=nil{return nil,err}
+	if len(l.ComposingExpertise) != 0 {
+		return nil, fmt.Errorf("battery: composition still in progress")
+	}
+	m := l.mcp
+	if m == nil || len(m.mcpServers) != 0 || m.standalone || m.scopeBase.Self() != nil || m.continuation.Self() != nil || m.selfLLM.Self() != nil || m.stateChanged || m.returned || m.lastResult != nil {
+		return nil, fmt.Errorf("battery: live or unsupported MCP state")
+	}
+	d := batteryConversation{Model: l.model, Provider: l.provider, Effort: l.reasoningEffort, Owner: l.OwnerAgentHandle, NoDefaultPrompt: l.disableDefaultSystemPrompt, MaxSteps: l.maxSteps, Messages: l.Messages}
+	var err error
+	if m.workspace.Self() != nil {
+		d.Workspace, err = w.put(ctx, m.workspace)
+		if err != nil {
+			return nil, fmt.Errorf("workspace: %w", err)
+		}
+	}
+	for _, b := range m.boundTools {
+		obj := b.object
+		if obj == nil {
+			if b.id == nil || !b.id.IsHandle() {
+				return nil, fmt.Errorf("battery: lazy tool recipe for %s not portable", b.typeName())
+			}
+			obj, err = w.srv.Load(ctx, b.id)
+			if err != nil {
+				return nil, err
+			}
+		}
+		s, err := w.put(ctx, obj)
+		if err != nil {
+			return nil, fmt.Errorf("tool %s: %w", b.typeName(), err)
+		}
+		d.Tools = append(d.Tools, batteryTool{s, b.Owner, b.typeName(), b.Except, b.Version})
+	}
+	for _, sk := range m.skillDirs {
+		s, err := w.put(ctx, sk.Directory)
+		if err != nil {
+			return nil, err
+		}
+		d.Skills = append(d.Skills, batterySkill{s, sk.Owner})
+	}
+	for _, e := range l.Expertise {
+		s, err := w.put(ctx, e)
+		if err != nil {
+			return nil, fmt.Errorf("expertise: %w", err)
+		}
+		d.Expertise = append(d.Expertise, s)
+	}
+	return json.Marshal(d)
+}
+func (r *BatteryReader) conversation(ctx context.Context, raw json.RawMessage) (out dagql.ObjectResult[*LLM], err error) {
+	var d batteryConversation
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return out, err
+	}
+	if _,err:=batteryRecordingEndpoint(d.Model,d.Provider,d.Effort);err!=nil{return out,err}
+	for i, m := range d.Messages {
+		if m == nil {
+			return out, fmt.Errorf("nil message %d", i)
+		}
+		if err := ValidateLLMContent(m.Content); err != nil {
+			return out, err
+		}
+	}
+	l := &LLM{batteryRecordingOnly:true,model: d.Model, provider: d.Provider, reasoningEffort: d.Effort, maxSteps: d.MaxSteps, disableDefaultSystemPrompt: d.NoDefaultPrompt, OwnerAgentHandle: d.Owner, Messages: d.Messages, mcp: newMCP(), endpointMtx: new(sync.Mutex)}
+	l.mcp.ownerAgent = d.Owner
+	if d.Workspace != "" {
+		v, err := r.get(ctx, d.Workspace)
+		if err != nil {
+			return out, err
+		}
+		ws, ok := v.(dagql.ObjectResult[*Workspace])
+		if !ok {
+			return out, fmt.Errorf("battery: wrong workspace type")
+		}
+		l.mcp.workspace = ws
+	}
+	for _, s := range d.Expertise {
+		o, err := r.get(ctx, s)
+		if err != nil {
+			return out, err
+		}
+		e, ok := o.(dagql.ObjectResult[*Expertise])
+		if !ok {
+			return out, fmt.Errorf("battery: expected expertise")
+		}
+		l.Expertise = append(l.Expertise, e)
+	}
+	for _, t := range d.Tools {
+		o, err := r.get(ctx, t.Slot)
+		if err != nil {
+			return out, err
+		}
+		if t.Type != o.Type().Name() {
+			return out, fmt.Errorf("battery: tool type mismatch %q != %q", t.Type, o.Type().Name())
+		}
+		srv := r.srv
+		if m, ok := dagql.UnwrapAs[*ModuleObject](o); ok {
+			if m.Module.Self() == nil || m.Module.Self().Deps == nil {
+				return out, fmt.Errorf("battery: missing defining module of %s", t.Type)
+			}
+			srv, err = m.Module.Self().Deps.Append(NewUserMod(m.Module)).Schema(ctx)
+			if err != nil {
+				return out, err
+			}
+		}
+		class, ok := srv.ObjectType(t.Type)
+		if !ok {
+			return out, fmt.Errorf("battery: cannot resolve defining class %s", t.Type)
+		}
+		o, err = class.New(o)
+		if err != nil {
+			return out, err
+		}
+		l.mcp = l.mcp.withToolsOwner(o, srv.Schema(), t.Except, t.Owner, t.Version)
+	}
+	for _, s := range d.Skills {
+		o, err := r.get(ctx, s.Slot)
+		if err != nil {
+			return out, err
+		}
+		dir, ok := o.(dagql.ObjectResult[*Directory])
+		if !ok {
+			return out, fmt.Errorf("battery: expected skill Directory")
+		}
+		l.mcp = l.mcp.withSkillsOwner(dir, s.Owner)
+	}
+	return batteryAttach(ctx, r.srv, l)
+}

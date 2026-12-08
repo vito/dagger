@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -20,6 +22,16 @@ type llmSchema struct {
 var _ SchemaResolvers = &llmSchema{}
 
 func (s llmSchema) Install(srv *dagql.Server) {
+	if filepath.IsAbs(os.Getenv("_DAGGER_BATTERY_DIR")) {
+		dagql.Fields[*core.Query]{
+			dagql.Func("__batterySave", func(ctx context.Context, q *core.Query, a struct{ Name string }) (string, error) {
+				return core.SaveBattery(ctx, q, a.Name)
+			}).DoNotCache("writes private local checkpoint").Reevaluate(),
+			dagql.Func("__batteryLoad", func(ctx context.Context, q *core.Query, a struct{ Name string }) (string, error) {
+				return core.LoadBattery(ctx, q, a.Name)
+			}).DoNotCache("restores into empty private session").Reevaluate(),
+		}.Install(srv)
+	}
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("llm", s.llm).
 			WithInput(llmSessionInput).
@@ -34,14 +46,6 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				dagql.Arg("maxAPICalls").Doc("Cap the number of API calls for this LLM").
 					View(BeforeVersion("v1.0.0-0")),
 			),
-		// PROTOTYPE (proto-journal): open a checkpoint as a fresh conversation.
-		dagql.Func("__llmFromCheckpoint", s.llmFromCheckpoint).
-			View(AfterVersion("v1.0.0-0")).
-			Doc("(Prototype) Open a conversation written by LLM.__checkpoint, with no dependency on the conversation it was written from."),
-		dagql.NodeFunc("__llmFromJournal", s.llmFromJournal).
-			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("prototype: reads the journal file").
-			Doc("(Prototype) Open the last checkpoint of an agent's journal."),
 		dagql.Func("llmContent", s.llmContent).
 			View(AfterVersion("v1.0.0-0")).
 			Experimental("LLM support is not yet stabilized").
@@ -347,27 +351,6 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				dagql.Arg("handle").Doc("The opaque runtime handle minted by the spawn that created the agent."),
 				dagql.Arg("name").Doc("The agent's display name, as recorded by the spawn."),
 			),
-		// PROTOTYPE (proto-journal): the conversation as data plus state
-		// references, and its full recipe (to time a replay).
-		dagql.NodeFunc("__checkpoint", s.checkpoint).
-			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("prototype: may mint re-materialized results").
-			Doc("(Prototype) The conversation as data plus references to its current state."),
-		dagql.NodeFunc("__journal", s.journal).
-			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("prototype: appends to the agent's journal on engine disk").
-			Doc("(Prototype) Append this conversation's checkpoint to the agent's journal on engine disk, anchored so it outlives the session."),
-		dagql.NodeFunc("__recipe", func(ctx context.Context, self dagql.ObjectResult[*core.LLM], _ struct{}) (dagql.String, error) {
-			id, err := self.RecipeID(ctx)
-			if err != nil {
-				return "", err
-			}
-			enc, err := id.Encode()
-			return dagql.String(enc), err
-		}).
-			View(AfterVersion("v1.0.0-0")).
-			DoNotCache("prototype").
-			Doc("(Prototype) The conversation's encoded recipe ID."),
 		dagql.Func("hasPending", s.hasPending).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("Report whether anything is queued to send to the model: an unsent prompt or unevaluated tool results. When true, another step will do work; when false, the turn is complete."),

@@ -1,0 +1,217 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/contenthash"
+)
+
+// There is exactly one base slot. Changes is the workspace's overlay, not
+// the contents of the base: its additions, edits and tombstones must still
+// be pending after reopening, and after a disjoint cherry-pick.
+type batteryWorkspace struct {
+	Git       string `json:"git,omitempty"`
+	Directory string `json:"directory,omitempty"`
+	Changes   string `json:"changes,omitempty"`
+
+	Cwd           string              `json:"cwd"`
+	ConfigFile    string              `json:"configFile,omitempty"`
+	LockFile      string              `json:"lockFile,omitempty"`
+	SelectedEnv   string              `json:"selectedEnv,omitempty"`
+	ModuleClients map[string][]string `json:"moduleClients,omitempty"`
+}
+
+func (p batteryWorkspace) validatePaths() error {
+	check := func(p string) error {
+		if p != "" && (!fs.ValidPath(p) || strings.ContainsAny(p, "\\\x00")) {
+			return fmt.Errorf("invalid checkpoint workspace path %q", p)
+		}
+		return nil
+	}
+	for _, path := range []string{p.Cwd, p.ConfigFile, p.LockFile} {
+		if err := check(path); err != nil {
+			return err
+		}
+	}
+	for scope, clients := range p.ModuleClients {
+		if err := check(scope); err != nil {
+			return err
+		}
+		for _, client := range clients {
+			if err := check(client); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// A raw retained checkout is not an alternative serialization for a GitRef:
+// it includes unrelated refs, private objects, Git config and push routes.
+// Walk without following symlinks; apply this to both sides of an overlay,
+// since a deleted .git directory would still be present in Before.
+func checkBatteryWorkspaceDir(ctx context.Context, dir dagql.ObjectResult[*Directory]) error {
+	if dir.Self() == nil || dir.Self().Snapshot == nil || len(dir.Self().Services) != 0 {
+		return fmt.Errorf("missing or service-bound workspace content")
+	}
+	if dir.Self().HasPendingLazyComputation() {
+		return fmt.Errorf("battery: workspace directory is pending; sync before saving")
+	}
+	err := dir.Self().Mount(ctx, dir, checkBatteryWorkspaceTree)
+	if errors.Is(err, errEmptyResultRef) {
+		return nil // scratch
+	}
+	return err
+}
+
+func checkBatteryWorkspaceChanges(ctx context.Context, ch dagql.ObjectResult[*Changeset]) error {
+	if err := checkBatteryWorkspaceDir(ctx, ch.Self().Before); err != nil {
+		return err
+	}
+	return checkBatteryWorkspaceDir(ctx, ch.Self().After)
+}
+
+func checkBatteryWorkspaceTree(root string) error {
+	return filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.EqualFold(e.Name(), ".git") {
+			return fmt.Errorf("raw Git metadata in checkpoint workspace; use a GitRef base")
+		}
+		if e.Name() == "HEAD" {
+			_, err := os.Lstat(filepath.Join(filepath.Dir(p), "objects"))
+			if err == nil {
+				return fmt.Errorf("bare Git storage in checkpoint workspace; use a GitRef base")
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*Workspace]) (json.RawMessage, error) {
+	ws := obj.Self()
+	if !ws.IsValueWorkspace() || ws.HostPath() != "" {
+		return nil, fmt.Errorf("checkpoint requires a frozen value workspace, not a host route")
+	}
+	if ws.mounts.Self() != nil || len(ws.mountPoints) != 0 || ws.userConfigOverlay != nil || ws.compatWorkspace != nil || len(ws.clientModules) != 0 {
+		return nil, fmt.Errorf("checkpoint does not support mounted content, user config overlays, compat workspaces or client modules")
+	}
+	p := batteryWorkspace{Cwd: ws.Cwd, ConfigFile: ws.ConfigFile, LockFile: ws.LockFile, SelectedEnv: ws.selectedEnv, ModuleClients: ws.moduleClients}
+	if err := p.validatePaths(); err != nil {
+		return nil, err
+	}
+	var err error
+	switch base := ws.BaseSource().(type) {
+	case *WorkspaceSourceGitRef:
+		// The source stores a Result, but the battery slot needs its class.
+		id, err := base.Ref.ID()
+		if err != nil {
+			return nil, err
+		}
+		ref, err := dagql.NewID[*GitRef](id).Load(ctx, w.srv)
+		if err != nil {
+			return nil, err
+		}
+		p.Git, err = w.put(ctx, ref)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint workspace Git base: %w", err)
+		}
+	case *WorkspaceSourceDirectory:
+		if err := checkBatteryWorkspaceDir(ctx, base.Root); err != nil {
+			return nil, err
+		}
+		p.Directory, err = w.put(ctx, base.Root)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint workspace directory: %w", err)
+		}
+	default:
+		return nil, fmt.Errorf("unsupported checkpoint workspace base %T", base)
+	}
+	if o, ok := ws.Source().(*WorkspaceSourceOverlay); ok {
+		if len(o.TouchedPaths) != 0 || len(o.SeededPaths) != 0 || o.Changes.Self() == nil {
+			return nil, fmt.Errorf("incomplete or host-backed checkpoint workspace overlay")
+		}
+		if err := checkBatteryWorkspaceChanges(ctx, o.Changes); err != nil {
+			return nil, err
+		}
+		p.Changes, err = w.put(ctx, o.Changes)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint workspace changes: %w", err)
+		}
+	}
+	return json.Marshal(p)
+}
+
+func (r *BatteryReader) workspace(ctx context.Context, payload json.RawMessage) (out dagql.ObjectResult[*Workspace], _ error) {
+	var p batteryWorkspace
+	if err := json.Unmarshal(payload, &p); err != nil {
+		return out, err
+	}
+	if err := p.validatePaths(); err != nil {
+		return out, err
+	}
+	if (p.Git == "") == (p.Directory == "") {
+		return out, fmt.Errorf("checkpoint workspace requires exactly one base")
+	}
+	ws := &Workspace{Cwd: p.Cwd, ConfigFile: p.ConfigFile, LockFile: p.LockFile, selectedEnv: p.SelectedEnv, moduleClients: p.ModuleClients}
+	if p.Git != "" {
+		ref, err := getBatteryGitSlot[*GitRef](ctx, r, p.Git)
+		if err != nil {
+			return out, err
+		}
+		ws.source = NewWorkspaceSourceGitRef(ref.Result)
+		ws.Address = "git-ref://" + ref.Self().Ref.SHA
+		if err := r.srv.Select(ctx, ref, &ws.rootfs, dagql.Selector{Field: "tree", Args: []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.Boolean(true)}}}); err != nil {
+			return out, fmt.Errorf("restore workspace Git tree: %w", err)
+		}
+	} else {
+		dir, err := getBatteryGitSlot[*Directory](ctx, r, p.Directory)
+		if err != nil {
+			return out, err
+		}
+		if err := checkBatteryWorkspaceDir(ctx, dir); err != nil {
+			return out, err
+		}
+		ws.rootfs, ws.source = dir, NewWorkspaceSourceDirectory(dir)
+		// The imported directory has a fresh synthetic call frame on each
+		// open. Its recipe (ContentPreferredDigest's fallback) identifies
+		// that runtime result, not the saved base. Use the filesystem's
+		// content checksum, including its canonical empty-root case.
+		snap, err := dir.Self().Snapshot.GetOrEval(ctx, dir.Result)
+		if err != nil {
+			return out, err
+		}
+		selected, err := dir.Self().Dir.GetOrEval(ctx, dir.Result)
+		if err != nil {
+			return out, err
+		}
+		digest, err := contenthash.Checksum(ctx, snap, selected, contenthash.ChecksumOpts{})
+		if err != nil {
+			return out, fmt.Errorf("checksum restored workspace directory: %w", err)
+		}
+		ws.Address = "directory://" + digest.String()
+	}
+	if p.Changes != "" {
+		ch, err := getBatteryGitSlot[*Changeset](ctx, r, p.Changes)
+		if err != nil {
+			return out, err
+		}
+		if err := checkBatteryWorkspaceChanges(ctx, ch); err != nil {
+			return out, err
+		}
+		ws.source = NewWorkspaceSourceOverlay(ws.source, nil, nil, ch)
+	}
+	return batteryAttach(ctx, r.srv, ws)
+}

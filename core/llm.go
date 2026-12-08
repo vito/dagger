@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -141,6 +142,9 @@ type LLM struct {
 	endpointSessionID      string
 	endpointConfigRevision string
 	endpointMtx            *sync.Mutex
+
+	// Offline restores must never consult destination provider configuration.
+	batteryRecordingOnly bool
 
 	// Whether to disable the default system prompt
 	disableDefaultSystemPrompt bool
@@ -1189,6 +1193,11 @@ func (q *Query) DefaultLLMRoute(ctx context.Context, provider string) (string, s
 // provider has neither (as with an arbitrary local or unknown provider), the
 // current concrete route is returned unchanged.
 func (llm *LLM) SmallModelRoute(ctx context.Context) (string, string, error) {
+	if llm.batteryRecordingOnly || os.Getenv("_DAGGER_BATTERY_DIR") != "" {
+		_, err := batteryRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
+		return llm.model, "", err
+	}
+
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return "", "", err
@@ -1354,6 +1363,9 @@ func (llm *LLM) AttachDependencyResults(
 // must remain available when credentials need repair; Endpoint authenticates the
 // route when inference actually needs it.
 func (llm *LLM) Route(ctx context.Context) (*LLMEndpoint, error) {
+	if llm.batteryRecordingOnly || os.Getenv("_DAGGER_BATTERY_DIR") != "" {
+		return batteryRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
+	}
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
@@ -1376,6 +1388,9 @@ func (llm *LLM) Route(ctx context.Context) (*LLMEndpoint, error) {
 }
 
 func (llm *LLM) Endpoint(ctx context.Context) (*LLMEndpoint, error) {
+	if llm.batteryRecordingOnly || os.Getenv("_DAGGER_BATTERY_DIR") != "" {
+		return batteryRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
+	}
 	llm.endpointMtx.Lock()
 	defer llm.endpointMtx.Unlock()
 
