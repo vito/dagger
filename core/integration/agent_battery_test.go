@@ -233,6 +233,9 @@ func testBatteryGraph(ctx context.Context, t *testctx.T, remote bool) {
 	require.Equal(t, base, batteryHead(ctx, t, chief))
 	_, err = worker.Pause(ctx)
 	require.NoError(t, err)
+	// Capture an actual subscription without waking either recorded loop.
+	_, err = worker.Notify(ctx, chief, core.AgentNotifyOpts{On: []core.AgentState{core.AgentStateFailed}})
+	require.NoError(t, err)
 	mail, err := worker.Send(ctx, batteryMail)
 	require.NoError(t, err)
 	ref, err := mail.Ref(ctx)
@@ -281,14 +284,16 @@ func testBatteryGraph(ctx context.Context, t *testctx.T, remote bool) {
 		t.Log(out)
 		err = target.Do(ctx, &dagger.Request{Query: loadQuery}, &dagger.Response{})
 		require.ErrorContains(t, err, "corrupt checkpoint")
+		_, err = probe.WithExec([]string{"sh", "-ec", "mv /battery/withheld/* /battery/checkpoints/blobs/"}).Sync(ctx)
+		require.NoError(t, err)
+		// Every byte is now physically present, including the worker pack.
+		// The foreign revision cannot borrow that pack from the valid sibling.
 		err = target.Do(ctx, &dagger.Request{Query: `{__batteryLoad(name:"incomplete")}`}, &dagger.Response{})
-		require.ErrorContains(t, err, `restore agent "worker"`, "failed to materialize the second member")
+		require.ErrorContains(t, err, "corrupt checkpoint")
 		for _, handle := range []string{"chief", "worker"} {
 			err = target.Do(ctx, &dagger.Request{Query: `query($h:String!){__agentReference(handle:$h){id}}`, Variables: map[string]any{"h": handle}}, &dagger.Response{})
 			require.ErrorContains(t, err, "has no runtime entry in this session")
 		}
-		_, err = probe.WithExec([]string{"sh", "-ec", "mv /battery/withheld/* /battery/checkpoints/blobs/"}).Sync(ctx)
-		require.NoError(t, err)
 	}
 	start = time.Now()
 	var load struct{ Revision string }

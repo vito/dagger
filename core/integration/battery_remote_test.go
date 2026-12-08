@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 
 	"dagger.io/dagger"
 	"dagger.io/dagger/core"
+	enginecore "github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/agentcheckpoint"
 	"github.com/dagger/testctx"
@@ -42,13 +44,29 @@ type syncRevision struct {
 	Manifest []byte          `json:"manifest"`
 }
 
-type checkpointClient struct{ client *http.Client }
+const publisherFile = "/run/secrets/checkpoint-publisher"
+
+type checkpointClient struct {
+	client *http.Client
+	token  string
+}
+
+type countedBlob struct {
+	io.Reader
+	n int64
+}
+
+func (b *countedBlob) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	b.n += int64(n)
+	return n, err
+}
 
 func (s checkpointClient) request(ctx context.Context, t *testing.T, method, path string, body io.Reader, code int) []byte {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, method, syncURL+path, body)
 	require.NoError(t, err)
-	req.SetBasicAuth(syncToken, "")
+	req.SetBasicAuth(s.token, "")
 	if method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	} else if method == http.MethodPut {
@@ -69,6 +87,8 @@ func verifiedSyncRevision(t *testing.T, raw []byte, id digest.Digest) syncRevisi
 	require.NoError(t, json.Unmarshal(raw, &r))
 	canonical, err := json.Marshal(r)
 	require.NoError(t, err)
+	// The HTTP response may have whitespace. Verify the complete decoded
+	// descriptor, not just the manifest, against the publisher's receipt.
 	require.Equal(t, id, digest.FromBytes(canonical))
 	require.Equal(t, 1, r.Version)
 	require.Equal(t, syncName, r.Name)
@@ -132,14 +152,18 @@ func requireNativeGraph(ctx context.Context, t *testing.T, store *agentcheckpoin
 	}
 	var roster struct {
 		Agents []struct {
-			Handle       string
-			Conversation edge
+			Handle        string
+			Conversation  edge
+			Subscriptions map[string]struct{ States []string }
 		}
 	}
 	readState(uint64(graph.Roots[0].Ordinal), "FrozenRoster", &roster)
 	require.Len(t, roster.Agents, 2)
 	packs := map[string]digest.Digest{}
 	for _, a := range roster.Agents {
+		if a.Handle == "worker" {
+			require.Equal(t, []string{"FAILED"}, a.Subscriptions["chief"].States)
+		}
 		var conversation struct {
 			Owner     string
 			Workspace edge
@@ -171,7 +195,7 @@ func TestBatterySyncSidecar(t *testing.T) {
 	id, err := digest.Parse(os.Getenv("BATTERY_RECEIPT"))
 	require.NoError(t, err)
 	require.Equal(t, digest.SHA256, id.Algorithm())
-	store, err := agentcheckpoint.Open(syncDir)
+	store, err := enginecore.OpenBatteryStore(syncDir)
 	require.NoError(t, err)
 	var source syncRevision
 	if mode == "upload" || mode == "withhold" {
@@ -183,10 +207,18 @@ func TestBatterySyncSidecar(t *testing.T) {
 		source = verifiedSyncRevision(t, raw, id)
 		data := requireNativeGraph(ctx, t, store, source)
 		if mode == "withhold" {
-			// Also exercise a fault past Store.Load's required-blob preflight:
-			// a separate revision with the original graph but an incomplete pin set.
 			pins := slices.DeleteFunc(slices.Clone(source.Required), func(d digest.Digest) bool { return d == data })
-			_, err := store.Commit(ctx, "incomplete", "", source.Manifest, pins)
+			got, err := store.Commit(ctx, syncName, id, source.Manifest, pins)
+			require.Error(t, err)
+			require.Empty(t, got, "incomplete successor must not receive a receipt")
+			head, _, err = store.Load(ctx, syncName)
+			require.NoError(t, err)
+			require.Equal(t, id, head, "failed publication changed head")
+			// Preserve the foreign, opaque-store fixture. The engine must not
+			// treat its envelope as evidence of typed verification.
+			opaque, err := agentcheckpoint.Open(syncDir)
+			require.NoError(t, err)
+			_, err = opaque.Commit(ctx, "incomplete", "", source.Manifest, pins)
 			require.NoError(t, err)
 			require.NoError(t, os.Mkdir("/battery/withheld", 0700))
 			require.NoError(t, os.Rename(filepath.Join(syncDir, "blobs", data.Encoded()), filepath.Join("/battery/withheld", data.Encoded())))
@@ -198,22 +230,31 @@ func TestBatterySyncSidecar(t *testing.T) {
 	require.NotNil(t, ip.To4())
 	s := checkpointClient{&http.Client{Timeout: time.Minute, Transport: &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.String(), "8080"))
-	}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	}}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, syncToken}
 	switch mode {
 	case "upload":
 		r := source
 		p, err := json.Marshal(map[string]any{"manifest": r.Manifest, "required": r.Required, "ttlSeconds": 600})
 		require.NoError(t, err)
-		// A fresh backend can't publish a head for blobs not yet staged.
-		s.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusUnprocessableEntity)
+		// Load above verified the typed closure for this immutable revision.
+		// Only this publisher, not a blob reader/stager, may attest to it.
+		key, err := os.ReadFile(publisherFile)
+		require.NoError(t, err)
+		publisher := checkpointClient{s.client, string(key)}
+		// Verification by the publisher is necessary but not sufficient: the
+		// service still checks that it actually has all the bytes before ack.
+		publisher.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusUnprocessableEntity)
 		s.request(ctx, t, "GET", "heads/"+syncName, nil, http.StatusNotFound)
+		var uploaded int64
 		for _, d := range r.Required {
 			f, err := store.OpenBlob(ctx, d)
 			require.NoError(t, err)
-			s.request(ctx, t, "PUT", "blobs/"+d.String(), f, http.StatusNoContent)
+			body := &countedBlob{Reader: f}
+			s.request(ctx, t, "PUT", "blobs/"+d.String(), body, http.StatusNoContent)
+			uploaded += body.n
 			_ = f.Close()
 		}
-		raw := s.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusOK)
+		raw := publisher.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusOK)
 		var receipt struct {
 			Revision  digest.Digest
 			ExpiresAt time.Time
@@ -221,7 +262,7 @@ func TestBatterySyncSidecar(t *testing.T) {
 		require.NoError(t, json.Unmarshal(raw, &receipt))
 		require.Equal(t, id, receipt.Revision)
 		require.True(t, receipt.ExpiresAt.After(time.Now()))
-		t.Logf("remote committed %s (%d blobs)", id, len(r.Required))
+		t.Logf("remote committed %s (%d blobs; %d uploaded payload bytes; empty backend)", id, len(r.Required), uploaded)
 	case "download":
 		_, _, err := store.Load(ctx, syncName)
 		require.True(t, errors.Is(err, os.ErrNotExist), "destination must start empty")
@@ -244,11 +285,14 @@ func TestBatterySyncSidecar(t *testing.T) {
 	}
 }
 
-type batteryTransfer struct{ sidecar *core.Container }
+type batteryTransfer struct {
+	sidecar   *core.Container
+	publisher *core.Secret
+}
 
-// Stage the remote-cache dev fixture context (953c06c5) under testdata or
-// pass its directory. Build its real handler, S3 adapter and isolated local
-// object store; never accept a server URL.
+// Supply a test-only checkout of the publisher-gated remote-cache dev fixture
+// via _DAGGER_TEST_BATTERY_CONTEXT or an ephemeral testdata mount. Never
+// vendor the private fixture or accept an external server URL.
 func startBatteryTransfer(ctx context.Context, t *testctx.T, outer *dagger.Client) *batteryTransfer {
 	t.Helper()
 	q := core.NewQuery(outer)
@@ -263,10 +307,14 @@ func startBatteryTransfer(ctx context.Context, t *testctx.T, outer *dagger.Clien
 	}
 	base := q.Container().From(wolfiImage).WithExec([]string{"apk", "add", "--no-cache", "iptables", "cmd:getent"})
 	// Random isolate: never reuse a server or a ledger from an earlier run.
-	backend, err := q.Host().Directory(path).DockerBuild(core.DirectoryDockerBuildOpts{Dockerfile: "hack/checkpoint-dev/Dockerfile"}).WithoutExposedPort(5000).WithEnvVariable("BATTERY_TEST_NONCE", rand.Text()).WithExposedPort(8080).AsService(core.ContainerAsServiceOpts{UseEntrypoint: true}).Start(ctx)
+	key := make([]byte, 32)
+	_, err = rand.Read(key)
+	require.NoError(t, err)
+	publisher := q.SetSecret("battery-publisher-"+rand.Text(), hex.EncodeToString(key))
+	backend, err := q.Host().Directory(path).DockerBuild(core.DirectoryDockerBuildOpts{Dockerfile: "hack/checkpoint-dev/Dockerfile"}).WithMountedSecret(publisherFile, publisher).WithoutExposedPort(5000).WithEnvVariable("BATTERY_TEST_NONCE", rand.Text()).WithExposedPort(8080).AsService(core.ContainerAsServiceOpts{UseEntrypoint: true}).Start(ctx)
 	require.NoError(t, err)
 	t.Cleanup(func() { _, _ = backend.Stop(context.WithoutCancel(ctx)) })
-	return &batteryTransfer{base.WithFile("/battery-sync.test", q.Host().File(exe)).WithServiceBinding("checkpoint", backend)}
+	return &batteryTransfer{base.WithFile("/battery-sync.test", q.Host().File(exe)).WithServiceBinding("checkpoint", backend), publisher}
 }
 
 const syncOffline = `set -eu
@@ -283,7 +331,11 @@ exec /battery-sync.test -test.v -test.run='^TestBatterySyncSidecar$'`
 func (s *batteryTransfer) sync(ctx context.Context, t *testctx.T, mode, receipt string, vol *core.CacheVolume) {
 	t.Helper()
 	start := time.Now()
-	out, err := s.sidecar.WithMountedCache("/battery", vol).WithEnvVariable("BATTERY_TEST_SIDECAR", mode).WithEnvVariable("BATTERY_RECEIPT", receipt).WithEnvVariable("BATTERY_TEST_NONCE", rand.Text()).WithExec([]string{"sh", "-ec", syncOffline}, core.ContainerWithExecOpts{InsecureRootCapabilities: true}).Stdout(ctx)
+	sidecar := s.sidecar
+	if mode == "upload" {
+		sidecar = sidecar.WithMountedSecret(publisherFile, s.publisher)
+	}
+	out, err := sidecar.WithMountedCache("/battery", vol).WithEnvVariable("BATTERY_TEST_SIDECAR", mode).WithEnvVariable("BATTERY_RECEIPT", receipt).WithEnvVariable("BATTERY_TEST_NONCE", rand.Text()).WithExec([]string{"sh", "-ec", syncOffline}, core.ContainerWithExecOpts{InsecureRootCapabilities: true}).Stdout(ctx)
 	require.NoError(t, err)
 	t.Logf("%s transfer wall: %s; %s", mode, time.Since(start), out)
 }
