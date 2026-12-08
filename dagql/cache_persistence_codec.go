@@ -155,6 +155,9 @@ type PersistedSnapshotScope struct {
 }
 
 type PersistDecodeContext struct {
+	// graphRefs, when non-nil, is the entire set of children the payload may
+	// load. They are staged values, not yet registered in the cache.
+	graphRefs map[uint64]AnyResult
 	scope     PersistedSnapshotScope
 	cleanup   *OnReleaseFunc
 	roles     *copiedDecodeRoles
@@ -219,6 +222,13 @@ func (dec *PersistDecodeContext) Call() *ResultCall {
 func (dec *PersistDecodeContext) ResultRef(ctx context.Context, resultID uint64) (AnyResult, error) {
 	if resultID == 0 {
 		return nil, nil
+	}
+	if dec != nil && dec.graphRefs != nil {
+		res := dec.graphRefs[resultID]
+		if res == nil {
+			return nil, fmt.Errorf("materialized graph: result %d is not a declared child", resultID)
+		}
+		return res, nil
 	}
 	if dec == nil || dec.server == nil {
 		return nil, fmt.Errorf("persist decode result ref %d: referenced result requires a dagql server", resultID)
