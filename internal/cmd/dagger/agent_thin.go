@@ -17,6 +17,8 @@ package daggercmd
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -68,11 +70,59 @@ func init() {
 }
 
 // protoAgentModel is the model DAGGER_AGENT_MODEL or --proto-model picks.
+// "proto-steps:<steps>:<convs>:<tag>" builds a recording/ model in place:
+// <convs> conversations, each answering the prompt "run <tag>-<i>" with
+// <steps> DangEval tool calls (each a distinct withNewFile/file/contents
+// chain) and a final "done" -- the memory-evidence agent workload's shape,
+// without an argv-sized recording.
 func protoAgentModel() string {
-	if protoModelFlag != "" {
-		return protoModelFlag
+	model := protoModelFlag
+	if model == "" {
+		model = os.Getenv("DAGGER_AGENT_MODEL")
 	}
-	return os.Getenv("DAGGER_AGENT_MODEL")
+	if spec, ok := strings.CutPrefix(model, "proto-steps:"); ok {
+		parts := strings.SplitN(spec, ":", 3)
+		if len(parts) == 3 {
+			steps, err1 := strconv.Atoi(parts[0])
+			convs, err2 := strconv.Atoi(parts[1])
+			if err1 == nil && err2 == nil {
+				return protoRecording(steps, convs, parts[2])
+			}
+		}
+	}
+	return model
+}
+
+func protoRecording(steps, convs int, tag string) string {
+	type block struct {
+		Kind      string `json:"kind"`
+		Text      string `json:"text,omitempty"`
+		CallID    string `json:"callId,omitempty"`
+		ToolName  string `json:"toolName,omitempty"`
+		Arguments string `json:"arguments,omitempty"`
+	}
+	type message struct {
+		Role    string  `json:"role"`
+		Content []block `json:"content"`
+	}
+	var msgs []message
+	for c := 1; c <= convs; c++ {
+		t := fmt.Sprintf("%s-%d", tag, c)
+		msgs = append(msgs, message{Role: "USER", Content: []block{{Kind: "TEXT", Text: "run " + t}}})
+		for i := range steps {
+			callID := fmt.Sprintf("c%d-%d", c, i)
+			args, _ := json.Marshal(map[string]string{
+				"source": fmt.Sprintf(`[directory.withNewFile("f.txt", "%s-%d-0").file("f.txt").contents]`, t, i),
+			})
+			msgs = append(msgs,
+				message{Role: "ASSISTANT", Content: []block{{Kind: "TOOL_CALL", CallID: callID, ToolName: "DangEval", Arguments: string(args)}}},
+				message{Role: "USER", Content: []block{{Kind: "TOOL_RESULT", CallID: callID, Text: "x"}}},
+			)
+		}
+		msgs = append(msgs, message{Role: "ASSISTANT", Content: []block{{Kind: "TEXT", Text: "done"}}})
+	}
+	data, _ := json.Marshal(msgs)
+	return "recording/" + base64.StdEncoding.EncodeToString(data)
 }
 
 // markPromptReady records, as an internal span named with the offset, how
