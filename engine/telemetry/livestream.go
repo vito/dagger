@@ -71,6 +71,10 @@ const (
 	// non-default value is LiveDisplayPresence.
 	LiveDisplayParam    = "display"
 	LiveDisplayPresence = "presence"
+	// LiveDisplayControl (PROTOTYPE, thin agent client) keeps only agent
+	// control records (engine/agentcontrol): the roster and step
+	// notifications, nothing else of the session's logs.
+	LiveDisplayControl = "control"
 
 	liveFrameHeaderSize = 16
 	// MaxLivePayloadSize bounds each protobuf frame while allowing a stream to

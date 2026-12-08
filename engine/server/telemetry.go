@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -920,9 +921,22 @@ func fetchTraceStreamBatchFiltered(ctx context.Context, db *clientdb.DB, since i
 	}, rows, nil
 }
 
+// agentControlVersionKey is the encoded key every agent control record
+// carries (PROTOTYPE, see LiveDisplayControl).
+var agentControlVersionKey = []byte(agentcontrol.VersionAttr)
+
 func (ps *PubSub) LogsSubscribeHandler(w http.ResponseWriter, r *http.Request, record *clientRecord) error {
 	keep := streamedLogRow(record.clientID)
-	if r.URL.Query().Get(enginetel.LiveDisplayParam) == enginetel.LiveDisplayPresence {
+	if r.URL.Query().Get(enginetel.LiveDisplayParam) == enginetel.LiveDisplayControl {
+		// PROTOTYPE (thin agent client): a plain range scan, no indexes, and
+		// only rows that carry the agent control version attribute. The
+		// match is on the encoded attribute key; the client decodes and
+		// re-checks every record it receives.
+		streamed := keep
+		keep = func(row *clientdb.Log) bool {
+			return bytes.Contains(row.Attributes, agentControlVersionKey) && streamed(row)
+		}
+	} else if r.URL.Query().Get(enginetel.LiveDisplayParam) == enginetel.LiveDisplayPresence {
 		return ps.serveLiveStream(w, r, record, presenceLogFetcher(keep), enginetel.MaxLivePayloadSize, liveStreamOptions{indexed: true, from: hwLogs})
 	}
 	return ps.serveLiveStream(w, r, record, func(ctx context.Context, db *clientdb.DB, since int64, limit int) (int64, streamEncoder, int, error) {

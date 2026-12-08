@@ -201,6 +201,13 @@ type Params struct {
 	// Cloud itself; LogsPresence reports the outcome.
 	EngineLogsPresence bool
 
+	// TelemetryThin (PROTOTYPE, DAGGER_AGENT_THIN) keeps the session's
+	// telemetry out of this client: the trace subscription only negotiates
+	// (its first response's features and ingest answer) and is closed
+	// without reading a frame, metrics are not subscribed, and the log push
+	// carries agent control records only (GET /v1/logs?display=control).
+	TelemetryThin bool
+
 	// Profile enables engine wall-clock profiling (wcprof) for this session.
 	Profile bool
 	// ProfileEBPF names the eBPF programs to profile the session with.
@@ -768,7 +775,7 @@ func (c *Client) subscribeTelemetryWith(ctx context.Context, hc *httpClient) (re
 	if c.EngineLogs != nil {
 		subscribe("logs", c.exportLogs)
 	}
-	if c.EngineMetrics != nil {
+	if c.EngineMetrics != nil && !c.TelemetryThin {
 		subscribe("metrics", c.exportMetrics)
 	}
 	if err := subscriptions.Wait(); err != nil {
@@ -1293,6 +1300,9 @@ type otlpConsumer struct {
 	// delivered, when set, tracks the cursor of the last frame the
 	// callback returned from.
 	delivered *deliveredCursor
+	// handshakeOnly closes the stream once its first response's headers are
+	// read, consuming no frame (PROTOTYPE, Params.TelemetryThin).
+	handshakeOnly bool
 }
 
 // liveTelemetryFeatures parses a subscription response's LiveFeaturesHeader.
@@ -1359,6 +1369,13 @@ func (c *otlpConsumer) Consume(ctx context.Context, cb func([]byte, liveTelemetr
 	}
 	c.engineIngests = resp.Header.Get(engine.ClientTelemetryIngestHeader) == engine.ClientTelemetryIngestStore
 	span.SetAttributes(attribute.Bool("dagger.io/telemetry.engine_publishes", c.enginePublishes))
+
+	if c.handshakeOnly {
+		// PROTOTYPE (Params.TelemetryThin): the answers are all we wanted.
+		_ = resp.Body.Close()
+		c.delivered.end()
+		return nil
+	}
 
 	c.eg.Go(func() error {
 		defer c.delivered.end()
@@ -1638,6 +1655,8 @@ func (c *Client) exportTraces(ctx context.Context, httpClient *httpClient) error
 		httpClient: httpClient,
 		eg:         c.telemetry,
 		delivered:  &c.traceDelivered,
+
+		handshakeOnly: c.TelemetryThin,
 	}
 
 	if err := exp.Consume(ctx, func(data []byte, encoding liveTelemetryEncoding) error {
@@ -1690,7 +1709,9 @@ func (c *Client) exportLogs(ctx context.Context, httpClient *httpClient) error {
 		eg:         c.telemetry,
 		delivered:  &c.logsDelivered,
 	}
-	if c.logsPresence {
+	if c.TelemetryThin {
+		exp.query = url.Values{enginetel.LiveDisplayParam: {enginetel.LiveDisplayControl}}.Encode()
+	} else if c.logsPresence {
 		exp.query = url.Values{enginetel.LiveDisplayParam: {enginetel.LiveDisplayPresence}}.Encode()
 	}
 

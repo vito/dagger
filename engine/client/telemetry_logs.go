@@ -87,6 +87,10 @@ func (c *Client) WaitTelemetryIdle(ctx context.Context, quiet time.Duration) {
 // enginetel.LiveFeatureFlush; an older engine answers
 // ErrTelemetryBarrierUnsupported, and WaitTelemetryIdle remains.
 func (c *Client) TelemetryBarrier(ctx context.Context) error {
+	if c.TelemetryThin {
+		// PROTOTYPE: nothing renders from the push, so nothing waits on it.
+		return nil
+	}
 	if !c.SupportsTelemetryFeature(enginetel.LiveFeatureFlush) {
 		return ErrTelemetryBarrierUnsupported
 	}
