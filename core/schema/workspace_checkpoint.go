@@ -719,7 +719,7 @@ func checkpointWorkspaceMetadataComposition(
 	// keeps the configuration it was captured with, even when rebuilt in
 	// another session; Workspace.withUserConfig refreshes it explicitly.
 	if overlay := metadata.UserConfigOverlay(); overlay != nil {
-		withOverlay, err := workspaceWithUserConfigOverlay(ctx, srv, inst, overlay, metadata.UserConfigKey())
+		withOverlay, err := workspaceWithUserConfigOverlay(ctx, srv, inst, overlay)
 		if err != nil {
 			return inst, err
 		}

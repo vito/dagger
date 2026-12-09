@@ -29,15 +29,14 @@ func (s *workspaceSchema) withUserConfig(
 		return inst, err
 	}
 	var overlay *workspace.UserWorkspaceOverlay
-	key := core.WorkspaceOrigin(parent.Self())
-	if key != "" {
+	if key := core.WorkspaceOrigin(parent.Self()); key != "" {
 		userCfg, err := callerUserConfig(ctx)
 		if err != nil {
 			return inst, err
 		}
 		overlay = userCfg.MatchWorkspaceOverlay(key)
 	}
-	return workspaceWithUserConfigOverlay(ctx, srv, parent, overlay, key)
+	return workspaceWithUserConfigOverlay(ctx, srv, parent, overlay)
 }
 
 // workspaceWithUserConfigOverlay records overlay on ws as a real selector, so
@@ -48,27 +47,22 @@ func workspaceWithUserConfigOverlay(
 	srv *dagql.Server,
 	ws dagql.ObjectResult[*core.Workspace],
 	overlay *workspace.UserWorkspaceOverlay,
-	origin string,
 ) (inst dagql.ObjectResult[*core.Workspace], _ error) {
 	encoded, err := workspace.EncodeUserWorkspaceOverlay(overlay)
 	if err != nil {
 		return inst, err
 	}
-	args := []dagql.NamedInput{{Name: "overlay", Value: dagql.NewString(encoded)}}
-	if _, git := ws.Self().SourceGitRef(); git && origin != "" && !core.IsOpeningBaseProbe(ctx) {
-		args = append(args, dagql.NamedInput{Name: "origin", Value: dagql.NewString(origin)})
-	}
-	err = srv.Select(ctx, ws, &inst, dagql.Selector{Field: "__withUserConfigOverlay", Args: args})
+	err = srv.Select(ctx, ws, &inst, dagql.Selector{
+		Field: "__withUserConfigOverlay",
+		Args:  []dagql.NamedInput{{Name: "overlay", Value: dagql.NewString(encoded)}},
+	})
 	return inst, err
 }
 
 func (s *workspaceSchema) withUserConfigOverlay(
 	_ context.Context,
 	parent *core.Workspace,
-	args struct {
-		Overlay string
-		Origin  string `default:""`
-	},
+	args struct{ Overlay string },
 ) (*core.Workspace, error) {
 	overlay, err := workspace.DecodeUserWorkspaceOverlay(args.Overlay)
 	if err != nil {
@@ -76,15 +70,6 @@ func (s *workspaceSchema) withUserConfigOverlay(
 	}
 	ws := parent.Clone()
 	ws.SetUserConfigOverlay(overlay)
-	if args.Origin != "" {
-		// A Git snapshot's lookup key may name the live origin rather
-		// than its branch's upstream fetch remote. This is not authority
-		// to assign an origin to an arbitrary directory workspace.
-		if _, git := ws.SourceGitRef(); !git {
-			return nil, fmt.Errorf("overlay origin requires Git workspace")
-		}
-		ws.SetUserConfigKey(args.Origin)
-	}
 	return ws, nil
 }
 

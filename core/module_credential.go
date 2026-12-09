@@ -101,9 +101,23 @@ func (ud *UserDefault) configuredSecretProof(ctx context.Context, srv *dagql.Ser
 		return ""
 	}
 	if checkpointContributorLayout(ud.Function.mod.Self()) {
-		// A repository-supplied locator would itself be in the saved tree.
-		addr, err := origin.overlayAddress(ws.UserConfigOverlay())
-		if err != nil || addr != ud.UserInput {
+		// A workspace can replay or construct its own overlay. Attest only
+		// to a direct setting that the actual host owner configured for
+		// this workspace. This reads config, not the provider again.
+		q, err := CurrentQuery(ctx)
+		if err != nil {
+			return ""
+		}
+		owner, err := q.SecretOwnerMetadata(ctx)
+		if err != nil || owner.SessionID != sealed.SessionID || owner.ClientID != sealed.ClientID {
+			return ""
+		}
+		cfg, err := ReadClientUserConfig(ctx, q, owner)
+		if err != nil {
+			return ""
+		}
+		origin = checkpointConfiguredOwnerScope(ws, cfg, ud.UserInput)
+		if origin == nil {
 			return ""
 		}
 	}

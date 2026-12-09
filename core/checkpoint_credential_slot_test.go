@@ -56,6 +56,11 @@ githubToken = "env://OWNER_DEFAULT"
 githubToken = "cmd://owner-work-provider"
 `))
 	require.NoError(t, err)
+	overlay := cfg.Workspaces["https://example.org/original.git"]
+	ws.SetUserConfigOverlay(&overlay)
+	require.Equal(t, scope, checkpointConfiguredOwnerScope(ws, cfg, "cmd://owner-work-provider"))
+	require.Nil(t, checkpointConfiguredOwnerScope(ws, nil, "cmd://owner-work-provider"), "a replayed overlay isn't an owner setting")
+	require.Nil(t, checkpointConfiguredOwnerScope(ws, cfg, "env://WRONG_WORKSPACE"))
 	addr, err := scope.address(cfg)
 	require.NoError(t, err)
 	require.Equal(t, "cmd://owner-work-provider", addr)

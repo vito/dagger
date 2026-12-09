@@ -49,6 +49,48 @@ func checkpointOwnerScope(ws *Workspace) *checkpointCredentialScope {
 	return s
 }
 
+// An opening Git snapshot can carry the live checkout's user overlay even
+// when its immutable fetch URL is a different (upstream) repository. Match
+// the actual address against the owning client's config, never accepting a
+// replayable overlay alone as proof of who configured a setting. When two
+// possible origins both match there is no unambiguous binding to carry.
+func checkpointConfiguredOwnerScope(ws *Workspace, cfg *workspace.UserConfig, addr string) *checkpointCredentialScope {
+	candidate := checkpointOwnerScope(ws)
+	if candidate == nil {
+		return nil
+	}
+	value, err := candidate.overlayAddress(ws.UserConfigOverlay())
+	if err != nil || value == "" || value != addr {
+		return nil
+	}
+	origins := []digest.Digest{candidate.Origin}
+	if git, ok := ws.SourceGitRef(); ok && git.Self() != nil && git.Self().Repo.Self() != nil {
+		for _, remote := range git.Self().Repo.Self().Remotes {
+			if remote.Name == "origin" {
+				if key := workspace.NormalizeGitRemote(remote.URL); key != "" && digest.FromString(key) != candidate.Origin {
+					origins = append(origins, digest.FromString(key))
+				}
+				break
+			}
+		}
+	}
+	var match *checkpointCredentialScope
+	for _, origin := range origins {
+		scope := &checkpointCredentialScope{Origin: origin, Env: candidate.Env}
+		value, err := scope.address(cfg)
+		if err != nil {
+			return nil
+		}
+		if value == addr {
+			if match != nil {
+				return nil
+			}
+			match = scope
+		}
+	}
+	return match
+}
+
 func (s *checkpointCredentialScope) valid() bool {
 	return s != nil && s.Origin.Validate() == nil && s.Origin.Algorithm() == digest.SHA256 && (s.Env == "" || s.Env.Validate() == nil && s.Env.Algorithm() == digest.SHA256)
 }
