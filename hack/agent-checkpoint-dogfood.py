@@ -5,7 +5,18 @@ mount and root capabilities. Runs the image's CLI and engine, binds a local
 HTTP provider, creates a fixture Git checkout. No Cloud/account/config needed.
 See --help. Build pulls the repo's pinned public Go SDK image; continuations
 run the restored static executable on scratch. No model network traffic leaves
-loopback. The control is a fresh CLI session with no user turn.
+loopback. By default, test fresh session exit and normal -r restore/export.
+
+To measure rotation, run --benchmark rotate and --benchmark control with the
+same binaries, each on its own fresh state mount. Both run 100 turns at one
+CLI prompt, verify the exact conversation and workspace each turn, and save
+the initially unsaved files to the actual checkout on turn 11. Every 10 turns,
+only the rotate arm must release its session. JSON lines include PID RSS and
+HeapAlloc immediately before/after forced GC. Samples are at turn N-1 (live)
+and N (parked vs live); both arms get the same GCs. Latencies start at Enter:
+first_model_ms ends at the first loopback request, reply_observed_ms at the
+first observed TUI reply (includes console rendering/polling). Neither includes
+waiting for a published checkpoint, a released session, or debug GC.
 
 For example from this repo, with DangEval:
 
@@ -21,6 +32,7 @@ For example from this repo, with DangEval:
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -44,8 +56,9 @@ EDIT = 'ws = ws.withNewFile("main.go", "package main\\nfunc main() { println(\\"
 BUILD = f'''let exe = container.from("{BUILD_IMAGE}")
   .withFile("/work/main.go", ws.file("main.go"))
   .withEnvVariable("CGO_ENABLED", "0")
-  .withExec(["go", "build", "-o", "/out", "/work/main.go"]).file("/out")
-ws = ws.withFile("out", exe)'''
+  .withExec(["go", "build", "-o", "/out", "/work/main.go"])
+print("sha256=" + exe.withExec(["sha256sum", "/out"]).stdout)
+ws = ws.withFile("out", exe.file("/out"))'''
 VERIFY = '''let f = ws.file("out")
 print("head=" + ws.git.head.commit)
 print("modified=" + JSON.encode(ws.git.uncommitted.modifiedPaths))
@@ -75,7 +88,8 @@ def until(probe, timeout=45):
 
 
 def git(*args):
-    env = {'PATH': os.environ['PATH'], 'HOME': str(Path.cwd().parent), 'GIT_CONFIG_NOSYSTEM': '1'}
+    env = {'PATH': os.environ['PATH'], 'HOME': str(Path.cwd().parent), 'GIT_CONFIG_NOSYSTEM': '1',
+           'GIT_AUTHOR_DATE': '2000-01-01T00:00:00Z', 'GIT_COMMITTER_DATE': '2000-01-01T00:00:00Z'}
     return subprocess.check_output(['git', *args], env=env, text=True).strip()
 
 
@@ -96,6 +110,10 @@ class Provider(BaseHTTPRequestHandler):
                 text = 'Checkpoint Dogfood'
             else:
                 label = state.label
+                if state.step == 0:
+                    state.first_request_at = time.monotonic()
+                    if state.benchmark:
+                        state.turn_session, = [s['session_id'] for s in lifecycle()['sessions']]
                 assert label in last_prompt, (label, last_prompt)
                 history = [m for m in messages if m['role'] != 'system']
                 assert history[:len(state.prefix)] == state.prefix, 'restored model history differs from the committed turn'
@@ -115,6 +133,8 @@ class Provider(BaseHTTPRequestHandler):
                     if state.step < len(actions):
                         path = 'main.go' if state.step == 1 else 'out'
                         assert 'ws written' in result and path in result, result
+                        if path == 'out':
+                            state.sha256 = re.search(r'sha256=([0-9a-f]{64})  /out', result)[1]
                     if state.step == len(actions):
                         assert f'head={state.head}' in result and 'modified=["main.go"]' in result, result
                         assert 'source=' + json.dumps('package main\nfunc main() { println("LANTERN-BINARY") }\n') in result, result
@@ -154,13 +174,14 @@ def sample(label, pid, alive):
     def rss():
         return int(re.search(r'^VmRSS:\s+(\d+) kB', status.read_text(), re.M)[1])
     before = rss()
+    heap_before = json.loads(request(DEBUG + '/debug/vars'))['memstats']['HeapAlloc']
     request(DEBUG + '/debug/gc')  # runtime.GC plus FreeOSMemory
     heap = json.loads(request(DEBUG + '/debug/vars'))['memstats']['HeapAlloc']
     life = lifecycle()
     sessions = [s['session_id'] for s in life['sessions'] or []]
     installs = life.get('result_install_sets') or {}
     print(json.dumps(dict(label=label, engine_pid=pid, rss_before_gc_kib=before,
-                         rss_post_gc_kib=rss(), heap_post_gc_bytes=heap, sessions=sessions,
+                         rss_post_gc_kib=rss(), heap_before_gc_bytes=heap_before, heap_post_gc_bytes=heap, sessions=sessions,
                          records=life['records'], runtimes=life['runtimes'], dbs=life['open_client_dbs'],
                          result_install_sets=installs)), flush=True)
     if alive:
@@ -182,7 +203,74 @@ def committed_turn(store, marker):
             return head.name.removeprefix('trace-')
 
 
-def session(server, env, pid, label, trace=None):
+def assert_host_export(server):
+    # Test files in the *CLI's actual checkout*, not a workspace query or UI
+    # acknowledgement. In particular `git diff` can't see the ignored binary.
+    assert not git('status', '--porcelain') and not Path('out').exists()
+    request(CONSOLE + '/key', 'ctrl+s')
+    source = 'package main\nfunc main() { println("LANTERN-BINARY") }\n'
+    try:
+        until(lambda: Path('main.go').read_text() == source and Path('out').is_file(), 20)
+    except TimeoutError as e:
+        raise AssertionError(f'Ctrl+S missing host edits: {git("status", "--short", "--ignored")!r}; '
+                             f'out exists={Path("out").exists()}') from e
+    assert git('rev-parse', 'HEAD') == server.head
+    assert git('check-ignore', 'out') == 'out'
+    assert Path('out').stat().st_mode & 0o777 == 0o755
+    assert hashlib.sha256(Path('out').read_bytes()).hexdigest() == server.sha256
+    assert subprocess.check_output(['./out'], stderr=subprocess.STDOUT, timeout=10) == b'LANTERN-BINARY\n'
+    print('Ctrl+S exported main.go and ignored executable to host:', server.sha256, flush=True)
+
+
+def play_turn(server, env, healthy, label):
+    server.label, server.step = label, 0
+    request(CONSOLE + '/type', label)
+    start = time.monotonic()
+    request(CONSOLE + '/key', 'enter')
+    server.prior = 'VERIFIED-' + label
+    until(lambda: healthy() and server.prior in request(CONSOLE + '/screen'), 150)
+    reply_at = time.monotonic()
+    print(json.dumps(dict(turn=label, first_model_ms=round((server.first_request_at-start)*1000, 1),
+                          reply_observed_ms=round((reply_at-start)*1000, 1))), flush=True)
+    if not server.smoke:
+        return until(lambda: healthy() and committed_turn(Path(env['HOME']) / 'checkpoints', server.prior), 30)
+
+
+def benchmark(server, env, pid, healthy):
+    retired = set()
+    session_id = None
+    interval = server.interval
+    for turn in range(1, server.turns + 1):
+        label = 'build' if turn == 1 else f'turn-{turn:04d}'
+        trace = play_turn(server, env, healthy, label)
+        if session_id is None:
+            session_id = server.turn_session
+            assert session_id not in retired
+        assert session_id == server.turn_session, 'unexpected session change during cycle'
+        if turn % interval == interval - 1:
+            assert sample(f'turn-{turn}-live', pid, True) == [session_id]
+        if turn % interval == 0:
+            if server.benchmark == 'rotate':
+                # No more console requests until we've observed the old session
+                # AND its cache session retire. The PID never changes.
+                def retired_session():
+                    life = lifecycle()
+                    return (session_id not in [s['session_id'] for s in life['sessions'] or []]
+                            and session_id not in (life.get('result_install_sets') or {}))
+                start = time.monotonic()
+                until(lambda: healthy() and retired_session(), 60)
+                print(json.dumps(dict(retired=session_id, observed_wait_ms=round((time.monotonic()-start)*1000, 1))), flush=True)
+                retired.add(session_id)
+                session_id = None
+                sample(f'turn-{turn}-boundary', pid, False)
+            else:
+                assert sample(f'turn-{turn}-boundary', pid, True) == [session_id]
+        if turn == interval + 1:
+            assert_host_export(server)
+    return trace
+
+
+def session(server, env, pid, label, trace=None, export=False):
     server.label, server.step, server.failure = label, 0, None
     server.key = f'fake-only-{label}'
     args = ['dagger', 'agent'] + (['-r', trace] if trace else [])
@@ -200,14 +288,14 @@ def session(server, env, pid, label, trace=None):
                 # The model validates the same boundary independently on the wire.
                 until(lambda: healthy() and server.prior in request(CONSOLE + '/screen'), 12)
                 print('restored UI:', server.prior, flush=True)
-            if label != 'control':
-                request(CONSOLE + '/type', label)
-                request(CONSOLE + '/key', 'enter')
-                until(lambda: healthy() and 'VERIFIED-' + label in request(CONSOLE + '/screen'), 150)
-                server.prior = 'VERIFIED-' + label
-                if not server.smoke:
-                    live_trace = until(lambda: committed_turn(Path(env['HOME']) / 'checkpoints', server.prior), 12)
-            sample(label + '-live', pid, True)
+            if label == 'benchmark':
+                live_trace = benchmark(server, env, pid, healthy)
+            else:
+                if label != 'control':
+                    live_trace = play_turn(server, env, healthy, label)
+                sample(label + '-live', pid, True)
+            if export:
+                assert_host_export(server)
             request(CONSOLE + '/type', '/exit')
             try:
                 request(CONSOLE + '/key', 'enter')
@@ -243,7 +331,7 @@ def session(server, env, pid, label, trace=None):
         return m[1]
 
 
-def run(home, cycles, smoke):
+def run(home, cycles, smoke, arm, turns, interval):
     repo = Path(home) / 'checkout'
     repo.mkdir()
     os.chdir(repo)
@@ -255,6 +343,7 @@ def run(home, cycles, smoke):
     git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
     server = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
     server.smoke = smoke
+    server.benchmark, server.turns, server.interval = arm, turns, interval
     server.prefix = []
     server.head, server.digest, server.prior = git('rev-parse', 'HEAD'), None, None
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -279,6 +368,16 @@ def run(home, cycles, smoke):
             until(lambda: request(DEBUG + '/debug/vars'), 20)
             pid, = [int(p.parent.name) for p in Path('/proc').glob('[0-9]*/comm') if p.read_text().strip() == 'dagger-engine']
             sample('baseline', pid, False)
+            if arm:
+                if arm == 'rotate':
+                    cli_env['_DAGGER_AGENT_ROTATE_TURNS'] = str(interval)
+                print(json.dumps(dict(arm=arm, turns=turns, interval=interval)), flush=True)
+                session(server, cli_env, pid, 'benchmark')
+                store = Path(home) / 'checkpoints'
+                print(json.dumps(dict(revisions=len(list((store / 'revisions').iterdir())),
+                                      store_bytes=sum(p.stat().st_size for p in store.rglob('*') if p.is_file()))), flush=True)
+                print('PASS', flush=True)
+                return
             session(server, cli_env, pid, 'control')
             trace = session(server, cli_env, pid, 'build')
             assert not Path('out').exists() and not git('status', '--porcelain')
@@ -288,7 +387,7 @@ def run(home, cycles, smoke):
                 assert re.search(rf'{trace}\s+checkpoint', listing), listing
                 print('bare -r lists checkpoint:', trace, flush=True)
                 for i in range(cycles):
-                    trace = session(server, cli_env, pid, f'resume-{i+1}', trace)
+                    trace = session(server, cli_env, pid, f'resume-{i+1}', trace, export=i == cycles - 1)
             print('PASS', flush=True)
         except Exception:
             log.seek(0)
@@ -308,9 +407,16 @@ if __name__ == '__main__':
         raise RuntimeError('run without Python optimization: assertions are acceptance checks')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cycles', type=int, default=3)
-    parser.add_argument('--smoke', action='store_true', help='test the workload only; no restore')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--smoke', action='store_true', help='test the workload only; no restore')
+    mode.add_argument('--benchmark', choices=['rotate', 'control'],
+                      help='keep one CLI prompt open; run both arms with separate empty engine mounts')
+    parser.add_argument('--turns', type=int, default=100, help='user turns per benchmark arm')
+    parser.add_argument('--interval', type=int, default=10, help='sample every N turns (also rotate in rotate arm)')
     args = parser.parse_args()
     if args.cycles < 1:
         parser.error('--cycles must be positive (use --smoke for workload-only)')
+    if args.benchmark and not (2 <= args.interval < args.turns):
+        parser.error('benchmark needs --interval >= 2 and at least one post-boundary turn')
     with tempfile.TemporaryDirectory() as home:
-        run(home, args.cycles, args.smoke)
+        run(home, args.cycles, args.smoke, args.benchmark, args.turns, args.interval)
