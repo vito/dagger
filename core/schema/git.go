@@ -2647,6 +2647,9 @@ func (s *gitSchema) withContents(ctx context.Context, parent dagql.ObjectResult[
 	// names the supplied storage lacks still resolve through it, with the
 	// receiver's own authentication. Never inferred from the supplied storage.
 	backend := &core.LocalGitRepository{Directory: dir, Upstream: core.GitUpstream(parent)}
+	if source, ok := parent.Self().Backend.(*core.LocalGitRepository); ok {
+		backend.Gitlinks = source.Gitlinks
+	}
 	if err := backend.ValidateSelfContained(ctx); err != nil {
 		return inst, err
 	}

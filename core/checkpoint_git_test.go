@@ -210,7 +210,7 @@ func TestCheckpointGitPackLayerTimestamp(t *testing.T) {
 	var pack, layer digest.Digest
 	for i := range 3 {
 		ref, _ := store.BuildWith(t, nil, func(root string) {
-			require.NoError(t, writeCheckpointGitPack(ctx, cli, sha, root))
+			require.NoError(t, writeCheckpointGitPack(ctx, cli, sha, root, false))
 			name := filepath.Join(root, "history.pack")
 			b, err := os.ReadFile(name)
 			require.NoError(t, err)
@@ -260,7 +260,7 @@ func TestCheckpointGitPackOffline(t *testing.T) {
 	pack := func(sha string) string {
 		t.Helper()
 		dir := t.TempDir()
-		require.NoError(t, writeCheckpointGitPack(ctx, gitutil.NewGitCLI(gitutil.WithDir(f.dir)), sha, dir))
+		require.NoError(t, writeCheckpointGitPack(ctx, gitutil.NewGitCLI(gitutil.WithDir(f.dir)), sha, dir, false))
 		return filepath.Join(dir, "history.pack")
 	}
 	sourcePack, receiverPack := pack(wanted), pack(receiver)
@@ -271,7 +271,7 @@ func TestCheckpointGitPackOffline(t *testing.T) {
 		r, err := os.Open(packPath)
 		require.NoError(t, err)
 		defer r.Close()
-		require.NoError(t, readCheckpointGitPack(ctx, r, sha, dir))
+		require.NoError(t, readCheckpointGitPack(ctx, r, sha, dir, false))
 		require.Equal(t, sha, gitBundleTestRun(t, dir, "rev-parse", "HEAD"))
 		require.Equal(t, base, gitBundleTestRun(t, dir, "rev-parse", "HEAD^"))
 		require.Empty(t, gitBundleTestRun(t, dir, "remote"))
@@ -298,10 +298,10 @@ func TestCheckpointGitPackRefusesIncompleteHistoryAndSubmodules(t *testing.T) {
 	f.git("commit", "-m", "gitlink")
 	head := f.git("rev-parse", "HEAD")
 	source := gitutil.NewGitCLI(gitutil.WithDir(f.dir))
-	require.ErrorContains(t, writeCheckpointGitPack(t.Context(), source, head, t.TempDir()), "submodules")
+	require.ErrorContains(t, writeCheckpointGitPack(t.Context(), source, head, t.TempDir(), false), "submodules")
 	require.NoError(t, os.WriteFile(filepath.Join(f.dir, ".git", "shallow"), []byte(head+"\n"), 0o600))
 	require.NoError(t, os.Remove(filepath.Join(f.dir, ".git", "objects", base[:2], base[2:])))
-	require.ErrorContains(t, writeCheckpointGitPack(t.Context(), source, head, t.TempDir()), "pack git bundle prerequisites")
+	require.ErrorContains(t, writeCheckpointGitPack(t.Context(), source, head, t.TempDir(), false), "pack git bundle prerequisites")
 }
 
 func TestCheckpointGitPackRejectsNonportableHistory(t *testing.T) {
@@ -310,7 +310,7 @@ func TestCheckpointGitPackRejectsNonportableHistory(t *testing.T) {
 	f.git("rm", ".gitmodules")
 	f.git("commit", "-m", "remove submodule config")
 	cli := gitutil.NewGitCLI(gitutil.WithDir(f.dir))
-	require.ErrorContains(t, writeCheckpointGitPack(t.Context(), cli, f.git("rev-parse", "HEAD"), t.TempDir()), "submodule configuration")
+	require.ErrorContains(t, writeCheckpointGitPack(t.Context(), cli, f.git("rev-parse", "HEAD"), t.TempDir(), false), "submodule configuration")
 	require.ErrorContains(t, checkpointGitInit(t.Context(), t.TempDir(), sha+sha[:24]), "SHA-1")
 }
 
@@ -378,7 +378,8 @@ func TestCheckpointWorkspaceOverlayEdges(t *testing.T) {
 	ch, err := checkpointAttach(ctx, f.srv, changes)
 	require.NoError(t, err)
 	ws := directoryWorkspace(before, "directory://base")
-	ws.Cwd, ws.ConfigFile = "sub", "sub/dagger.toml"
+	ws.Cwd, ws.ConfigFile, ws.LockFile = "sub", "sub/dagger.toml", "sub/dagger.lock"
+	ws.SetSelectedEnv("development")
 	ws.SetModuleClients(map[string][]string{"sub": {"original"}})
 	ws.SetSource(NewWorkspaceSourceOverlay(ws.Source(), nil, nil, ch))
 	obj, err := checkpointAttach(ctx, f.srv, ws)
@@ -450,6 +451,8 @@ func TestCheckpointWorkspaceOverlayEdges(t *testing.T) {
 	require.Equal(t, []string{"original"}, p.State.ModuleClients["sub"])
 	require.Equal(t, "sub", restored.Self().Cwd)
 	require.Equal(t, "sub/dagger.toml", restored.Self().ConfigFile)
+	require.Equal(t, "sub/dagger.lock", restored.Self().LockFile)
+	require.Equal(t, "development", restored.Self().SelectedEnv())
 	_, err = r.workspace(ctx, &checkpointWorkspace{Directory: p.State.Directory, Cwd: "../host"})
 	require.ErrorContains(t, err, "invalid checkpoint workspace path")
 }

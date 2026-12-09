@@ -118,6 +118,81 @@ func (AgentRestoreSuite) TestCheckpointWorkspaceExport(ctx context.Context, t *t
 	require.Equal(t, head, git("rev-parse", "HEAD"))
 }
 
+// A superproject pack does not include any of these three gitlink trees.
+// Restore them in a cold, offline engine, with only the receipt store in
+// common. Neither the opener's cwd nor its lockfile is an input.
+func (AgentRestoreSuite) TestCheckpointWorkspaceGitlinks(ctx context.Context, t *testctx.T) {
+	const head = "93ab1e4eea380f7f4a35d0c651d1abff50879daa"
+	outer := connect(ctx, t)
+	vol := core.NewQuery(outer).CacheVolume("checkpoint-gitlinks-" + rand.Text())
+	engine := func() *core.Container {
+		return devEngineContainer(outer).WithMountedCache("/checkpoint-store", vol).WithEnvVariable("_DAGGER_RECORDING_CHECKPOINT_DIR", "/checkpoint-store")
+	}
+	producer, tunnel, ep := startArchiveEngine(ctx, t, outer, engine())
+	c := checkpointConnect(ctx, t, ep, nil)
+	q := core.NewQuery(c)
+	base := q.Git("https://github.com/vito/dang").Ref(head).AsWorkspace()
+	want := map[string]string{}
+	for _, p := range []string{"docs/schemes", "editors/zed", "editors/nvim"} {
+		files, err := base.Directory(p).Entries(ctx)
+		require.NoError(t, err)
+		require.NotEmpty(t, files)
+		require.NotContains(t, files, ".git")
+		d, err := base.Directory(p).Digest(ctx)
+		require.NoError(t, err)
+		want[p] = d
+	}
+	lock, err := base.File("dagger.lock").Contents(ctx)
+	require.NoError(t, err)
+	ws := base.WithNewFile("pending.txt", "saved change")
+	_, err = ws.Directory("/").Sync(ctx)
+	require.NoError(t, err)
+	_, err = q.LLM().WithModel(emptyReplayModel).WithWorkspace(ws).Spawn(ctx, core.LLMSpawnOpts{Handle: "gitlinks", Name: "gitlinks"})
+	require.NoError(t, err)
+	var saved struct{ Revision string }
+	checkpointQuery(ctx, t, c, `{revision:__recordingCheckpointSave(name:"gitlinks")}`, nil, &saved)
+	require.NoError(t, c.Close())
+	_, err = producer.Stop(ctx, core.ServiceStopOpts{Kill: true})
+	require.NoError(t, err)
+	_, _ = tunnel.Stop(ctx)
+	_, _, ep = startArchiveEngine(ctx, t, outer, engine().WithEntrypoint([]string{"sh", "-ec", checkpointOffline, "offline"}, core.ContainerWithEntrypointOpts{KeepDefaultArgs: true}))
+	for _, changedLock := range []bool{false, true} {
+		dst := t.TempDir()
+		if changedLock {
+			require.NoError(t, os.WriteFile(filepath.Join(dst, "dagger.lock"), []byte("# unrelated opener\n"), 0644))
+		}
+		c = isolatedWorkspaceClient(ctx, t, ep, dst, nil)
+		var loaded struct{ Revision string }
+		checkpointQuery(ctx, t, c, `{revision:__recordingCheckpointLoad(name:"gitlinks")}`, nil, &loaded)
+		require.Equal(t, saved, loaded)
+		a := checkpointLookup(ctx, t, c, "gitlinks")
+		require.Equal(t, head, checkpointHead(ctx, t, a))
+		w := a.Snapshot().Workspace()
+		got, err := w.File("dagger.lock").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, lock, got)
+		for p, want := range want {
+			got, err := w.Directory(p).Digest(ctx)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+		delta := w.Git().Uncommitted()
+		paths, err := delta.AddedPaths(ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"pending.txt"}, paths)
+		committed := w.WithCommit(delta, "offline child", workspaceCommitDate)
+		got, err = committed.File("pending.txt").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "saved change", got)
+		for p, want := range want {
+			got, err := committed.Directory(p).Digest(ctx)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		}
+		require.NoError(t, c.Close())
+	}
+}
+
 // Recover the Workspace on an actual saved Agent. In contrast to publishing
 // a container image, this must preserve both a usable GitRef and the pending
 // overlay, including explicit files Git would not put in a patch.

@@ -198,11 +198,28 @@ func (w *CheckpointSnapshotWriter) workspace(ctx context.Context, obj dagql.Obje
 	if !ws.IsValueWorkspace() || ws.HostPath() != "" {
 		return nil, fmt.Errorf("checkpoint requires a frozen value workspace, not a host route")
 	}
-	if w.opening != nil && (ws.userConfigOverlay != nil || len(w.opening.slots) > 0 && WorkspaceOrigin(ws) != "") {
-		return w.openingWorkspace(ctx, ws)
+	if ws.ClientID != "" || ws.mounts.Self() != nil || len(ws.mountPoints) != 0 || ws.compatWorkspace != nil || len(ws.clientModules) != 0 {
+		return nil, fmt.Errorf("checkpoint does not support client routes, mounted content, compat workspaces or client modules")
 	}
-	if ws.mounts.Self() != nil || len(ws.mountPoints) != 0 || ws.userConfigOverlay != nil || ws.compatWorkspace != nil || len(ws.clientModules) != 0 {
-		return nil, fmt.Errorf("checkpoint does not support mounted content, user config overlays, compat workspaces or client modules")
+	// The files own project settings and the selected environment. A verified
+	// constructor Secret has its own symbolic slot; never store its provider
+	// address. Refuse other private overrides rather than dropping them or
+	// serializing arbitrary user settings from outside the project.
+	if u := ws.UserConfigOverlay(); u != nil {
+		if len(u.Env) != 0 {
+			return nil, errors.New("checkpoint: unsupported private workspace environment override")
+		}
+		for name, m := range u.Modules {
+			if m.Source != "" || m.Pin != "" {
+				return nil, fmt.Errorf("checkpoint: unsupported private module source override for %q", name)
+			}
+			for key := range m.Settings {
+				slot := w.installed.credentialSettings[name]
+				if slot == "" || !strings.EqualFold(key, slot) {
+					return nil, fmt.Errorf("checkpoint: unsupported private module settings for %q", name)
+				}
+			}
+		}
 	}
 	p := checkpointWorkspace{Cwd: ws.Cwd, ConfigFile: ws.ConfigFile, LockFile: ws.LockFile, SelectedEnv: ws.selectedEnv, ModuleClients: cloneSnapshotModuleClients(ws.moduleClients)}
 	if err := p.validatePaths(); err != nil {
@@ -225,9 +242,6 @@ func (w *CheckpointSnapshotWriter) workspace(ctx context.Context, obj dagql.Obje
 			return nil, err
 		}
 		p.Git, err = w.edge(ctx, ref)
-		if w.opening != nil && errors.Is(err, errCheckpointGitlinks) {
-			return w.openingWorkspace(ctx, ws)
-		}
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint workspace Git base: %w", err)
 		}

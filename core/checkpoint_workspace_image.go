@@ -504,45 +504,46 @@ func (v workspaceImageView) apply(ctx context.Context, snap bkcache.ImmutableRef
 	return out, "/" + v.Name, nil
 }
 
+func (r *CheckpointSnapshotReader) loadWorkspaceImageTree(ctx context.Context, img *checkedFilesystemImage, views []workspaceImageView, full bool) (out dagql.ObjectResult[*Directory], err error) {
+	snap, err := img.importRoot(ctx, full)
+	if err != nil {
+		return out, err
+	}
+	d := &Directory{Platform: img.platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
+	d.SetPath("/")
+	d.SetSnapshot(snap)
+	tree := workspaceImageTree{snap, "/", img.platform}
+	if err := tree.withRoot(ctx, func(string) error { return nil }); err != nil {
+		return out, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
+	}
+	if len(views) > 0 {
+		i := 0
+		if full {
+			i = len(views) - 1
+		}
+		view, selected, err := views[i].apply(ctx, snap)
+		if err != nil {
+			return out, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
+		}
+		if err := snap.Release(context.WithoutCancel(ctx)); err != nil {
+			return out, errors.Join(err, view.Release(context.WithoutCancel(ctx)))
+		}
+		d.SetPath(selected)
+		d.SetSnapshot(view)
+	}
+	out, err = checkpointAttach(ctx, r.srv, d)
+	if err != nil {
+		return out, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
+	}
+	return out, nil
+}
+
 func (r *CheckpointSnapshotReader) restoreGitWorkspaceImage(ctx context.Context, ws *Workspace, p *checkpointWorkspace) error {
 	img, err := r.readFilesystemImage(ctx, *p.Image, p.Overlay)
 	if err != nil {
 		return err
 	}
-	load := func(full bool) (out dagql.ObjectResult[*Directory], err error) {
-		snap, err := img.importRoot(ctx, full)
-		if err != nil {
-			return out, err
-		}
-		d := &Directory{Platform: img.platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
-		d.SetPath("/")
-		d.SetSnapshot(snap)
-		tree := workspaceImageTree{snap, "/", img.platform}
-		if err := tree.withRoot(ctx, func(string) error { return nil }); err != nil {
-			return out, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
-		}
-		if len(p.Views) > 0 {
-			i := 0
-			if full {
-				i = len(p.Views) - 1
-			}
-			view, selected, err := p.Views[i].apply(ctx, snap)
-			if err != nil {
-				return out, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
-			}
-			if err := snap.Release(context.WithoutCancel(ctx)); err != nil {
-				return out, errors.Join(err, view.Release(context.WithoutCancel(ctx)))
-			}
-			d.SetPath(selected)
-			d.SetSnapshot(view)
-		}
-		out, err = checkpointAttach(ctx, r.srv, d)
-		if err != nil {
-			return out, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
-		}
-		return out, nil
-	}
-	before, err := load(false)
+	before, err := r.loadWorkspaceImageTree(ctx, img, p.Views, false)
 	if err != nil {
 		return err
 	}
@@ -566,7 +567,7 @@ func (r *CheckpointSnapshotReader) restoreGitWorkspaceImage(ctx context.Context,
 	}
 	ws.rootfs = before
 	if p.Overlay {
-		after, err := load(true)
+		after, err := r.loadWorkspaceImageTree(ctx, img, p.Views, true)
 		if err != nil {
 			return err
 		}

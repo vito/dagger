@@ -14,18 +14,27 @@ import (
 	"github.com/dagger/dagger/dagql"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/util/gitutil"
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // Only the pinned commit's closure travels. Copying a checkout's .git (or a
 // shared mirror's packs) could disclose unrelated history, configuration and
 // credentials. The destination intentionally has no remote or push route.
 type checkpointGitRef struct {
-	SHA           string       `json:"sha"`
-	Pack          snapshotEdge `json:"pack"`
-	DiscardGitDir bool         `json:"discardGitDir,omitempty"`
+	SHA           string          `json:"sha"`
+	Pack          snapshotEdge    `json:"pack"`
+	GitlinkImage  *oci.Descriptor `json:"gitlinkImage,omitempty"` // canonical base, shared with the workspace OCI image
+	DiscardGitDir bool            `json:"discardGitDir,omitempty"`
 }
 
 func (*checkpointGitRef) snapshotName() string { return "FrozenGitRef" }
+
+func (p *checkpointGitRef) snapshotImages(visit func(oci.Descriptor, bool) error) error {
+	if p.GitlinkImage != nil {
+		return visit(*p.GitlinkImage, false)
+	}
+	return nil
+}
 
 func (p *checkpointGitRef) snapshotEdges(visit snapshotEdgeVisitor) error {
 	if p.Pack.Empty() {
@@ -77,6 +86,7 @@ func (w *CheckpointSnapshotWriter) gitRef(ctx context.Context, obj dagql.ObjectR
 	prior, reuse := w.previous[key]
 	// Only hold the source (possibly a locked, shared remote mirror) for
 	// validation and packing, not for snapshot allocation or commit.
+	var hasGitlinks bool
 	packHistory := func(root string) error {
 		return ref.Backend.mount(ctx, 0, false, func(ctx context.Context, git *gitutil.GitCLI) error {
 			if _, local := ref.Backend.(*LocalGitRef); local {
@@ -86,22 +96,15 @@ func (w *CheckpointSnapshotWriter) gitRef(ctx context.Context, obj dagql.ObjectR
 					return err
 				}
 			}
+			links, err := pinnedGitlinks(ctx, git, ref.Ref.SHA)
+			if err != nil {
+				return err
+			}
+			hasGitlinks = len(links) != 0
 			if reuse {
 				return nil
 			}
-			// The local opening-checkout path can bind gitlinks without
-			// transporting the superproject. Don't pack its entire history
-			// on every turn just to detect a gitlink in the pinned tree.
-			if _, remote := ref.Backend.(*RemoteGitRef); remote && w.opening != nil {
-				modes, err := git.Run(ctx, "ls-tree", "--format=%(objectmode)", "-r", ref.Ref.SHA)
-				if err != nil {
-					return err
-				}
-				if strings.Contains(string(modes), "160000\n") {
-					return errCheckpointGitlinks
-				}
-			}
-			if err := writeCheckpointGitPack(ctx, git, ref.Ref.SHA, root); err != nil {
+			if err := writeCheckpointGitPack(ctx, git, ref.Ref.SHA, root, hasGitlinks); err != nil {
 				return err
 			}
 			// The whole parentless snapshot goes on the wire, not just the
@@ -145,7 +148,28 @@ func (w *CheckpointSnapshotWriter) gitRef(ctx context.Context, obj dagql.ObjectR
 		return nil, err
 	}
 	pack := snapshotEdge{Row: id.EngineResultID(), value: leaf}
-	return freezePayload(ctx, w, &checkpointGitRef{SHA: ref.Ref.SHA, Pack: pack, DiscardGitDir: ref.Repo.Self().DiscardGitDir})
+	p := &checkpointGitRef{SHA: ref.Ref.SHA, Pack: pack, DiscardGitDir: ref.Repo.Self().DiscardGitDir}
+	if hasGitlinks {
+		// Own only the canonical source view: the superproject pack has
+		// gitlink IDs but no submodule objects. Share the same base layer
+		// with workspace images, including dirty ones.
+		tree, err := pinnedWorkspaceTree(ctx, w.srv, obj)
+		if err != nil {
+			return nil, err
+		}
+		// Don't initiate new submodule downloads to serialize a GitRef.
+		// Only an already materialized canonical checkout owns their bytes.
+		if _, err := workspaceImageSelection(ctx, tree); err != nil {
+			return nil, fmt.Errorf("checkpoint gitlink content: %w", err)
+		}
+		var views []workspaceImageView
+		image, err := w.gitWorkspaceImage(ctx, tree, tree, nil, &views)
+		if err != nil {
+			return nil, err
+		}
+		p.GitlinkImage = &image
+	}
+	return freezePayload(ctx, w, p)
 }
 
 func checkpointRemoteReadable(repo *RemoteGitRepository) bool {
@@ -180,7 +204,7 @@ func checkpointGitInit(ctx context.Context, dir, sha string) error {
 
 // The scratch repository borrows only objects, never Git's config, replace
 // refs, grafts or shallow boundary. A missing parent fails the pack walk.
-func writeCheckpointGitPack(ctx context.Context, source *gitutil.GitCLI, sha, root string) error {
+func writeCheckpointGitPack(ctx context.Context, source *gitutil.GitCLI, sha, root string, hasGitlinkImage bool) error {
 	scratch, err := os.MkdirTemp(root, "scratch-")
 	if err != nil {
 		return err
@@ -192,7 +216,7 @@ func writeCheckpointGitPack(ctx context.Context, source *gitutil.GitCLI, sha, ro
 	if err := packGitBundlePrerequisites(ctx, source, scratch, []*gitutil.Ref{{SHA: sha}}); err != nil {
 		return err
 	}
-	if err := checkpointGitTreeIsOffline(ctx, scratch, sha); err != nil {
+	if err := checkpointGitTreeIsOffline(ctx, scratch, sha, hasGitlinkImage); err != nil {
 		return err
 	}
 	packs, err := filepath.Glob(filepath.Join(scratch, "objects", "pack", "*.pack"))
@@ -218,13 +242,19 @@ func writeCheckpointGitPack(ctx context.Context, source *gitutil.GitCLI, sha, ro
 // external repository. A single-repository pack cannot authorize that read.
 var errCheckpointGitlinks = errors.New("checkpoint Git trees with submodules are not supported")
 
-func checkpointGitTreeIsOffline(ctx context.Context, dir, sha string) error {
+func checkpointGitTreeIsOffline(ctx context.Context, dir, sha string, hasGitlinkImage bool) error {
 	modes, err := runGitEnv(ctx, dir, "ls-tree", "--format=%(objectmode)", "-r", sha)
 	if err != nil {
 		return err
 	}
 	if strings.Contains(modes, "160000\n") {
-		return errCheckpointGitlinks
+		if !hasGitlinkImage {
+			return errCheckpointGitlinks
+		}
+		return nil // historical checkouts also use only the pinned gitlink image
+	}
+	if hasGitlinkImage {
+		return errors.New("checkpoint gitlink image without a pinned gitlink")
 	}
 	// Historical refs are selectable too. Don't publish a repository that
 	// can initialize a removed dependency by its URL on a later checkout.
@@ -240,7 +270,7 @@ func checkpointGitTreeIsOffline(ctx context.Context, dir, sha string) error {
 
 // A fresh bare repo has no alternates, shallow boundaries, hooks, or
 // upstreams. Verify the pack and its connectivity before publishing the ref.
-func readCheckpointGitPack(ctx context.Context, pack io.Reader, sha, root string) error {
+func readCheckpointGitPack(ctx context.Context, pack io.Reader, sha, root string, hasGitlinkImage bool) error {
 	if err := checkpointGitInit(ctx, root, sha); err != nil {
 		return err
 	}
@@ -251,7 +281,7 @@ func readCheckpointGitPack(ctx context.Context, pack io.Reader, sha, root string
 	if err != nil || strings.TrimSpace(kind) != "commit" {
 		return fmt.Errorf("checkpoint Git pack does not contain expected commit %s", sha)
 	}
-	if err := checkpointGitTreeIsOffline(ctx, root, sha); err != nil {
+	if err := checkpointGitTreeIsOffline(ctx, root, sha, hasGitlinkImage); err != nil {
 		return err
 	}
 	if _, err := runGitEnv(ctx, root, "update-ref", "--no-deref", "HEAD", sha); err != nil {
@@ -286,7 +316,7 @@ func (r *CheckpointSnapshotReader) gitRef(ctx context.Context, p *checkpointGitR
 		return res, err
 	}
 	defer pack.Close()
-	snap, err := checkpointGitSnapshot(ctx, q, func(root string) error { return readCheckpointGitPack(ctx, pack, p.SHA, root) })
+	snap, err := checkpointGitSnapshot(ctx, q, func(root string) error { return readCheckpointGitPack(ctx, pack, p.SHA, root, p.GitlinkImage != nil) })
 	if err != nil {
 		return res, err
 	}
@@ -298,6 +328,17 @@ func (r *CheckpointSnapshotReader) gitRef(ctx context.Context, p *checkpointGitR
 		return res, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
 	}
 	local := &LocalGitRepository{Directory: dir}
+	if p.GitlinkImage != nil {
+		image, err := r.readFilesystemImage(ctx, *p.GitlinkImage, false)
+		if err != nil {
+			return res, err
+		}
+		tree, err := r.loadWorkspaceImageTree(ctx, image, nil, false)
+		if err != nil {
+			return res, err
+		}
+		local.Gitlinks = &GitlinkSnapshot{Tree: tree, Commit: p.SHA}
+	}
 	pinned := &gitutil.Ref{SHA: p.SHA}
 	// A recorded empty selection means detached, with no remote. Do not
 	// sample the opening client's Git config to replace it.

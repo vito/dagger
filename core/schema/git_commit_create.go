@@ -206,6 +206,9 @@ func (s *gitSchema) gitRefWithCommitRepository(ctx context.Context, parent dagql
 			Parent: checkoutParent, CommitSHA: head.SHA, Tree: parentTree,
 		},
 	}
+	if source, ok := parent.Self().Repo.Self().Backend.(*core.LocalGitRepository); ok {
+		backend.Gitlinks = source.Gitlinks
+	}
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, repo.Self().CloneWithBackend(backend))
 }
 

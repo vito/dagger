@@ -22,7 +22,16 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// GitlinkSnapshot is a checkpoint-owned source-only checkout. Only the
+// gitlink paths and object IDs of Commit may be copied out of Tree.
+// It is not a source of Git objects or permission to resolve .gitmodules.
+type GitlinkSnapshot struct {
+	Tree   dagql.ObjectResult[*Directory]
+	Commit string
+}
+
 type LocalGitRepository struct {
+	Gitlinks     *GitlinkSnapshot
 	Directory    dagql.ObjectResult[*Directory]
 	CheckoutBase *GitCheckoutBase
 	// HistorySource is the exact authorized remote anchor of owned shallow
@@ -516,7 +525,7 @@ func resolveGitConfigRemote(ctx context.Context, git *gitutil.GitCLI, remote Git
 }
 
 func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitDir bool, depth int, includeTags bool, remotes []GitRemote, upstreamRemote *string) (_ *Directory, rerr error) {
-	if discardGitDir {
+	if discardGitDir && ref.repo.Gitlinks == nil {
 		var finish func(path, detail string, skipped []string, err error)
 		ctx, finish = startGitSourceTree(ctx)
 		path, detail, skipped := "full", "", []string(nil)
@@ -538,7 +547,7 @@ func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitD
 		}
 		skipped = append(skipped, "checkout="+reason)
 	}
-	if !discardGitDir && depth <= 0 {
+	if !discardGitDir && depth <= 0 && ref.repo.Gitlinks == nil {
 		dir, supported, err := ref.cowTree(ctx, srv, remotes, upstreamRemote)
 		if err != nil || supported {
 			return dir, err
@@ -592,6 +601,26 @@ func (ref *LocalGitRef) Tree(ctx context.Context, srv *dagql.Server, discardGitD
 				gitutil.WithWorkTree(checkoutDir),
 				gitutil.WithGitDir(checkoutDirGit),
 			)
+			if links := ref.repo.Gitlinks; links != nil {
+				var tmp string
+				if discardGitDir {
+					err = initLocalGitTreeCheckout(ctx, git, checkoutGit)
+				} else {
+					tmp, err = fetchGitCheckout(ctx, checkoutGit, gitURL, ref.Ref, depth)
+				}
+				if err != nil {
+					return err
+				}
+				err = finishGitCheckoutWithSubmodules(ctx, checkoutGit, checkoutRemotes, gitURL, ref.Ref, discardGitDir, tmp, gitCheckoutFresh, func() error {
+					return links.Tree.Self().Mount(ctx, links.Tree, func(root string) error {
+						return copyPinnedGitlinks(ctx, git, links.Commit, ref.SHA, root, checkoutDir)
+					})
+				})
+				if err != nil || discardGitDir {
+					return err
+				}
+				return writeGitRemoteSelection(ctx, checkoutGit, checkoutRemotes, upstream)
+			}
 			if discardGitDir {
 				return doLocalGitTreeCheckout(ctx, git, checkoutGit, checkoutRemotes, gitURL, ref.Ref)
 			}
