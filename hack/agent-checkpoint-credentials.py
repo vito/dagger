@@ -235,6 +235,8 @@ class Credentials:
             assert history[-1]['role'] == 'tool' and call['function']['name'] == name
             assert json.loads(call['function']['arguments']) == args
             actual = history[-1]['content']
+            if name == 'gh':
+                assert self.auth == ([True] if self.expected else []), 'unexpected authenticated request count before model reply'
             assert re.search(re.escape(expected), actual, re.I), f'{name}: {actual[:1000]}'
         if step == len(actions):
             text = 'VERIFIED-' + label
@@ -258,6 +260,7 @@ class Credentials:
             return
         if f'Run "{self.key}" on your machine to read a secret?' not in screen:
             return
+        assert self.issued, 'credential approval requested before the model requested an authenticated operation'
         assert not self.reads.exists(), 'destination provider executed before approval'
         if 'y  Allow once' not in screen:
             request(console + '/key', 'alt+a')
@@ -305,7 +308,14 @@ printf %s "$PROBE_VALUE"
             else:
                 config.write_text('')
             self.failure = 'denied' if label == 'declined' else 'No GitHub token'
-            trace = session(server, local, pid, label, trace)
+            store = self.home / 'checkpoints'
+            try:
+                trace = session(server, local, pid, label, trace)
+            finally:
+                # A refused cut can leave unpublished blobs. Check those too.
+                for p in store.rglob('*'):
+                    if p.is_file():
+                        assert_clean(p.read_bytes(), self.forbidden)
             assert self.auth == ([True] if self.expected else []), 'missing, replayed or unexpected authenticated read'
             assert self.answered == (label in ('approved', 'readded', 'declined'))
             if label in ('approved', 'readded'):
@@ -316,11 +326,7 @@ printf %s "$PROBE_VALUE"
             if label != 'absent':
                 # The old executable must not be on PATH in a fresh session.
                 command.unlink()
-            store = self.home / 'checkpoints'
             assert any((store / 'revisions').iterdir())
-            for p in store.rglob('*'):
-                if p.is_file():
-                    assert_clean(p.read_bytes(), self.forbidden)
 
 
 if __name__ == '__main__':
