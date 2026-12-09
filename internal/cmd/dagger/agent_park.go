@@ -573,7 +573,7 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 // and restores into it the agents and conversations of the parked session
 // with ID parked: everything the shell held belongs to the closed session.
 // baseCtx is the prompt's context, which the new conversations live under.
-func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagger.Client, fe idtui.AgentRestorer, parked, traceID string, checkpoints bool) error {
+func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagger.Client, fe idtui.AgentRestorer, parked, traceID string, checkpoints bool) (rerr error) {
 	old, _ := h.llmMaybe()
 	if old == nil {
 		return errors.New("no session to restore")
@@ -605,6 +605,11 @@ func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagge
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if rerr != nil {
+			s.retire()
+		}
+	}()
 	old.titleL.Lock()
 	s.title, s.titleAttempted, s.titleGeneration = old.title, old.titleAttempted, old.titleGeneration
 	old.titleL.Unlock()

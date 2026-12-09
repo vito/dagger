@@ -11,6 +11,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRetireSessionWhilePromptRemainsOpen(t *testing.T) {
+	prompt := t.Context()
+	for range 10 {
+		s, err := newRestoringLLMSession(prompt, nil, nil, nil)
+		require.NoError(t, err)
+		s.retire()
+		require.Error(t, s.plumbingCtx.Err())
+		require.NoError(t, prompt.Err())
+	}
+}
+
 func TestAgentRotateTurns(t *testing.T) {
 	for _, v := range []string{"", "0", "-1", "never", "999999999999999999999999"} {
 		require.Zero(t, agentRotateTurns(v))

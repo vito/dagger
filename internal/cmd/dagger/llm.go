@@ -9,11 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"dagger.io/dagger/core"
-
-	"go.opentelemetry.io/otel/trace"
-
 	"dagger.io/dagger"
+	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/core/modelcatalog"
 	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/slog"
@@ -82,8 +79,8 @@ type LLMSession struct {
 	// onStepL keeps simultaneous conversation callbacks serialized.
 	onStepL sync.Mutex
 
-	plumbingCtx  context.Context
-	plumbingSpan trace.Span
+	plumbingCtx    context.Context
+	cancelPlumbing context.CancelFunc
 
 	// Title generation is attempted once per title identity; resetTitle
 	// starts a fresh identity after branch/resume. Both the model call that
@@ -121,8 +118,8 @@ type LLMSession struct {
 // retire takes the session out of service once another replaced it.
 func (s *LLMSession) retire() {
 	s.retired.Store(true)
-	if s.plumbingSpan != nil {
-		s.plumbingSpan.End()
+	if s.cancelPlumbing != nil {
+		s.cancelPlumbing()
 	}
 }
 
@@ -153,11 +150,11 @@ func newLLMSession(ctx context.Context, dag *dagger.Client, llmModel string, she
 
 	// Allocate a span to tuck all the internal plumbing into, so it doesn't
 	// clutter the top-level prior to receiving the Revealed spans
-	s.plumbingCtx, s.plumbingSpan = Tracer().Start(ctx, "LLM plumbing", telemetry.Internal())
-	go func() {
-		<-ctx.Done()
-		s.plumbingSpan.End()
-	}()
+	lifetime, cancel := context.WithCancel(ctx)
+	s.cancelPlumbing = cancel
+	plumbing, span := Tracer().Start(lifetime, "LLM plumbing", telemetry.Internal())
+	s.plumbingCtx = plumbing
+	context.AfterFunc(lifetime, func() { span.End() })
 
 	// Register a pricing function so the frontend can cost the live metric
 	// rollup (all models + sub-agents) at render time, keeping the status line
@@ -182,11 +179,13 @@ func newLLMSession(ctx context.Context, dag *dagger.Client, llmModel string, she
 		if initialLLM == nil {
 			workspace, err := snapshotWorkspace(ctx, dag)
 			if err != nil {
+				s.retire()
 				return nil, err
 			}
 			initialLLM = core.NewQuery(dag).LLM(core.LLMOpts{Model: llmModel}).WithWorkspace(workspace)
 		}
 		if err := own.setInitialLLM(initialLLM); err != nil {
+			s.retire()
 			return nil, err
 		}
 	}
