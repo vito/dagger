@@ -14,6 +14,16 @@ import (
 	"github.com/containerd/continuity/sysx"
 )
 
+// SameArchiveEntry compares a single entry's archived contents and metadata,
+// not its children or its hardlink group. Callers must account for the latter
+// separately when deciding whether a layer can omit this entry.
+func SameArchiveEntry(f1, f2 os.FileInfo, p1, p2 string) (bool, error) {
+	if !f1.ModTime().Equal(f2.ModTime()) {
+		return false, nil
+	}
+	return samePathInfo(f1, f2, p1, p2, CompareContentOnMetadataMatch)
+}
+
 func samePathInfo(
 	f1, f2 os.FileInfo,
 	p1, p2 string,

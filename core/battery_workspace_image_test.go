@@ -297,6 +297,47 @@ func TestBatteryWorkspaceImageAppend(t *testing.T) {
 	})
 }
 
+func TestIndependentWorkspaceLinkedEdits(t *testing.T) {
+	// WithFile can link an artifact to another path outside the selection.
+	// Both that case and a stable group inside the view can skip the body;
+	// changing the bytes or splitting/joining paths in the group cannot.
+	tree := func(aliases bool, body string) string {
+		root := t.TempDir()
+		view := filepath.Join(root, "view")
+		require.NoError(t, os.Mkdir(view, 0755))
+		write := func(name string) {
+			p := filepath.Join(view, name)
+			require.NoError(t, os.WriteFile(p, []byte(body), 0644))
+			require.NoError(t, os.Chtimes(p, testutil.FileTime, testutil.FileTime))
+		}
+		write("a")
+		require.NoError(t, os.Link(filepath.Join(view, "a"), filepath.Join(root, "outside")))
+		if aliases {
+			require.NoError(t, os.Link(filepath.Join(view, "a"), filepath.Join(view, "b")))
+		} else {
+			write("b")
+		}
+		return view
+	}
+	base := t.TempDir()
+	for _, grouped := range []bool{false, true} {
+		previous := tree(grouped, "binary")
+		next := tree(grouped, "binary")
+		changes, ok := independentWorkspaceEdit(t.Context(), base, previous, next, false)
+		require.True(t, ok)
+		require.Empty(t, changes)
+		require.NoError(t, os.WriteFile(filepath.Join(next, "small"), []byte("new"), 0644))
+		changes, ok = independentWorkspaceEdit(t.Context(), base, previous, next, true)
+		require.True(t, ok)
+		require.Len(t, changes, 1)
+		require.Equal(t, "/small", changes[0].path)
+		_, ok = independentWorkspaceEdit(t.Context(), base, previous, tree(!grouped, "binary"), true)
+		require.False(t, ok)
+		_, ok = independentWorkspaceEdit(t.Context(), base, previous, tree(grouped, "edited"), true)
+		require.False(t, ok)
+	}
+}
+
 func TestBatteryWorkspaceImageRejectsBaseDrift(t *testing.T) {
 	store := testutil.NewStore(t)
 	base, _ := store.BuildWith(t, nil, func(root string) {

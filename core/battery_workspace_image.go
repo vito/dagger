@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
@@ -321,41 +322,78 @@ type workspaceEditEntry struct {
 // the diff walker would suppress. CompareArchive treats hardlinks as edits.
 // Bound the temporary overlap check; oversized edits use the cumulative diff.
 func independentWorkspaceEdit(ctx context.Context, base, lower, upper string, canAppend bool) (changes []workspaceEditEntry, safe bool) {
-	modified := map[string]bool{}
+	// CompareArchive visits every path linked in either tree. A bijection of
+	// the visited inode groups proves exactly the same aliases within the
+	// selection; no need to inspect where else a file might be linked.
+	type inode struct{ dev, ino uint64 }
+	forward, reverse := map[inode]inode{}, map[inode]inode{}
 	compact := errors.New("use cumulative workspace delta")
 	err := fsdiff.WalkChanges(ctx, lower, upper, fsdiff.CompareArchive, func(k continuityfs.ChangeKind, p string, f os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if k == continuityfs.ChangeKindUnmodified {
-			return nil
+		if k != continuityfs.ChangeKindAdd && k != continuityfs.ChangeKindModify {
+			return compact
+		}
+		st, ok := f.Sys().(*syscall.Stat_t)
+		if !ok {
+			return compact
+		}
+		linked := !f.IsDir() && st.Nlink > 1
+		if k == continuityfs.ChangeKindAdd {
+			if linked { // possibly a new alias of an old group
+				return compact
+			}
+		} else {
+			prior := filepath.Join(lower, p)
+			old, err := os.Lstat(prior)
+			if err != nil || old.Mode().Type() != f.Mode().Type() {
+				return compact
+			}
+			oldStat, ok := old.Sys().(*syscall.Stat_t)
+			if !ok {
+				return compact
+			}
+			if linked || (!old.IsDir() && oldStat.Nlink > 1) {
+				a, b := inode{uint64(oldStat.Dev), oldStat.Ino}, inode{uint64(st.Dev), st.Ino}
+				if dest, ok := forward[a]; ok && dest != b {
+					return compact // split
+				}
+				if src, ok := reverse[b]; ok && src != a {
+					return compact // join
+				}
+				if len(forward) >= 256 {
+					return compact
+				}
+				forward[a], reverse[b] = b, a
+				same, err := fsdiff.SameArchiveEntry(old, f, prior, filepath.Join(upper, p))
+				if err != nil || !same {
+					return compact
+				}
+				return nil // archive rewrite is unnecessary for this unchanged group
+			}
+			// Check only this replaced entry against HEAD. Its ancestors in
+			// the *base* may differ; never follow a symlink to a sibling.
+			parent, err := batterySelectedPath(base, filepath.Dir(p))
+			if err != nil {
+				return compact
+			}
+			original := filepath.Join(parent, filepath.Base(p))
+			orig, err := os.Lstat(original)
+			if err != nil || orig.Mode().Type() != old.Mode().Type() {
+				return compact
+			}
+			same, err := fsdiff.SameArchiveEntry(orig, old, original, prior)
+			if err != nil || !same {
+				return compact
+			}
 		}
 		if !canAppend || len(changes) >= 256 {
 			return compact
 		}
 		changes = append(changes, workspaceEditEntry{k, p, f})
-		switch k {
-		case continuityfs.ChangeKindAdd:
-			return nil
-		case continuityfs.ChangeKindModify:
-			old, err := os.Lstat(filepath.Join(lower, p))
-			if err != nil || old.Mode().Type() != f.Mode().Type() {
-				return compact
-			}
-			modified[p] = true
-			return nil
-		default:
-			return compact
-		}
+		return nil
 	})
-	if err == nil && len(modified) > 0 {
-		err = fsdiff.WalkChanges(ctx, base, lower, fsdiff.CompareArchive, func(k continuityfs.ChangeKind, p string, _ os.FileInfo, err error) error {
-			if err == nil && k != continuityfs.ChangeKindUnmodified && modified[p] {
-				return compact
-			}
-			return err
-		})
-	}
 	return changes, err == nil
 }
 
