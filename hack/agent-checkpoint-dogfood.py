@@ -7,7 +7,17 @@ See --help. Build pulls the repo's pinned public Go SDK image; continuations
 run the restored static executable on scratch. No model network traffic leaves
 loopback. By default, test fresh session exit and normal -r restore/export.
 
-To measure rotation, run --benchmark rotate and --benchmark control with the
+For the read-only search workload, supply --search-corpus /corpus with
+the flat core/integration/*_test.go files from commit a0b2f692b99c; its hash
+is checked before launch. In the example below add ripgrep alongside Python,
+mount that source directory at /corpus, and pass --benchmark rotate (or
+control) --search-corpus /corpus. Each turn requests one capped search on a
+different (file, pattern) pair; every fifth also lists matching paths. The
+model verifies the complete rows and full unabridged non-system history.
+To record post-GC binary heap profiles, install cmd/pprof as `pprof` on PATH
+and pass --profile-dir with a distinct output directory for each arm.
+
+To measure build/export rotation, run --benchmark rotate and --benchmark control with the
 same binaries, each on its own fresh state mount. Both run 100 turns at one
 CLI prompt, verify the exact conversation and workspace each turn, and save
 the initially unsaved files to the actual checkout on turn 11. Every 10 turns,
@@ -69,6 +79,92 @@ print("digest=" + f.digest(excludeMetadata: true))
 print(container.withFile("/out", f).withExec(["/out", "__LABEL__"]).stderr)'''
 
 
+# sha256sum *_test.go | sha256sum in core/integration at a0b2f692b99c.
+CORPUS_HASH = 'a71bdc4af1556e8e92b5439eeea7787d08699c823209b19462eb568712a197ed'
+SEARCH_LIMIT = 32
+
+
+class SearchWorkload:
+    """A read-only alternative to the build/export benchmark. The fixture has
+    no editor module installed: invoke its core primitives via DangEval, not a
+    count/echo or grep in a subprocess. The local reader is only the oracle.
+    """
+    def __init__(self, corpus, turns):
+        manifest = hashlib.sha256()
+        root = Path('tests')
+        root.mkdir()
+        candidates = []
+        patterns = ['require.NoError(', 'require.Equal(', 'WithExec(', 'Stdout(ctx',
+                    'WithNewFile(', 't.Run(', 'func (', 'daggerCall(', 'WithDirectory(',
+                    'require.Contains(', 'connect(ctx', 'require.ErrorContains(']
+        for f in sorted(corpus.glob('*_test.go')):
+            raw = f.read_bytes()
+            manifest.update(f'{hashlib.sha256(raw).hexdigest()}  {f.name}\n'.encode())
+            dest = root / f.name
+            dest.write_bytes(raw)
+            lines = raw.decode().splitlines(keepends=True)
+            for pattern in patterns:
+                rows = [dict(filePath=str(dest), lineNumber=n, matchedLines=line)
+                        for n, line in enumerate(lines, 1) if pattern in line]
+                if len(rows) > SEARCH_LIMIT and max(len(r['matchedLines']) for r in rows[:SEARCH_LIMIT]) < 240:
+                    # Stable shuffle of (file, pattern) pairs spreads turns
+                    # over different suites without depending on rg file order.
+                    key = hashlib.sha256((str(dest) + pattern).encode()).digest()
+                    candidates.append((key, dest, pattern, rows[:SEARCH_LIMIT]))
+        assert manifest.hexdigest() == CORPUS_HASH, 'supply the pinned core/integration source directory'
+        assert len(candidates) >= turns, f'only {len(candidates)} distinct capped queries'
+        self.queries = sorted(candidates)[:turns]
+        self.globs = ['*', 'workspace*', 'module*', 'agent*', '*git*', 'cache*', 'llm*',
+                      '*config*', '*cli*', '*engine*']
+        self.expected = []
+        self.distinct_rows, self.distinct_paths = set(), set()
+        self.sizes = {'search': [], 'glob': []}
+        self.matches = self.glob_paths = 0
+        print(json.dumps(dict(corpus_sha256=manifest.hexdigest(), corpus_files=len(list(root.iterdir())),
+                              search_limit=SEARCH_LIMIT, searches=turns,
+                              files_searched=len({q[1] for q in self.queries}),
+                              distinct_literals=len({q[2] for q in self.queries}))), flush=True)
+
+    def actions(self, turn):
+        _, path, pattern, rows = self.queries[turn-1]
+        expr = (f'ws.search(paths: [{json.dumps(str(path))}], pattern: {json.dumps(pattern)}, '
+                f'literal: true, limit: {SEARCH_LIMIT}).' + '{{filePath, lineNumber, matchedLines}}')
+        queries = [(expr, 'search', rows)]
+        if (turn - 1) % 5 == 0:
+            glob = 'tests/' + self.globs[((turn - 1) // 5) % len(self.globs)] + '_test.go'
+            paths = sorted(map(str, Path('.').glob(glob)))
+            assert paths, glob
+            queries.append((f'ws.glob(pattern: {json.dumps(glob)})', 'glob', paths))
+        self.expected = [(kind, rows) for _, kind, rows in queries]
+        # Keep every record on its own short line. DangEval clips long
+        # individual print lines even below its total output budget.
+        return ['print(' + expr + '.map { r => "ROW=" + JSON.encode(r) }.join("\\n"))'
+                for expr, _, _ in queries]
+
+    def validate(self, step, result):
+        kind, expected = self.expected[step]
+        # Parse the actual model-visible tool content. A clipped tail,
+        # paraphrase, placeholder or reordered grep line fails the oracle.
+        rows = [json.loads(s) for s in re.findall(r'^ROW=(.+)$', result, re.M)]
+        assert len(rows) == len(expected), (kind, len(rows), len(expected), result[:100])
+        assert (sorted(rows) if kind == 'glob' else rows) == expected, f'{kind} content mismatch'
+        self.sizes[kind].append(len(result.encode()))
+        if kind == 'search':
+            self.matches += len(rows)
+            self.distinct_rows.update((r['filePath'], r['lineNumber']) for r in rows)
+        else:
+            self.glob_paths += len(rows)
+            self.distinct_paths.update(rows)
+
+    def report(self, prefix):
+        print(json.dumps(dict(tool_results={k: dict(calls=len(v), bytes=sum(v), first=v[0], last=v[-1],
+                                                    min=min(v), max=max(v)) for k, v in self.sizes.items()},
+                              distinct_grep_rows=len(self.distinct_rows), grep_matches=self.matches,
+                              distinct_glob_paths=len(self.distinct_paths), glob_paths=self.glob_paths,
+                              history_messages=len(prefix),
+                              history_json_bytes=len(json.dumps(prefix, separators=(',', ':')).encode()))), flush=True)
+
+
 def request(url, data=None):
     with LOOPBACK.open(url, data=data.encode() if data is not None else None, timeout=15) as r:
         return r.read().decode('utf-8', 'replace')
@@ -124,18 +220,23 @@ class Provider(BaseHTTPRequestHandler):
                 # Distinct argv forces a fresh binary execution on every cycle.
                 verify = VERIFY.replace('__LABEL__', label)
                 actions = [EDIT, BUILD, verify] if label == 'build' else [verify]
+                if state.search:
+                    actions = state.actions
                 assert state.step <= len(actions)
                 if state.step:
-                    assert messages[-1]['role'] == 'tool' and messages[-1]['tool_call_id'] == f'{label}-{state.step-1}', messages[-1]
+                    assert messages[-1]['role'] == 'tool' and messages[-1]['tool_call_id'] == f'{label}-{state.step-1}', 'unexpected tool call ID'
                     result = messages[-1]['content']
-                    print(f'tool result {label}/{state.step}: {result[:800]}', flush=True)
-                    assert not result.startswith('error:') and 'error:' not in result[:200], result
-                    if state.step < len(actions):
+                    if state.search:
+                        state.search.validate(state.step-1, result)
+                    else:
+                        print(f'tool result {label}/{state.step}: {result[:800]}', flush=True)
+                        assert not result.startswith('error:') and 'error:' not in result[:200], result
+                    if not state.search and state.step < len(actions):
                         path = 'main.go' if state.step == 1 else 'out'
                         assert 'ws written' in result and path in result, result
                         if path == 'out':
                             state.sha256 = re.search(r'sha256=([0-9a-f]{64})  /out', result)[1]
-                    if state.step == len(actions):
+                    if not state.search and state.step == len(actions):
                         assert f'head={state.head}' in result and 'modified=["main.go"]' in result, result
                         assert 'source=' + json.dumps('package main\nfunc main() { println("LANTERN-BINARY") }\n') in result, result
                         assert 'added=[]' in result and 'mode=493' in result and '\nLANTERN-BINARY\n' in result, result
@@ -143,6 +244,10 @@ class Provider(BaseHTTPRequestHandler):
                         if state.digest:
                             assert state.digest == digest, (state.digest, digest)
                         state.digest = digest
+                if state.search:
+                    if state.step:
+                        assert history[:-2] == state.turn_history and history[-2]['role'] == 'assistant', 'tool exchange duplicated or lost'
+                    state.turn_history = history
                 if state.step < len(actions):
                     calls = [{'type': 'function', 'id': f'{label}-{state.step}', 'function': {'name': 'DangEval', 'arguments': json.dumps({'source': actions[state.step]})}}]
                     text = None
@@ -170,12 +275,14 @@ def lifecycle():
     return json.loads(request(DEBUG + '/debug/client-lifecycle'))
 
 
-def sample(label, pid, alive):
+def rss(pid):
+    status = Path(f'/proc/{pid}/status').read_text()
+    return int(re.search(r'^VmRSS:\s+(\d+) kB', status, re.M)[1])
+
+
+def sample(label, pid, alive, server=None):
     # Read actual /proc PID RSS, not Go's Sys or an entire container cgroup.
-    status = Path(f'/proc/{pid}/status')
-    def rss():
-        return int(re.search(r'^VmRSS:\s+(\d+) kB', status.read_text(), re.M)[1])
-    before = rss()
+    before = rss(pid)
     heap_before = json.loads(request(DEBUG + '/debug/vars'))['memstats']['HeapAlloc']
     request(DEBUG + '/debug/gc')  # runtime.GC plus FreeOSMemory
     heap = json.loads(request(DEBUG + '/debug/vars'))['memstats']['HeapAlloc']
@@ -183,7 +290,8 @@ def sample(label, pid, alive):
     sessions = [s['session_id'] for s in life['sessions'] or []]
     installs = life.get('result_install_sets') or {}
     print(json.dumps(dict(label=label, engine_pid=pid, rss_before_gc_kib=before,
-                         rss_post_gc_kib=rss(), heap_before_gc_bytes=heap_before, heap_post_gc_bytes=heap, sessions=sessions,
+                         rss_post_gc_kib=rss(pid), heap_before_gc_bytes=heap_before, heap_post_gc_bytes=heap, sessions=sessions,
+                         cli_rss_kib=rss(server.cli_pid) if server and server.cli_pid else None,
                          records=life['records'], runtimes=life['runtimes'], dbs=life['open_client_dbs'],
                          result_install_sets=installs)), flush=True)
     if alive or (alive is None and sessions):
@@ -191,6 +299,12 @@ def sample(label, pid, alive):
         assert life['open_client_dbs'] == 1
     else:
         assert not sessions and not installs and life['records'] == life['runtimes'] == life['open_client_dbs'] == 0
+    if server and server.profile_dir:
+        profile = server.profile_dir / (label + '.pb.gz')
+        with LOOPBACK.open(DEBUG + '/debug/pprof/heap', timeout=30) as r:
+            profile.write_bytes(r.read())
+        top = subprocess.check_output(['pprof', '-top', '-inuse_space', '-nodecount=5', str(profile)], text=True)
+        print(json.dumps(dict(label=label, heap_profile=str(profile), inuse_space_top=top.splitlines()[-5:])), flush=True)
     return sessions
 
 
@@ -249,13 +363,16 @@ def benchmark(server, env, pid, healthy):
     interval = server.interval
     for turn in range(1, server.turns + 1):
         label = 'build' if turn == 1 else f'turn-{turn:04d}'
+        if server.search:
+            label = f'search-{turn:04d}'
+            server.actions = server.search.actions(turn)
         trace = play_turn(server, env, healthy, label)
         if session_id is None:
             session_id = server.turn_session
             assert session_id not in retired
         assert session_id == server.turn_session, 'unexpected session change during cycle'
         if turn % interval == interval - 1:
-            assert sample(f'turn-{turn}-live', pid, True) == [session_id]
+            assert sample(f'turn-{turn}-live', pid, True, server) == [session_id]
         if turn % interval == 0:
             if server.benchmark == 'rotate':
                 # No more console requests until we've observed the old session
@@ -273,12 +390,12 @@ def benchmark(server, env, pid, healthy):
             # read can rejoin on its own; report the replacement if it exists,
             # but never allow the old session/installs to masquerade as one.
             time.sleep(1)
-            observed = sample(f'turn-{turn}-boundary', pid, None if retired else True)
+            observed = sample(f'turn-{turn}-boundary', pid, None if retired else True, server)
             if retired:
                 assert retired.isdisjoint(observed)
             else:
                 assert observed == [session_id]
-        if turn == interval + 1:
+        if turn == interval + 1 and not server.search:
             assert_host_export(server)
     return trace
 
@@ -289,6 +406,7 @@ def session(server, env, pid, label, trace=None, export=False):
     args = ['dagger', 'agent'] + (['-r', trace] if trace else [])
     with tempfile.TemporaryFile() as log:
         p = subprocess.Popen(args, env={**env, 'OPENAI_API_KEY': server.key}, stdout=log, stderr=log)
+        server.cli_pid = p.pid
         def healthy():
             if p.poll() is not None:
                 raise RuntimeError(f'{args} exited early: {p.returncode}')
@@ -335,7 +453,8 @@ def session(server, env, pid, label, trace=None, export=False):
         log.seek(0)
         output = log.read().decode(errors='replace')
     until(lambda: not lifecycle()['sessions'] and not lifecycle()['open_client_dbs'])
-    sample(label + '-released', pid, False)
+    server.cli_pid = None
+    sample(label + '-released', pid, False, server)
     if label != 'control':
         m = re.search(r'dagger agent --resume ([a-f0-9]{32})', output)
         assert m, 'no resume hint: ' + output[-1000:]
@@ -344,17 +463,21 @@ def session(server, env, pid, label, trace=None, export=False):
         return m[1]
 
 
-def run(home, cycles, smoke, arm, turns, interval):
+def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir):
     repo = Path(home) / 'checkout'
     repo.mkdir()
     os.chdir(repo)
     Path('dagger.toml').touch()
     Path('.gitignore').write_text('/out\n')
     Path('main.go').write_text('package main\nfunc main() {}\n')
+    search = SearchWorkload(corpus, turns) if corpus else None
     git('init', '-q', '-b', 'main')
     git('add', '.')
     git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
     server = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+    server.search, server.profile_dir, server.cli_pid = search, profile_dir, None
+    if profile_dir:
+        profile_dir.mkdir(parents=True, exist_ok=True)
     server.smoke = smoke
     server.benchmark, server.turns, server.interval = arm, turns, interval
     server.prefix = []
@@ -388,12 +511,14 @@ def run(home, cycles, smoke, arm, turns, interval):
                 except FileNotFoundError:
                     pass  # An unrelated short-lived process exited during the scan.
             pid, = engines
-            sample('baseline', pid, False)
+            sample('baseline', pid, False, server)
             if arm:
                 if arm == 'rotate':
                     cli_env['_DAGGER_AGENT_ROTATE_TURNS'] = str(interval)
                 print(json.dumps(dict(arm=arm, turns=turns, interval=interval)), flush=True)
                 session(server, cli_env, pid, 'benchmark')
+                if search:
+                    search.report(server.prefix)
                 store = Path(home) / 'checkpoints'
                 print(json.dumps(dict(revisions=len(list((store / 'revisions').iterdir())),
                                       store_bytes=sum(p.stat().st_size for p in store.rglob('*') if p.is_file()))), flush=True)
@@ -434,10 +559,16 @@ if __name__ == '__main__':
                       help='keep one CLI prompt open; run both arms with separate empty engine mounts')
     parser.add_argument('--turns', type=int, default=100, help='user turns per benchmark arm')
     parser.add_argument('--interval', type=int, default=10, help='sample every N turns (also rotate in rotate arm)')
+    parser.add_argument('--search-corpus', type=Path, help='replace build/export with read-only Workspace.search/glob on pinned core/integration')
+    parser.add_argument('--profile-dir', type=Path, help='save post-GC engine heap pprof at sample points; requires pprof on PATH')
     args = parser.parse_args()
+    if args.search_corpus and not args.benchmark:
+        parser.error('--search-corpus requires --benchmark')
     if args.cycles < 1:
         parser.error('--cycles must be positive (use --smoke for workload-only)')
     if args.benchmark and not (2 <= args.interval < args.turns):
         parser.error('benchmark needs --interval >= 2 and at least one post-boundary turn')
     with tempfile.TemporaryDirectory() as home:
-        run(home, args.cycles, args.smoke, args.benchmark, args.turns, args.interval)
+        run(home, args.cycles, args.smoke, args.benchmark, args.turns, args.interval,
+            args.search_corpus.resolve() if args.search_corpus else None,
+            args.profile_dir.resolve() if args.profile_dir else None)
