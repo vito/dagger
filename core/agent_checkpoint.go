@@ -39,7 +39,7 @@ func agentCheckpointStore(ctx context.Context, q *Query) (*agentcheckpoint.Store
 	if md.InertAttachables || !filepath.IsAbs(p) || filepath.Clean(p) == "/" {
 		return nil, errors.New("agent checkpoint: requires a live main client and a private absolute directory")
 	}
-	return OpenBatteryStore(p)
+	return OpenCheckpointStore(p)
 }
 
 func agentCheckpointName(tid string) (string, error) {
@@ -91,10 +91,10 @@ func restoreAgentCheckpoint(ctx context.Context, q *Query, tid string, revision 
 	if err != nil || store == nil {
 		return "", err
 	}
-	if _, bound := ctx.Value(batteryModelKey{}).(batteryModel); !bound {
-		ctx = WithBatteryModel(ctx, "", "")
+	if _, bound := ctx.Value(checkpointModelKey{}).(checkpointModel); !bound {
+		ctx = WithCheckpointModel(ctx, "", "")
 	}
-	return loadBattery(withInstalledCheckpointModules(ctx), q, store, name, revision, true)
+	return loadCheckpointSnapshot(withInstalledCheckpointModules(ctx), q, store, name, revision, true)
 }
 
 func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
@@ -136,9 +136,9 @@ func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
 				checkpointLogger(ctx, strings.TrimPrefix(name, "trace-")).Warn("agent checkpoint lease release failed")
 			}
 		}()
-		ctx = WithBatteryModel(ctx, "", "")
+		ctx = WithCheckpointModel(ctx, "", "")
 		ctx = withInstalledCheckpointModules(ctx)
-		rev, err := saveBattery(ctx, q, store, name, prev)
+		rev, err := saveCheckpointSnapshot(ctx, q, store, name, prev)
 		if errors.Is(err, agentcheckpoint.ErrCorrupt) && !errors.Is(err, agentcheckpoint.ErrCorruptHead) {
 			// Deduplication can hit a damaged input before Commit checks the
 			// head. Fence only if that head itself is now provably corrupt.

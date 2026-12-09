@@ -54,13 +54,13 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			return core.RestoreAgentCheckpoint(ctx, q, a.Trace)
 		}).DoNotCache("restores into an empty private session").Reevaluate(),
 	}.Install(srv)
-	if filepath.IsAbs(os.Getenv("_DAGGER_BATTERY_DIR")) {
+	if filepath.IsAbs(os.Getenv("_DAGGER_RECORDING_CHECKPOINT_DIR")) {
 		dagql.Fields[*core.Query]{
-			dagql.Func("__batterySave", func(ctx context.Context, q *core.Query, a struct{ Name string }) (string, error) {
-				return core.SaveBattery(ctx, q, a.Name)
+			dagql.Func("__recordingCheckpointSave", func(ctx context.Context, q *core.Query, a struct{ Name string }) (string, error) {
+				return core.SaveRecordingCheckpoint(ctx, q, a.Name)
 			}).DoNotCache("writes private local checkpoint").Reevaluate(),
-			dagql.Func("__batteryLoad", func(ctx context.Context, q *core.Query, a struct{ Name string }) (string, error) {
-				return core.LoadBattery(ctx, q, a.Name)
+			dagql.Func("__recordingCheckpointLoad", func(ctx context.Context, q *core.Query, a struct{ Name string }) (string, error) {
+				return core.LoadRecordingCheckpoint(ctx, q, a.Name)
 			}).DoNotCache("restores into empty private session").Reevaluate(),
 		}.Install(srv)
 	}

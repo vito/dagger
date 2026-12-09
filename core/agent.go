@@ -375,8 +375,8 @@ type AgentRuntimes struct {
 	closeMu     sync.Mutex
 	closing     bool
 	incarnation string
-	// Writer-only projection hints for the previous successful battery save.
-	batteryMemo batterySaveMemo // guarded by mu
+	// Writer-only projection hints for the previous successful checkpoint save.
+	checkpointMemo checkpointSaveMemo // guarded by mu
 	// Installed only by the main client of a private checkpoint session.
 	// Notify under entry locks without taking the registry lock.
 	checkpoint atomic.Pointer[agentCheckpointWriter]

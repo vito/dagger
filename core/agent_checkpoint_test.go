@@ -40,7 +40,7 @@ func TestCheckpointFenceAfterLostHead(t *testing.T) {
 
 func TestRotationRejectsNestedLLM(t *testing.T) {
 	ctx := context.WithValue(t.Context(), rotationCutKey{}, true)
-	w := &BatteryWriter{visiting: map[uint64]bool{42: true}}
+	w := &CheckpointSnapshotWriter{visiting: map[uint64]bool{42: true}}
 	_, err := w.edge(ctx, dagql.ObjectResult[*LLM]{})
 	require.ErrorContains(t, err, "bound conversation route")
 }

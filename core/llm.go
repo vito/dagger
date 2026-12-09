@@ -144,7 +144,7 @@ type LLM struct {
 	endpointMtx            *sync.Mutex
 
 	// Offline restores must never consult destination provider configuration.
-	batteryRecordingOnly bool
+	checkpointRecordingOnly bool
 
 	// Whether to disable the default system prompt
 	disableDefaultSystemPrompt bool
@@ -1197,8 +1197,8 @@ func (router *LLMRouter) defaultLLMRoute(provider string) (string, string, error
 // provider has neither (as with an arbitrary local or unknown provider), the
 // current concrete route is returned unchanged.
 func (llm *LLM) SmallModelRoute(ctx context.Context) (string, string, error) {
-	if llm.batteryRecordingOnly || os.Getenv("_DAGGER_BATTERY_DIR") != "" {
-		_, err := batteryRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
+	if llm.checkpointRecordingOnly || os.Getenv("_DAGGER_RECORDING_CHECKPOINT_DIR") != "" {
+		_, err := checkpointRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
 		return llm.model, "", err
 	}
 
@@ -1367,8 +1367,8 @@ func (llm *LLM) AttachDependencyResults(
 // must remain available when credentials need repair; Endpoint authenticates the
 // route when inference actually needs it.
 func (llm *LLM) Route(ctx context.Context) (*LLMEndpoint, error) {
-	if llm.batteryRecordingOnly || os.Getenv("_DAGGER_BATTERY_DIR") != "" {
-		return batteryRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
+	if llm.checkpointRecordingOnly || os.Getenv("_DAGGER_RECORDING_CHECKPOINT_DIR") != "" {
+		return checkpointRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
 	}
 	query, err := CurrentQuery(ctx)
 	if err != nil {
@@ -1392,8 +1392,8 @@ func (llm *LLM) Route(ctx context.Context) (*LLMEndpoint, error) {
 }
 
 func (llm *LLM) Endpoint(ctx context.Context) (*LLMEndpoint, error) {
-	if llm.batteryRecordingOnly || os.Getenv("_DAGGER_BATTERY_DIR") != "" {
-		return batteryRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
+	if llm.checkpointRecordingOnly || os.Getenv("_DAGGER_RECORDING_CHECKPOINT_DIR") != "" {
+		return checkpointRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
 	}
 	llm.endpointMtx.Lock()
 	defer llm.endpointMtx.Unlock()
