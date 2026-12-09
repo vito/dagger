@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"path"
 	"reflect"
 	"strings"
 
@@ -135,6 +137,7 @@ func (verified filesystemTarSizes) verifyFilesystemImage(ctx context.Context, bl
 	}
 	provider := batteryProvider{blobs, map[digest.Digest]int64{}}
 	img := &checkedFilesystemImage{platform: Platform(cfg.Platform), chain: bkcache.ExportChain{Provider: provider}}
+	var profile workspaceAppendProfile
 	for i, d := range m.Layers {
 		if err := checkFilesystemDescriptor(d, oci.MediaTypeImageLayer); err != nil {
 			return nil, err
@@ -144,11 +147,17 @@ func (verified filesystemTarSizes) verifyFilesystemImage(ctx context.Context, bl
 		if d.Digest != cfg.RootFS.DiffIDs[i] {
 			return nil, errors.New("battery: filesystem layer diffID mismatch")
 		}
-		if n, ok := verified[d.Digest]; ok {
-			if d.Size != n {
-				return nil, errors.New("battery: reused filesystem layer size mismatch")
+		n, known := verified[d.Digest]
+		if known && d.Size != n {
+			return nil, errors.New("battery: reused filesystem layer size mismatch")
+		}
+		// A tar validation hit does not establish independence in this chain.
+		if len(m.Layers) > 2 && i > 0 {
+			if err := profile.checkLayer(ctx, blobs, d, i); err != nil {
+				return nil, err
 			}
-		} else {
+			verified[d.Digest] = d.Size
+		} else if !known {
 			if err := verifyFilesystemTar(ctx, blobs, d); err != nil {
 				return nil, err
 			}
@@ -170,7 +179,86 @@ func workspaceTarGitPath(name string) bool {
 	return false
 }
 
-func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, d oci.Descriptor) (rerr error) {
+// Only multi-delta chains use this profile. The ordinary base + cumulative
+// delta has no path inventory limit. When keeping the inventory would be
+// expensive, the writer can always emit another cumulative delta instead.
+var errWorkspaceAppendProfile = errors.New("battery: workspace delta needs compaction")
+
+type workspaceAppendEntry struct {
+	layer int
+	kind  byte // 0 denotes a tombstone
+}
+
+type workspaceAppendProfile struct {
+	paths map[string]workspaceAppendEntry
+	bytes int
+}
+
+func (p *workspaceAppendProfile) checkLayer(ctx context.Context, blobs agentcheckpoint.BlobReader, d oci.Descriptor, layer int) error {
+	valid := true
+	err := walkFilesystemTar(ctx, blobs, d, func(h *tar.Header) {
+		if valid {
+			valid = p.add(layer, h)
+		}
+	})
+	// Even a failed profile must finish verifying the operand. I/O and
+	// format failures are errors, not permission to fall back to another tar.
+	if err != nil {
+		return err
+	}
+	if !valid {
+		return errWorkspaceAppendProfile
+	}
+	return nil
+}
+
+func (p *workspaceAppendProfile) add(layer int, h *tar.Header) bool {
+	name, kind := h.Name, h.Typeflag
+	if kind == tar.TypeDir {
+		name = strings.TrimSuffix(name, "/")
+	}
+	if name == "." || !fs.ValidPath(name) || strings.ContainsRune(name, 0) || len(name) > 4096 {
+		return false
+	}
+	parent, leaf := path.Dir(name), path.Base(name)
+	// The change writer includes every parent directory before its members.
+	// Never infer an implicit directory (or follow a lower symlink).
+	if parent != "." && p.paths[parent] != (workspaceAppendEntry{layer, tar.TypeDir}) {
+		return false
+	}
+	if target, ok := strings.CutPrefix(leaf, ".wh."); ok {
+		if layer != 1 || kind != tar.TypeReg || h.Size != 0 || target == "" || target == "." || target == ".." || strings.HasPrefix(target, ".wh.") {
+			return false
+		}
+		name, kind = path.Join(parent, target), 0
+	}
+	if kind == tar.TypeLink && (layer != 1 || p.paths[h.Linkname] != (workspaceAppendEntry{layer, tar.TypeReg})) {
+		return false
+	}
+	if old, ok := p.paths[name]; ok {
+		// Repeated parent headers do not mask a body. A cumulative delta
+		// may also delete then replace an entry from the authorized base.
+		if !(kind == tar.TypeDir && old.kind == tar.TypeDir) && !(layer == 1 && old.kind == 0 && kind != 0) {
+			return false
+		}
+	} else {
+		if len(p.paths) >= 1<<16 || p.bytes+len(name) > 4<<20 {
+			return false
+		}
+		if p.paths == nil {
+			p.paths = make(map[string]workspaceAppendEntry)
+		}
+		p.bytes += len(name)
+	}
+	p.paths[name] = workspaceAppendEntry{layer, kind}
+	return true
+}
+
+func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, d oci.Descriptor) error {
+	return walkFilesystemTar(ctx, blobs, d, nil)
+}
+
+func walkFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, d oci.Descriptor, visit func(*tar.Header)) (rerr error) {
 	f, err := blobs.OpenBlob(ctx, d.Digest)
 	if err != nil {
 		return err
@@ -258,6 +346,9 @@ func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, 
 		}
 		if h.Size < 0 || h.Size > n-pos {
 			return errors.New("battery: invalid filesystem tar member size")
+		}
+		if visit != nil {
+			visit(h)
 		}
 		end := pos + h.Size
 		nextHeader = end + (-end & 511) // body plus its 512-byte block padding

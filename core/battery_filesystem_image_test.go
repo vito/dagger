@@ -45,7 +45,7 @@ func TestBatteryFilesystemImage(t *testing.T) {
 	base := layer("obsolete", "old", "unchanged", "keep")
 	delta := layer(".wh.obsolete", "", "new", "added")
 	plat := Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
-	last := layer("new", "edited")
+	last := layer("independent", "last")
 	// Materialize a previous manifest in the same CAS. The new scope must
 	// depend on its layer bytes, but not on its config or manifest.
 	prev, err := w.writeFilesystemImage(ctx, []oci.Descriptor{base, delta}, plat)
@@ -105,7 +105,8 @@ func TestBatteryFilesystemImage(t *testing.T) {
 			require.NoFileExists(t, filepath.Join(root, "new"))
 		} else {
 			require.NoFileExists(t, filepath.Join(root, "obsolete"))
-			require.Equal(t, "edited", read("new"))
+			require.Equal(t, "added", read("new"))
+			require.Equal(t, "last", read("independent"))
 		}
 		require.NoError(t, ref.Release(ctx))
 	}
@@ -165,6 +166,25 @@ func TestBatteryFilesystemImage(t *testing.T) {
 		require.NoError(t, err)
 		_, err = r.readFilesystemImage(ctx, d, true)
 		require.ErrorContains(t, err, "invalid filesystem image manifest")
+	})
+
+	t.Run("independent delta profile", func(t *testing.T) {
+		for _, edit := range []oci.Descriptor{
+			layer("new", "updated"), layer(".wh.new", ""), layer("obsolete", "back"),
+		} {
+			d, err := w.writeFilesystemImage(ctx, []oci.Descriptor{base, delta, edit}, plat)
+			require.NoError(t, err)
+			_, err = verifyFilesystemImage(ctx, store, d)
+			require.ErrorIs(t, err, errWorkspaceAppendProfile)
+		}
+		var p workspaceAppendProfile
+		dir := &tar.Header{Name: "dir/", Typeflag: tar.TypeDir}
+		require.True(t, p.add(1, dir))
+		require.True(t, p.add(1, &tar.Header{Name: "dir/first", Typeflag: tar.TypeReg}))
+		require.False(t, p.add(2, &tar.Header{Name: "dir", Typeflag: tar.TypeReg}))
+		require.True(t, p.add(2, dir))
+		require.False(t, p.add(2, &tar.Header{Name: "dir/first/", Typeflag: tar.TypeDir}))
+		require.True(t, p.add(2, &tar.Header{Name: "dir/second", Typeflag: tar.TypeReg}))
 	})
 
 	t.Run("shared base", func(t *testing.T) {

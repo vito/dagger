@@ -306,6 +306,19 @@ func (w *BatteryWriter) extendWorkspaceImage(ctx context.Context, candidates map
 				return err
 			}
 			layers = append(slices.Clip(layers), d)
+			// Validate the actual tar names, including the cumulative first
+			// delta's tombstones. A legal edit can still require compaction.
+			var profile workspaceAppendProfile
+			for i, layer := range layers[1:] {
+				err := profile.checkLayer(ctx, w.store, layer, i+1)
+				if err == errWorkspaceAppendProfile {
+					layers = nil
+					return ctx.Err()
+				}
+				if err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	})
@@ -431,7 +444,8 @@ func (w *BatteryWriter) putWorkspaceImageLayer(ctx context.Context, upper string
 	if err != nil {
 		return oci.Descriptor{}, err
 	}
-	w.required[d] = true
+	// Only writeFilesystemImage pins the chosen chain; this candidate may
+	// still be discarded in favor of a cumulative delta.
 	return oci.Descriptor{MediaType: oci.MediaTypeImageLayer, Digest: d, Size: count.n}, nil
 }
 

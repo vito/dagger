@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	continuityfs "github.com/containerd/continuity/fs"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/agentcheckpoint"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
@@ -91,9 +92,19 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(dir, "selected", "last"), []byte("last"), 0644))
 			require.NoError(t, os.Chtimes(filepath.Join(dir, "selected", "touch-dir"), time.Unix(43, 0), time.Unix(43, 0)))
 		})
-		upper := filepath.Join(testutil.Root(t, top), "selected")
 		final := filepath.Join(testutil.Root(t, last), "selected")
-		delta, err := writer.workspaceImageLayer(ctx, upper, final)
+		delta, err := writer.putWorkspaceImageLayer(ctx, final, func(emit continuityfs.ChangeFunc) error {
+			for _, p := range []string{"/last", "/touch-dir"} {
+				f, err := os.Stat(filepath.Join(final, p))
+				if err != nil {
+					return err
+				}
+				if err := emit(continuityfs.ChangeKindModify, p, f, nil); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 		require.NoError(t, err)
 		var manifest oci.Manifest
 		require.NoError(t, readFilesystemMetadata(ctx, cas, image, oci.MediaTypeImageManifest, &manifest))
@@ -272,6 +283,17 @@ func TestBatteryWorkspaceImageAppend(t *testing.T) {
 				require.NotContains(t, string(bytes), body)
 			}
 		}
+	})
+	t.Run("re-add after cumulative whiteout", func(t *testing.T) {
+		removed, _ := s.BuildWith(t, first, func(root string) { require.NoError(t, os.Remove(filepath.Join(root, "view/tracked"))) })
+		old := save(saved{}, removed, "/view", "a", before)
+		back, _ := s.Build(t, removed, "view/tracked", "back")
+		out := save(old, back, "/view", "a", before)
+		require.Len(t, out.layers, 2)
+		require.False(t, out.required[old.layers[1].Digest])
+		require.Len(t, out.required, 4) // no abandoned candidate layer
+		_, err := verifyFilesystemImage(ctx, cas, out.image)
+		require.NoError(t, err)
 	})
 	t.Run("multiple tips sharing a base", func(t *testing.T) {
 		sibling, _ := s.Build(t, base, "view/sibling", "different artifact")
