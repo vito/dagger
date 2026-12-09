@@ -567,12 +567,14 @@ func (h *shellCallHandler) QueuedPromptSummary() string {
 // reseeded in place, since the engine refuses to reseed a running agent. A
 // nil error means the frontend may load the branched-from prompt's text.
 func (h *shellCallHandler) BranchFromID(ctx context.Context, encodedID string, summary idtui.BranchSummary) func() error {
-	if !h.admitUserWork() {
+	done := h.holdUserWork()
+	if done == nil {
 		return func() error { return errors.New("the agent session is closing") }
 	}
 	target, err := h.focusedConversation()
 	release := h.reserveRotationWork()
 	return func() error {
+		defer done()
 		defer release()
 		leave, enterErr := h.enterEngine(ctx)
 		if enterErr != nil {
@@ -624,18 +626,22 @@ func (h *shellCallHandler) focusedConversation() (*sessionAgent, error) {
 // target before the goroutine starts preserves focus routing even if the user
 // switches agents while the interrupt is landing.
 func (h *shellCallHandler) EditFromID(ctx context.Context, encodedID string) func() error {
-	if !h.admitUserWork() {
+	done := h.holdUserWork()
+	if done == nil {
 		return func() error { return errors.New("the agent session is closing") }
 	}
 	target, err := h.focusedConversation()
 	if err != nil {
+		done()
 		return func() error { return err }
 	}
 	if target == nil {
+		done()
 		return func() error { return fmt.Errorf("no LLM session active") }
 	}
 	release := h.reserveRotationWork()
 	return func() error {
+		defer done()
 		defer release()
 		leave, err := h.enterEngine(ctx)
 		if err != nil {
@@ -1407,11 +1413,13 @@ func (h *shellCallHandler) ReactToInput(ctx context.Context, ev uv.KeyPressEvent
 // withEngine wraps a key's asynchronous work in enterEngine: work that reaches
 // the engine reconnects a session closed while idle, and holds it open.
 func (h *shellCallHandler) withEngine(ctx context.Context, work func()) func() {
-	if !h.admitUserWork() {
+	done := h.holdUserWork()
+	if done == nil {
 		return noop
 	}
 	release := h.reserveRotationWork()
 	return func() {
+		defer done()
 		defer release()
 		leave, err := h.enterEngine(ctx)
 		if err != nil {

@@ -177,6 +177,14 @@ func TestCheckpointUnusedExit(t *testing.T) {
 	}
 }
 
+func TestScheduledHotkeyHoldsExitAdmission(t *testing.T) {
+	h := &shellCallHandler{flushBeforeExit: func(context.Context, bool) error { return nil }}
+	work := h.withEngine(t.Context(), func() {})
+	require.ErrorContains(t, h.CheckpointExitGuard()(t.Context()), "in progress")
+	work()
+	require.NoError(t, h.CheckpointExitGuard()(t.Context()))
+}
+
 func TestRejectedHotkeyDoesNotMarkPromptUsed(t *testing.T) {
 	h := &shellCallHandler{}
 	h.inputMu.Lock()

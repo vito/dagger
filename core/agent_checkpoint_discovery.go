@@ -37,6 +37,11 @@ func AgentCheckpointTraces(ctx context.Context, q *Query) ([]string, error) {
 // AgentCheckpointServicesIdle includes starting services: the trace may not
 // yet have received the span of a service started on the preceding turn.
 func AgentCheckpointServicesIdle(ctx context.Context, q *Query) (bool, error) {
+	return withIdleCheckpointServices(ctx, q, func() bool { return true })
+}
+
+// Keep service starts excluded while the caller takes the rest of its cut.
+func withIdleCheckpointServices(ctx context.Context, q *Query, check func() bool) (bool, error) {
 	store, err := agentCheckpointStore(ctx, q)
 	if err != nil || store == nil {
 		return false, err
@@ -61,7 +66,7 @@ func AgentCheckpointServicesIdle(ctx context.Context, q *Query) (bool, error) {
 			return false, nil
 		}
 	}
-	return true, nil
+	return check(), nil
 }
 
 // AgentCheckpointAgents returns handles from the destination's registry, not

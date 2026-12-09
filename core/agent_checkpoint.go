@@ -176,16 +176,16 @@ func ExitAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
 	if !errors.Is(err, errCheckpointSessionResource) {
 		return false, err
 	}
-	idle, checkErr := AgentCheckpointServicesIdle(ctx, q)
-	if checkErr != nil || !idle {
-		return false, errors.Join(err, checkErr)
-	}
 	ars, checkErr := q.Agents(ctx)
 	if checkErr != nil {
 		return false, errors.Join(err, checkErr)
 	}
 	md, checkErr := engine.ClientMetadataFromContext(ctx)
-	if checkErr != nil || md.ClientID == "" || !ars.unusedPrompt(md.ClientID) {
+	if checkErr != nil || md == nil || md.ClientID == "" {
+		return false, errors.Join(err, checkErr)
+	}
+	unused, checkErr := withIdleCheckpointServices(ctx, q, func() bool { return ars.unusedPrompt(md.ClientID) })
+	if checkErr != nil || !unused {
 		return false, errors.Join(err, checkErr)
 	}
 	return false, nil
