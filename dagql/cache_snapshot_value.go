@@ -2,11 +2,11 @@ package dagql
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"reflect"
 	"time"
 
@@ -73,7 +73,7 @@ func ExportDetachedSnapshotValue(ctx context.Context, dir Typed, ref snapshots.I
 	if dir == nil || dir.Type().Name() != "Directory" || ref == nil || put == nil {
 		return ValueBundle{}, errors.New("export detached snapshot: need directory, snapshot and blob store")
 	}
-	frame := materializedFrame("Directory", "snapshot-"+rand.Text())
+	frame := materializedFrame("Directory", "detachedSnapshot")
 	res, err := NewResultForCall(dir, frame)
 	if err != nil {
 		return ValueBundle{}, err
@@ -99,15 +99,29 @@ func ExportDetachedSnapshotValue(ctx context.Context, dir Typed, ref snapshots.I
 		return ValueBundle{}, err
 	}
 	defer func() { rerr = errors.Join(rerr, chain.Release(context.WithoutCancel(ctx))) }()
-	layers := chain.Layers
-	if layers == nil {
-		layers = []snapshots.ExportLayer{}
+	// Creation time, description and whether this export computed the blob
+	// describe the scratch snapshot/build, not its filesystem contents.
+	// ImportSnapshotValue restores only the descriptors in order.
+	layers := make([]snapshots.ExportLayer, len(chain.Layers))
+	for i, l := range chain.Layers {
+		layers[i].Descriptor = l.Descriptor
+		layers[i].Descriptor.Annotations = maps.Clone(l.Descriptor.Annotations)
+		delete(layers[i].Descriptor.Annotations, "buildkit/createdat")
 	}
 	b := ValueBundle{Version: ValueBundleVersion,
 		Roots:   []TransferredRoot{{Ordinal: 1}},
 		Values:  []TransferredValue{{Ordinal: 1, SenderNumber: 1, Record: rec}},
 		Outputs: []TransferredOutput{{Ordinal: 1, Address: parts[0].Address, State: parts[0].State, Value: parts[0].Value, Owner: &PersistedOfferOwner{}, Chain: &OfferedChain{Layers: layers}}},
 	}
+	// ImportSnapshotValue ignores this frame (it installs no recipe), but
+	// this is also a native transfer record. Do not give two different
+	// values the same synthetic recipe. Bind the final frame to every byte
+	// of the canonical bundle with the fixed placeholder frame above.
+	identity, err := json.Marshal(b)
+	if err != nil {
+		return ValueBundle{}, err
+	}
+	b.Values[0].Record.Call = materializedFrame("Directory", "detachedSnapshot_"+digest.FromBytes(identity).Encoded())
 	if _, err := standaloneSnapshot(b); err != nil {
 		return ValueBundle{}, err
 	}

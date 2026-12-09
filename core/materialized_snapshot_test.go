@@ -12,6 +12,7 @@ import (
 	"github.com/containerd/containerd/v2/plugins/content/local"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/dagger/dagger/dagql"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/config"
 	"github.com/dagger/dagger/engine/snapshots/testutil"
 	"github.com/dagger/dagger/internal/buildkit/util/compression"
@@ -117,6 +118,30 @@ func TestStandaloneSnapshotValue(t *testing.T) {
 	_, r, err = dagql.ImportSnapshotValue(ctx, wire, d, blobs, consumer.Manager)
 	require.ErrorContains(t, err, layer.String())
 	require.Nil(t, r)
+}
+
+func TestStandaloneSnapshotDetachedIdentity(t *testing.T) {
+	store := testutil.NewStore(t)
+	blobs, err := local.NewStore(t.TempDir())
+	require.NoError(t, err)
+	export := func(ref bkcache.ImmutableRef) (string, []byte) {
+		t.Helper()
+		bundle, err := dagql.ExportDetachedSnapshotValue(t.Context(), partTestDirectory(ref, "/"), ref, putSnapshotTestBlob(blobs))
+		require.NoError(t, err)
+		wire, err := json.Marshal(bundle)
+		require.NoError(t, err)
+		return bundle.Values[0].Record.Call.SyntheticOp, wire
+	}
+	ref, _ := store.Build(t, nil, "file", "stable")
+	frame, first := export(ref)
+	_, warm := export(ref)
+	require.Equal(t, string(first), string(warm))
+	equal, _ := store.Build(t, nil, "file", "stable")
+	_, fresh := export(equal)
+	require.Equal(t, string(first), string(fresh))
+	different, _ := store.Build(t, nil, "file", "changed")
+	changed, _ := export(different)
+	require.NotEqual(t, frame, changed)
 }
 
 func TestStandaloneSnapshotValueScratch(t *testing.T) {
