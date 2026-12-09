@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/dagger/dagger/dagql"
@@ -170,6 +171,13 @@ func writeBatteryGitPack(ctx context.Context, source *gitutil.GitCLI, sha, root 
 	// tip can have an ancestor that fails strict Git object validation.
 	if _, err := runGitEnv(ctx, scratch, "index-pack", "--verify", "--strict", packs[0]); err != nil {
 		return fmt.Errorf("invalid checkpoint Git pack: %w", err)
+	}
+	// The timestamp of this transport-only file isn't Git history. If it
+	// reflects pack creation time, the tar layer (including all pack bytes)
+	// gets a new digest on every save even when the pack itself is identical.
+	epoch := time.Unix(0, 0)
+	if err := os.Chtimes(packs[0], epoch, epoch); err != nil {
+		return err
 	}
 	return os.Rename(packs[0], filepath.Join(root, "history.pack"))
 }

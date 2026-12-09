@@ -2,18 +2,68 @@ package core
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/engine/snapshots/config"
+	"github.com/dagger/dagger/engine/snapshots/testutil"
+	"github.com/dagger/dagger/internal/buildkit/util/compression"
 	"github.com/dagger/dagger/util/gitutil"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
+
+func TestBatteryGitPackLayerTimestamp(t *testing.T) {
+	ctx := t.Context()
+	f := newPullFixture(t)
+	data := make([]byte, 1<<20)
+	rand.Read(data)
+	sha := f.commit("data", string(data), "payload")
+	store := testutil.NewStore(t)
+	cli := gitutil.NewGitCLI(gitutil.WithDir(f.dir))
+	var pack, layer digest.Digest
+	for i := range 3 {
+		ref, _ := store.BuildWith(t, nil, func(root string) {
+			require.NoError(t, writeBatteryGitPack(ctx, cli, sha, root))
+			name := filepath.Join(root, "history.pack")
+			b, err := os.ReadFile(name)
+			require.NoError(t, err)
+			got := digest.FromBytes(b)
+			if i == 0 {
+				pack = got
+			}
+			require.Equal(t, pack, got)
+			info, err := os.Stat(name)
+			require.NoError(t, err)
+			require.Equal(t, int64(0), info.ModTime().Unix())
+			if i == 2 {
+				// Model the old archive made at another time: identical bytes,
+				// with a different mtime as the only tar-visible difference.
+				require.NoError(t, os.Chtimes(name, time.Unix(1, 0), time.Unix(1, 0)))
+			}
+		})
+		chain, err := ref.ExportChain(ctx, config.RefConfig{Compression: compression.New(compression.Uncompressed).SetForce(true)})
+		require.NoError(t, err)
+		require.Len(t, chain.Layers, 1)
+		d := chain.Layers[0].Descriptor
+		require.NoError(t, chain.Release(ctx))
+		t.Logf("sample=%d pack=%s layer=%s bytes=%d", i, pack, d.Digest, d.Size)
+		if i == 0 {
+			layer = d.Digest
+		} else if i == 1 {
+			require.Equal(t, layer, d.Digest)
+		} else {
+			require.NotEqual(t, layer, d.Digest)
+		}
+	}
+}
 
 func TestBatteryGitPackOffline(t *testing.T) {
 	ctx := t.Context()
