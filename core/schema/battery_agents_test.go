@@ -56,6 +56,12 @@ func TestAutomaticAgentCheckpoint(t *testing.T) {
 		require.True(t, on)
 	}
 	ctx, srv, q, src := session("fresh", tid)
+	var oldClientStarted dagql.Boolean
+	require.NoError(t, srv.Select(ctx, srv.Root(), &oldClientStarted, dagql.Selector{Field: "__agentCheckpointStart"}))
+	require.False(t, bool(oldClientStarted), "old clients do not report their save boundaries")
+	noWriter, err := core.FlushAgentCheckpoint(ctx, q)
+	require.NoError(t, err)
+	require.Empty(t, noWriter)
 	// Saving outlives Start's resolver lease. It must both mask the released
 	// lazy scope and acquire/release an independent scope on every capture.
 	var acquired, released atomic.Int32
@@ -133,7 +139,7 @@ func TestAutomaticAgentCheckpoint(t *testing.T) {
 // duplicate the projection codec.
 func testBatteryRegistry[R any, E comparable](t *testing.T,
 	capture func(context.Context, func(string, dagql.AnyObjectResult) (E, error)) (*R, error),
-	restore func(context.Context, *R, func(context.Context, E) (dagql.ObjectResult[*core.LLM], error)) error,
+	restore func(context.Context, *R, func(context.Context, E) (dagql.ObjectResult[*core.LLM], error), func(context.Context, E) (dagql.ObjectResult[*core.Workspace], error)) error,
 ) {
 	makeCache := func() *dagql.Cache {
 		cache, err := dagql.NewCache(t.Context(), "", nil, nil)
@@ -142,7 +148,19 @@ func testBatteryRegistry[R any, E comparable](t *testing.T,
 		return cache
 	}
 	srcCtx, src, ars := agentIdentitySession(t, makeCache(), "battery-source")
-	chief, err := spawnIdentityAgent(srcCtx, src, agentIdentityLLM(t, srcCtx, src), dagql.NamedInput{Name: "name", Value: dagql.Opt(dagql.String("chief"))})
+	workspace := func(ctx context.Context, srv *dagql.Server) dagql.ObjectResult[*core.Workspace] {
+		dagql.Fields[*core.Query]{dagql.Func("__testWorkspace", func(context.Context, *core.Query, struct{}) (*core.Workspace, error) {
+			return &core.Workspace{Cwd: "."}, nil
+		})}.Install(srv)
+		var ws dagql.ObjectResult[*core.Workspace]
+		require.NoError(t, srv.Select(ctx, srv.Root(), &ws, dagql.Selector{Field: "__testWorkspace"}))
+		return ws
+	}
+	wsID, err := workspace(srcCtx, src).ID()
+	require.NoError(t, err)
+	var bound dagql.ObjectResult[*core.LLM]
+	require.NoError(t, src.Select(srcCtx, agentIdentityLLM(t, srcCtx, src), &bound, dagql.Selector{Field: "withWorkspace", Args: []dagql.NamedInput{{Name: "workspace", Value: dagql.NewID[*core.Workspace](wsID)}}}))
+	chief, err := spawnIdentityAgent(srcCtx, src, bound, dagql.NamedInput{Name: "name", Value: dagql.Opt(dagql.String("chief"))})
 	require.NoError(t, err)
 	worker, err := spawnIdentityAgent(core.AgentToContext(srcCtx, chief), src, agentIdentityLLM(t, srcCtx, src), dagql.NamedInput{Name: "name", Value: dagql.Opt(dagql.String("worker"))})
 	require.NoError(t, err)
@@ -167,7 +185,14 @@ func testBatteryRegistry[R any, E comparable](t *testing.T,
 	}
 	owners := map[E]string{}
 	put := func(h string, value dagql.AnyObjectResult) (E, error) {
-		require.Equal(t, h, value.(dagql.ObjectResult[*core.LLM]).Self().OwnerAgentHandle)
+		switch v := value.(type) {
+		case dagql.ObjectResult[*core.LLM]:
+			require.Equal(t, h, v.Self().OwnerAgentHandle)
+		case dagql.ObjectResult[*core.Workspace]:
+			require.Equal(t, chief.Self().Handle+":baseline", h)
+		default:
+			t.Fatalf("unexpected projection %T", v)
+		}
 		for edge, owner := range owners {
 			if h == owner {
 				return edge, nil
@@ -184,6 +209,11 @@ func testBatteryRegistry[R any, E comparable](t *testing.T,
 	dstCtx, dst, dstArs := agentIdentitySession(t, destCache, "battery-dest")
 	// No partially restored peers, even when get needs a cyclic reference or
 	// aborts on the second member. A retry in the same empty registry is OK.
+	newWorkspace := workspace(dstCtx, dst)
+	openWorkspace := func(_ context.Context, edge E) (dagql.ObjectResult[*core.Workspace], error) {
+		require.Equal(t, chief.Self().Handle+":baseline", owners[edge])
+		return newWorkspace, nil
+	}
 	var n int
 	var peerID, abortedID *call.ID
 	var peerRecipe *call.ID
@@ -210,12 +240,12 @@ func testBatteryRegistry[R any, E comparable](t *testing.T,
 			return dagql.ObjectResult[*core.LLM]{}, broken
 		}
 		return open(ctx, edge)
-	})
+	}, openWorkspace)
 	require.ErrorIs(t, err, broken)
 	abortedID = peerID
 	_, err = dst.Load(dstCtx, abortedID)
 	require.Error(t, err, "a failed stage must not leave an agent authority")
-	require.NoError(t, restore(dstCtx, cut, open))
+	require.NoError(t, restore(dstCtx, cut, open, openWorkspace))
 	_, err = dst.Load(dstCtx, abortedID)
 	require.Error(t, err, "a successful retry must not revive the aborted grant")
 	for _, id := range []*call.ID{peerRecipe, peerID} {
@@ -230,7 +260,7 @@ func testBatteryRegistry[R any, E comparable](t *testing.T,
 	resource := dagql.SessionResourceHandle("agent-reference:" + inc + ":" + worker.Self().Handle)
 	_, err = destCache.ResolveSessionResource(dstCtx, "battery-dest", "battery-dest", resource)
 	require.NoError(t, err)
-	require.ErrorContains(t, restore(dstCtx, cut, open), "empty open registry")
+	require.ErrorContains(t, restore(dstCtx, cut, open, openWorkspace), "empty open registry")
 	restored, err := core.AgentReference(dstCtx, worker.Self().Handle)
 	require.NoError(t, err)
 	runtime, err := dstArs.Require(dstCtx, restored)

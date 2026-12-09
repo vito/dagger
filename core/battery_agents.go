@@ -350,8 +350,8 @@ func BatteryAgentID(ctx context.Context, handle string) (*call.ID, error) {
 // in one publication. No Notify, Send, Resume, spawn or composition is replayed.
 // get is a synchronous private decoder; it must not publish partial values or
 // leave work using staged bindings running on return, including on error.
-func RestoreBatteryAgents(ctx context.Context, r *batteryRoster, get func(context.Context, snapshotEdge) (dagql.ObjectResult[*LLM], error)) error {
-	return restoreBatteryAgents(ctx, r, checkpointBase{}, get, nil)
+func RestoreBatteryAgents(ctx context.Context, r *batteryRoster, get func(context.Context, snapshotEdge) (dagql.ObjectResult[*LLM], error), getWorkspace func(context.Context, snapshotEdge) (dagql.ObjectResult[*Workspace], error)) error {
+	return restoreBatteryAgents(ctx, r, checkpointBase{}, get, getWorkspace)
 }
 
 func restoreBatteryAgents(ctx context.Context, r *batteryRoster, base checkpointBase, get func(context.Context, snapshotEdge) (dagql.ObjectResult[*LLM], error), getWorkspace func(context.Context, snapshotEdge) (dagql.ObjectResult[*Workspace], error)) error {
