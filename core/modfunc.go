@@ -478,6 +478,10 @@ func (ud *UserDefault) CallInput(ctx context.Context) (*FunctionCallArgValue, er
 }
 
 func (ud *UserDefault) Value(ctx context.Context) (any, error) {
+	return ud.value(ctx, nil)
+}
+
+func (ud *UserDefault) value(ctx context.Context, proof *string) (any, error) {
 	if !ud.IsObject() && !ud.IsList() {
 		return ud.UserDefaultPrimitive.Value()
 	}
@@ -532,6 +536,9 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 		if err != nil {
 			return nil, ud.errorf(err, "get object ID")
 		}
+		if proof != nil {
+			*proof = ud.configuredSecretProof(mainCtx, srv, addr.Self(), result)
+		}
 		return id.Unwrap(), nil
 	}
 
@@ -563,10 +570,14 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 }
 
 func (ud *UserDefault) DagqlID(ctx context.Context) (dagql.Input, error) {
+	return ud.dagqlID(ctx, nil)
+}
+
+func (ud *UserDefault) dagqlID(ctx context.Context, proof *string) (dagql.Input, error) {
 	if !ud.IsObject() && !ud.IsList() {
 		return nil, ud.errorf(nil, "DagqlID(): primitive type has no ID")
 	}
-	value, err := ud.Value(ctx)
+	value, err := ud.value(ctx, proof)
 	if err != nil {
 		return nil, ud.errorf(err, "DagqlInput(): decode value")
 	}
@@ -810,16 +821,15 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		userDefaultVals := make([]*userDefaultArgInput, len(userDefaults))
 		for i, userDefault := range userDefaults {
 			eg.Go(func() error {
-				input, err := userDefault.DagqlID(ctx)
-				if err != nil {
-					return err
-				}
 				arg := userDefault.Arg
 				var proof string
-				if fn.metadata.Name == "" && arg.TypeDef.Self().ToType().Name() == "Secret" {
-					if stamp, addr, ok := installedSecretSlot(ctx, fn.mod, arg.Name); ok && addr == userDefault.UserInput {
-						proof = stamp.String()
-					}
+				var capture *string
+				if fn.metadata.Name == "" && arg.TypeDef.Self().Kind == TypeDefKindObject && arg.TypeDef.Self().ToType().Name() == "Secret" {
+					capture = &proof
+				}
+				input, err := userDefault.dagqlID(ctx, capture)
+				if err != nil {
+					return err
 				}
 				userDefaultVals[i] = &userDefaultArgInput{
 					credentialProof: proof,

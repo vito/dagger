@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"errors"
 	"strings"
 	"testing"
 
@@ -18,9 +17,6 @@ type credentialOwnerServer struct {
 	ws     *Workspace
 }
 
-func (s *credentialOwnerServer) DefaultDeps(context.Context) (*SchemaBuilder, error) {
-	return s.served, nil
-}
 func (s *credentialOwnerServer) CurrentWorkspace(context.Context) (*Workspace, error) {
 	return s.ws, nil
 }
@@ -30,49 +26,46 @@ func (s *credentialOwnerServer) CurrentServedDeps(context.Context) (*SchemaBuild
 func (s *credentialOwnerServer) NonModuleParentClientMetadata(ctx context.Context) (*engine.ClientMetadata, error) {
 	return engine.ClientMetadataFromContext(ctx)
 }
-func (s *credentialOwnerServer) WithHostlessClient(ctx context.Context, f func(context.Context) error) error {
-	md, err := engine.ClientMetadataFromContext(ctx)
-	if err != nil {
-		return err
-	}
-	return f(engine.ContextWithClientMetadata(ctx, &engine.ClientMetadata{SessionID: md.SessionID, ClientID: "hostless"}))
-}
 
-// Exercise the constructor's real dynamic-input path. The address and secret
-// fields stand in for the provider, and assert which client each route uses.
+// Exercise call construction with an inert provider. Stamping never reads
+// plaintext, changes the SDK argument, or completes a second provider call.
 func TestConfiguredConstructorSecret(t *testing.T) {
 	f := newModuleOwnershipTest(t)
 	owner := &credentialOwnerServer{argTypeServerBase: f.root.Server, ws: &Workspace{userConfigKey: "example.org/project"}}
 	f.root.Server = owner
-	for _, class := range []dagql.ObjectType{dagql.NewClass[*Directory](f.dag), dagql.NewClass[*Secret](f.dag), dagql.NewClass[*Address](f.dag), dagql.NewClass[*Agent](f.dag)} {
+	for _, class := range []dagql.ObjectType{dagql.NewClass[*Directory](f.dag), dagql.NewClass[*Secret](f.dag), dagql.NewClass[*Address](f.dag)} {
 		f.dag.InstallObject(class)
 	}
 	dagql.Fields[*Query]{dagql.Func("address", func(_ context.Context, _ *Query, a struct{ Value string }) (*Address, error) {
 		return &Address{Value: a.Value}, nil
 	})}.Install(f.dag)
 	sourceReads := 0
-	dagql.Fields[*Address]{dagql.Func("secret", func(ctx context.Context, a *Address, _ struct{}) (*Secret, error) {
-		sourceReads++
-		require.Equal(t, "env://A", a.Value)
-		require.False(t, IsRestoredBindingLoad(ctx))
-		return &Secret{Handle: "fixture"}, nil
-	})}.Install(f.dag)
-	allowed := true
-	attempts := 0
 	dagql.Fields[*Query]{dagql.Func("secret", func(ctx context.Context, _ *Query, a struct{ URI string }) (*Secret, error) {
-		attempts++
+		sourceReads++
 		md, err := engine.ClientMetadataFromContext(ctx)
 		require.NoError(t, err)
-		require.Equal(t, "hostless", md.ClientID)
-		require.True(t, IsRestoredBindingLoad(ctx))
-		require.Equal(t, "env://B", a.URI)
-		if !allowed {
-			return nil, errors.New("approval denied")
-		}
-		require.NoError(t, f.cache.BindSessionResource(ctx, md.SessionID, md.ClientID, "approved-B", &Secret{PlaintextHeld: true, URIVal: a.URI, PlaintextVal: []byte("fixture B")}))
-		return &Secret{Handle: "approved-B"}, nil
-	}).WithInput(dagql.PerCallInput)}.Install(f.dag)
+		require.NoError(t, f.cache.BindSessionResource(ctx, md.SessionID, md.ClientID, "fixture", &Secret{SourceClientID: md.ClientID, URIVal: a.URI}))
+		return &Secret{Handle: "fixture"}, nil
+	})}.Install(f.dag)
+	dagql.Fields[*Address]{dagql.NodeFunc("secret", func(ctx context.Context, a dagql.ObjectResult[*Address], _ struct{}) (s dagql.ObjectResult[*Secret], err error) {
+		err = f.dag.Select(ctx, f.dag.Root(), &s, dagql.Selector{Field: "secret", Args: []dagql.NamedInput{{Name: "uri", Value: dagql.String(a.Self().Value)}}})
+		return
+	})}.Install(f.dag)
 	ctx := dagql.ContextWithServer(f.session("A"), f.dag)
+	withScope := func(ctx context.Context, id string) context.Context {
+		var newLease func(engine.ClientLeaseKind, string) (*engine.ClientLifecycleLease, error)
+		newLease = func(kind engine.ClientLeaseKind, owner string) (*engine.ClientLifecycleLease, error) {
+			return engine.NewClientLifecycleLease(kind, owner, nil, newLease), nil
+		}
+		lease, _ := newLease(engine.ClientLeaseRequest, "test")
+		t.Cleanup(lease.Release)
+		scope, err := engine.NewClientScope(&engine.ClientMetadata{ClientID: id, SessionID: "A"}, lease)
+		require.NoError(t, err)
+		ctx, err = engine.ContextWithClientScope(ctx, scope)
+		require.NoError(t, err)
+		return ctx
+	}
+	ctx = withScope(ctx, "A")
 	module := f.module(ctx, "Fixture", moduleOwnershipModuleOpts{explicitConstructor: true})
 	m := module.Self()
 	src := m.GetSource()
@@ -92,48 +85,30 @@ func TestConfiguredConstructorSecret(t *testing.T) {
 	owner.served = NewSchemaBuilder(f.root, []Mod{NewUserMod(module)}).ClientOwned()
 	owner.served.lazilyLoadedServer = f.dag
 	fn := &ModuleFunction{mod: module, metadata: ctor, objDef: obj}
-	req := &dagql.CallRequest{ResultCall: &dagql.ResultCall{}}
-	args := map[string]dagql.Input{}
-	require.NoError(t, fn.DynamicInputsForCall(ctx, nil, args, "", req))
-	require.Equal(t, 1, sourceReads)
-	var proof digest.Digest
-	for _, a := range req.ImplicitInputs {
-		if a.Name == configuredSecretInput+"token" {
-			proof = digest.Digest(a.Value.StringValue)
+	call := func(ctx context.Context, args map[string]dagql.Input, explicit []*dagql.ResultCallArg) ([]*dagql.ResultCallArg, digest.Digest) {
+		req := &dagql.CallRequest{ResultCall: &dagql.ResultCall{Args: explicit}}
+		require.NoError(t, fn.DynamicInputsForCall(ctx, nil, args, "", req))
+		for _, a := range req.ImplicitInputs {
+			if a.Name == configuredSecretInput+"token" {
+				return req.Args, digest.Digest(a.Value.StringValue)
+			}
 		}
+		return req.Args, ""
 	}
+	args := map[string]dagql.Input{}
+	provided, proof := call(ctx, args, nil)
 	require.NoError(t, proof.Validate())
-	require.NotNil(t, args["token"])
-	explicit := &dagql.CallRequest{ResultCall: &dagql.ResultCall{Args: req.Args}}
-	require.NoError(t, fn.DynamicInputsForCall(ctx, nil, args, "", explicit))
 	require.Equal(t, 1, sourceReads)
-	for _, a := range explicit.ImplicitInputs {
-		require.NotEqual(t, configuredSecretInput+"token", a.Name)
-	}
-
-	ctx = AgentToContext(dagql.ContextWithServer(f.session("B"), f.dag), newTypeDefDetachedResult(t, f.dag, "caller-agent", &Agent{Handle: "fixture-agent"}))
-	// Runtime selection supplies the destination installation. Only the
-	// stamp crosses the boundary in this experiment, never A's locator.
-	m.WorkspaceConfig = map[string]any{"token": "env://B"}
-	got, err := resolveRestoredConstructorSecret(ctx, module, "token", proof)
-	require.NoError(t, err)
-	require.Equal(t, dagql.SessionResourceHandle("approved-B"), got.Self().Handle)
-	val, err := got.Self().Plaintext(ctx)
-	require.NoError(t, err)
-	require.Equal(t, []byte("fixture B"), val)
-	allowed = false
-	_, err = resolveRestoredConstructorSecret(ctx, module, "token", proof)
-	require.ErrorContains(t, err, "approval denied")
-	owner.ws.userConfigKey = "example.org/unrelated"
-	_, err = resolveRestoredConstructorSecret(ctx, module, "token", proof)
-	require.ErrorContains(t, err, "no matching")
-	owner.ws.userConfigKey = "example.org/project"
-	src.Git.CloneRef = "https://example.org/other"
-	_, err = resolveRestoredConstructorSecret(ctx, module, "token", proof)
-	require.ErrorContains(t, err, "no matching")
-	src.Git.CloneRef = "https://example.org/module"
-	delete(m.WorkspaceConfig, "token")
-	_, err = resolveRestoredConstructorSecret(ctx, module, "token", proof)
-	require.ErrorContains(t, err, "no matching")
-	require.Equal(t, 2, attempts, "no provider calls on missing/wrong installation")
+	_, stamp := call(ctx, args, provided)
+	require.Empty(t, stamp)
+	require.Equal(t, 1, sourceReads)
+	routed := withScope(ctx, "unrelated")
+	_, stamp = call(routed, map[string]dagql.Input{}, nil)
+	require.Empty(t, stamp)
+	// An effective schema with module provenance cannot attest to the builtin.
+	shadow := newCoreDagqlServerForTest(t, f.root)
+	field := dagql.Func("secret", func(context.Context, *Query, struct{}) (dagql.String, error) { return "", nil })
+	field.Spec.Module = &dagql.ResultCallModule{Name: "main"}
+	dagql.Fields[*Query]{field}.Install(shadow)
+	require.False(t, coreField(shadow, "Query", "secret"))
 }
