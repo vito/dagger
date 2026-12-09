@@ -9,6 +9,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -43,14 +44,23 @@ func meteredWorkspaceRegistry(ctx context.Context, t *testctx.T, c *dagger.Clien
 	return meter
 }
 
-func workspaceRegistryUploadBytes(ctx context.Context, t *testctx.T, c *dagger.Client, svc *core.Service) int64 {
-	t.Helper()
-	out, err := core.NewQuery(c).Container().From(alpineImage).WithServiceBinding("meter", svc).
-		WithEnvVariable("SAMPLE_ID", rand.Text()).WithExec([]string{"wget", "-qO-", "http://meter:5000/_upload_bytes"}).Stdout(ctx)
-	require.NoError(t, err)
-	n, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
-	require.NoError(t, err)
-	return n
+func workspaceRegistrySampler(ctx context.Context, t *testctx.T, c *dagger.Client, svc *core.Service) func() int64 {
+	var generation string
+	return func() int64 {
+		t.Helper()
+		out, err := core.NewQuery(c).Container().From(alpineImage).WithServiceBinding("meter", svc).
+			WithEnvVariable("SAMPLE_ID", rand.Text()).WithExec([]string{"wget", "-Y", "off", "-qO-", "http://meter:5000/_upload_bytes"}).Stdout(ctx)
+		require.NoError(t, err)
+		id, count, ok := strings.Cut(strings.TrimSpace(out), " ")
+		require.True(t, ok)
+		if generation == "" {
+			generation = id
+		}
+		require.Equal(t, generation, id, "upload counter restarted")
+		n, err := strconv.ParseInt(count, 10, 64)
+		require.NoError(t, err)
+		return n
+	}
 }
 
 type uploadMeter struct{ bytes atomic.Int64 }
@@ -70,14 +80,27 @@ func TestWorkspaceOCIMeterSidecar(t *testing.T) {
 		t.Skip("isolated registry meter sidecar only")
 	}
 	var total uploadMeter
+	var failed atomic.Bool
+	generation := rand.Text()
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: "backend:5000"})
 	proxy.Transport = &http.Transport{Proxy: nil}
+	proxy.ErrorHandler = func(w http.ResponseWriter, _ *http.Request, err error) {
+		failed.Store(true) // A failed forward may have read only part of the body.
+		http.Error(w, err.Error(), http.StatusBadGateway)
+	}
 	server := http.Server{Addr: ":5000", ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/_upload_bytes" {
-			fmt.Fprint(w, total.bytes.Load())
+			if failed.Load() {
+				http.Error(w, "incomplete registry measurement", http.StatusServiceUnavailable)
+				return
+			}
+			fmt.Fprint(w, generation, " ", total.bytes.Load())
 			return
 		}
-		if r.Body != nil && strings.Contains(r.URL.Path, "/blobs/uploads/") {
+		p := path.Clean(r.URL.Path)
+		start := r.Method == http.MethodPost && strings.HasSuffix(p, "/blobs/uploads")
+		chunk := (r.Method == http.MethodPatch || r.Method == http.MethodPut) && strings.HasSuffix(path.Dir(p), "/blobs/uploads")
+		if r.Body != nil && (start || chunk) {
 			r.Body = meteredUpload{io.TeeReader(r.Body, &total), r.Body}
 		}
 		proxy.ServeHTTP(w, r)

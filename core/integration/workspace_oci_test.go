@@ -62,7 +62,7 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "base.bin"), baseBytes, 0644))
 
 	open := func() *core.Query { return core.NewQuery(isolatedWorkspaceClient(ctx, t, ep, checkout, nil)) }
-	uploaded := func() int64 { return workspaceRegistryUploadBytes(ctx, t, outer, registry) }
+	uploaded := workspaceRegistrySampler(ctx, t, outer, registry)
 	q := open()
 	initial := uploaded()
 	seed := q.CurrentWorkspace().Directory("/selected") // no Git filters
