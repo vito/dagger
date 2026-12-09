@@ -88,6 +88,17 @@ func TestWorkspaceOCIMeterSidecar(t *testing.T) {
 		failed.Store(true) // A failed forward may have read only part of the body.
 		http.Error(w, err.Error(), http.StatusBadGateway)
 	}
+	isUpload := func(r *http.Request) bool {
+		p := path.Clean(r.URL.Path)
+		return r.Method == http.MethodPost && strings.HasSuffix(p, "/blobs/uploads") ||
+			(r.Method == http.MethodPatch || r.Method == http.MethodPut) && strings.HasSuffix(path.Dir(p), "/blobs/uploads")
+	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		if isUpload(resp.Request) && resp.StatusCode/100 != 2 {
+			failed.Store(true) // Early rejection can leave request bytes unread.
+		}
+		return nil
+	}
 	server := http.Server{Addr: ":5000", ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/_upload_bytes" {
 			if failed.Load() {
@@ -97,10 +108,7 @@ func TestWorkspaceOCIMeterSidecar(t *testing.T) {
 			fmt.Fprint(w, generation, " ", total.bytes.Load())
 			return
 		}
-		p := path.Clean(r.URL.Path)
-		start := r.Method == http.MethodPost && strings.HasSuffix(p, "/blobs/uploads")
-		chunk := (r.Method == http.MethodPatch || r.Method == http.MethodPut) && strings.HasSuffix(path.Dir(p), "/blobs/uploads")
-		if r.Body != nil && (start || chunk) {
+		if r.Body != nil && isUpload(r) {
 			r.Body = meteredUpload{io.TeeReader(r.Body, &total), r.Body}
 		}
 		proxy.ServeHTTP(w, r)
