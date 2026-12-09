@@ -128,6 +128,7 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 		}
 	}
 	files := batteryFilesystemVerifier{blobs, map[digest.Digest]int{}, map[digest.Digest]int64{}}
+	tars := filesystemTarSizes{}
 	images := make(map[digest.Digest]struct {
 		size   int64
 		layers int
@@ -138,7 +139,7 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 		}
 		v, ok := images[d.Digest]
 		if !ok {
-			img, err := verifyFilesystemImage(ctx, blobs, d)
+			img, err := tars.verifyFilesystemImage(ctx, blobs, d)
 			if err != nil {
 				return err
 			}

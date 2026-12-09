@@ -35,6 +35,8 @@ func TestBatteryFilesystemImage(t *testing.T) {
 			require.NoError(t, err)
 		}
 		require.NoError(t, tw.Close())
+		// Common tar writers pad their final record with zero blocks.
+		b.Write(make([]byte, 512))
 		n := int64(b.Len())
 		d, err := store.PutBlob(ctx, &b)
 		require.NoError(t, err)
@@ -64,7 +66,7 @@ func TestBatteryFilesystemImage(t *testing.T) {
 		if err := decodeSnapshotJSON(b, &d); err != nil {
 			return err
 		}
-		_, err := verifyFilesystemImage(ctx, blobs, d)
+		_, err := (filesystemTarSizes{}).verifyFilesystemImage(ctx, blobs, d)
 		return err
 	})
 	manifest, err := json.Marshal(desc)
@@ -116,6 +118,39 @@ func TestBatteryFilesystemImage(t *testing.T) {
 	_, _, err = r.readFilesystemImage(ctx, desc, 1)
 	require.ErrorIs(t, err, agentcheckpoint.ErrCorrupt)
 
+	t.Run("shared base", func(t *testing.T) {
+		clean, err := w.writeFilesystemImage(ctx, []oci.Descriptor{base}, plat)
+		require.NoError(t, err)
+		reads := countedBatteryReads{store, map[digest.Digest]int{}}
+		tars := filesystemTarSizes{}
+		_, err = tars.verifyFilesystemImage(ctx, reads, clean)
+		require.NoError(t, err)
+		_, err = tars.verifyFilesystemImage(ctx, reads, desc)
+		require.NoError(t, err)
+		require.Equal(t, 1, reads.count[base.Digest])
+		bad := m
+		bad.Layers = slices.Clone(m.Layers)
+		bad.Layers[0].Size += 512
+		d, err := w.putFilesystemMetadata(ctx, oci.MediaTypeImageManifest, bad)
+		require.NoError(t, err)
+		_, err = tars.verifyFilesystemImage(ctx, reads, d)
+		require.ErrorContains(t, err, "size mismatch")
+	})
+	t.Run("padding", func(t *testing.T) {
+		b, err := readBatteryBlob(ctx, store, base.Digest)
+		require.NoError(t, err)
+		b[len(b)-1] = 1
+		d := base
+		d.Digest, err = store.PutBlob(ctx, bytes.NewReader(b))
+		require.NoError(t, err)
+		require.ErrorContains(t, verifyFilesystemTar(ctx, store, d), "trailing bytes")
+	})
+	t.Run("unrepresentable platform", func(t *testing.T) {
+		p := plat
+		p.OSFeatures = []string{}
+		_, err := w.writeFilesystemImage(ctx, []oci.Descriptor{base}, p)
+		require.ErrorContains(t, err, "not representable")
+	})
 	for _, tc := range []struct {
 		name   string
 		change func(*oci.Manifest, *oci.Image)
@@ -138,7 +173,7 @@ func TestBatteryFilesystemImage(t *testing.T) {
 			require.NoError(t, err)
 			bad, err := w.putFilesystemMetadata(ctx, oci.MediaTypeImageManifest, badM)
 			require.NoError(t, err)
-			_, err = verifyFilesystemImage(ctx, store, bad)
+			_, err = (filesystemTarSizes{}).verifyFilesystemImage(ctx, store, bad)
 			require.Error(t, err)
 		})
 	}

@@ -26,6 +26,11 @@ func (w *BatteryWriter) writeFilesystemImage(ctx context.Context, layers []oci.D
 	if len(layers) < 1 || len(layers) > 2 || platform.OS == "" || platform.Architecture == "" {
 		return zero, errors.New("battery: invalid filesystem image layers or platform")
 	}
+	// OCI omitempty would collapse a present empty list to nil, changing
+	// the engine's platform identity after a round trip.
+	if platform.OSFeatures != nil && len(platform.OSFeatures) == 0 {
+		return zero, errors.New("battery: platform not representable in filesystem image")
+	}
 	m := oci.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: oci.MediaTypeImageManifest, Layers: layers}
 	cfg := oci.Image{Platform: platform.Spec(), RootFS: oci.RootFS{Type: "layers"}}
 	for _, d := range layers {
@@ -99,7 +104,16 @@ type checkedFilesystemImage struct {
 	chain    bkcache.ExportChain
 }
 
+// Shared only within a single revision preflight. Many workspaces can
+// legitimately share a large base tar while disagreeing on the delta.
+// A hit never exempts the descriptor or diffID in this manifest from checks.
+type filesystemTarSizes map[digest.Digest]int64
+
 func verifyFilesystemImage(ctx context.Context, blobs agentcheckpoint.BlobReader, desc oci.Descriptor) (*checkedFilesystemImage, error) {
+	return (filesystemTarSizes{}).verifyFilesystemImage(ctx, blobs, desc)
+}
+
+func (verified filesystemTarSizes) verifyFilesystemImage(ctx context.Context, blobs agentcheckpoint.BlobReader, desc oci.Descriptor) (*checkedFilesystemImage, error) {
 	var m oci.Manifest
 	if err := readFilesystemMetadata(ctx, blobs, desc, oci.MediaTypeImageManifest, &m); err != nil {
 		return nil, err
@@ -125,8 +139,15 @@ func verifyFilesystemImage(ctx context.Context, blobs agentcheckpoint.BlobReader
 		if d.Digest != cfg.RootFS.DiffIDs[i] {
 			return nil, errors.New("battery: filesystem layer diffID mismatch")
 		}
-		if err := verifyFilesystemTar(ctx, blobs, d); err != nil {
-			return nil, err
+		if n, ok := verified[d.Digest]; ok {
+			if d.Size != n {
+				return nil, errors.New("battery: reused filesystem layer size mismatch")
+			}
+		} else {
+			if err := verifyFilesystemTar(ctx, blobs, d); err != nil {
+				return nil, err
+			}
+			verified[d.Digest] = d.Size
 		}
 		provider.sizes[d.Digest] = d.Size
 		d.Annotations = map[string]string{labels.LabelUncompressed: d.Digest.String()}
@@ -162,11 +183,24 @@ func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, 
 		}
 		_, err := t.Next()
 		if err == io.EOF {
-			pos, err := s.Seek(0, io.SeekCurrent)
-			if err != nil || pos != d.Size {
-				return errors.New("battery: trailing bytes in filesystem layer")
+			// tar may pad its last record after the end-of-archive marker.
+			// Permit zero padding, not a second payload after the archive.
+			var buf [8192]byte
+			for {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				n, err := s.Read(buf[:])
+				if len(bytes.Trim(buf[:n], "\x00")) != 0 {
+					return errors.New("battery: trailing bytes in filesystem layer")
+				}
+				if err == io.EOF {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
 			}
-			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("battery: invalid OCI filesystem tar: %w", err)
