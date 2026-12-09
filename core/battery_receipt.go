@@ -9,6 +9,7 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/agentcheckpoint"
 	"github.com/opencontainers/go-digest"
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // OpenBatteryStore installs the same checkpoint-format verifier at the local
@@ -127,7 +128,36 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 		}
 	}
 	files := batteryFilesystemVerifier{blobs, map[digest.Digest]int{}, map[digest.Digest]int64{}}
+	images := make(map[digest.Digest]struct {
+		size   int64
+		layers int
+	})
+	visitImage := func(d oci.Descriptor, wantLayers int) error {
+		if err := checkFilesystemDescriptor(d, oci.MediaTypeImageManifest); err != nil {
+			return err
+		}
+		v, ok := images[d.Digest]
+		if !ok {
+			img, err := verifyFilesystemImage(ctx, blobs, d)
+			if err != nil {
+				return err
+			}
+			v.size, v.layers = d.Size, len(img.chain.Layers)
+			images[d.Digest] = v
+		}
+		if v.size != d.Size || v.layers != wantLayers {
+			return errors.New("battery: filesystem image does not match workspace")
+		}
+		return nil
+	}
 	for _, p := range states[1:] {
+		if src, ok := p.(interface {
+			snapshotImages(func(oci.Descriptor, int) error) error
+		}); ok {
+			if err := src.snapshotImages(visitImage); err != nil {
+				return err
+			}
+		}
 		if fs, ok := p.(*batteryFilesystem); ok {
 			if err := files.verify(ctx, fs); err != nil {
 				return err

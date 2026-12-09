@@ -1,0 +1,195 @@
+package core
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"reflect"
+
+	"github.com/containerd/containerd/v2/pkg/labels"
+	"github.com/dagger/dagger/engine/agentcheckpoint"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/opencontainers/go-digest"
+	"github.com/opencontainers/image-spec/specs-go"
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
+)
+
+// The workspace projector writes the selected parentless base and (only if
+// pending) its authorized change tar. Never infer these inputs by exporting a
+// workspace producer's history. The store verifies every operand at Commit.
+func (w *BatteryWriter) writeFilesystemImage(ctx context.Context, layers []oci.Descriptor, platform Platform) (oci.Descriptor, error) {
+	var zero oci.Descriptor
+	if len(layers) < 1 || len(layers) > 2 || platform.OS == "" || platform.Architecture == "" {
+		return zero, errors.New("battery: invalid filesystem image layers or platform")
+	}
+	m := oci.Manifest{Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: oci.MediaTypeImageManifest, Layers: layers}
+	cfg := oci.Image{Platform: platform.Spec(), RootFS: oci.RootFS{Type: "layers"}}
+	for _, d := range layers {
+		if err := checkFilesystemDescriptor(d, oci.MediaTypeImageLayer); err != nil {
+			return zero, err
+		}
+		w.required[d.Digest] = true
+		cfg.RootFS.DiffIDs = append(cfg.RootFS.DiffIDs, d.Digest)
+	}
+	var err error
+	m.Config, err = w.putFilesystemMetadata(ctx, oci.MediaTypeImageConfig, cfg)
+	if err != nil {
+		return zero, err
+	}
+	return w.putFilesystemMetadata(ctx, oci.MediaTypeImageManifest, m)
+}
+
+func (w *BatteryWriter) putFilesystemMetadata(ctx context.Context, mediaType string, value any) (oci.Descriptor, error) {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return oci.Descriptor{}, err
+	}
+	if len(b) > maxBatteryGraphBytes {
+		return oci.Descriptor{}, errors.New("battery: oversized filesystem image metadata")
+	}
+	d, err := w.store.PutBlob(ctx, bytes.NewReader(b))
+	if err != nil {
+		return oci.Descriptor{}, err
+	}
+	w.required[d] = true
+	return oci.Descriptor{MediaType: mediaType, Size: int64(len(b)), Digest: d}, nil
+}
+
+func checkFilesystemDescriptor(d oci.Descriptor, mediaType string) error {
+	plain := oci.Descriptor{MediaType: mediaType, Size: d.Size, Digest: d.Digest}
+	if !reflect.DeepEqual(d, plain) || d.Size <= 0 || d.Digest.Validate() != nil || d.Digest.Algorithm() != digest.SHA256 {
+		return fmt.Errorf("battery: invalid descriptor for %s", mediaType)
+	}
+	return nil
+}
+
+// This is a closed profile for internally authored OCI images, not a general
+// image pull. Require our own canonical JSON so no unmodeled or duplicate
+// key can carry alternative operands or executable configuration.
+func readFilesystemMetadata(ctx context.Context, blobs agentcheckpoint.BlobReader, d oci.Descriptor, mediaType string, out any) error {
+	if err := checkFilesystemDescriptor(d, mediaType); err != nil {
+		return err
+	}
+	if d.Size > maxBatteryGraphBytes {
+		return errors.New("battery: oversized filesystem image metadata")
+	}
+	b, err := readBatteryBlob(ctx, blobs, d.Digest)
+	if err != nil {
+		return err
+	}
+	if int64(len(b)) != d.Size {
+		return errors.New("battery: filesystem image metadata size mismatch")
+	}
+	if err := decodeSnapshotJSON(b, out); err != nil {
+		return err
+	}
+	canonical, err := json.Marshal(out)
+	if err != nil || !bytes.Equal(canonical, b) {
+		return errors.New("battery: noncanonical filesystem image metadata")
+	}
+	return nil
+}
+
+type checkedFilesystemImage struct {
+	platform Platform
+	chain    bkcache.ExportChain
+}
+
+func verifyFilesystemImage(ctx context.Context, blobs agentcheckpoint.BlobReader, desc oci.Descriptor) (*checkedFilesystemImage, error) {
+	var m oci.Manifest
+	if err := readFilesystemMetadata(ctx, blobs, desc, oci.MediaTypeImageManifest, &m); err != nil {
+		return nil, err
+	}
+	if m.SchemaVersion != 2 || m.MediaType != oci.MediaTypeImageManifest || m.Subject != nil || m.ArtifactType != "" || m.Annotations != nil || len(m.Layers) < 1 || len(m.Layers) > 2 {
+		return nil, errors.New("battery: invalid filesystem image manifest")
+	}
+	var cfg oci.Image
+	if err := readFilesystemMetadata(ctx, blobs, m.Config, oci.MediaTypeImageConfig, &cfg); err != nil {
+		return nil, err
+	}
+	if !reflect.DeepEqual(cfg, oci.Image{Platform: cfg.Platform, RootFS: cfg.RootFS}) || cfg.OS == "" || cfg.Architecture == "" || cfg.RootFS.Type != "layers" || len(cfg.RootFS.DiffIDs) != len(m.Layers) {
+		return nil, errors.New("battery: invalid filesystem image configuration")
+	}
+	provider := batteryProvider{blobs, map[digest.Digest]int64{}}
+	img := &checkedFilesystemImage{platform: Platform(cfg.Platform), chain: bkcache.ExportChain{Provider: provider}}
+	for i, d := range m.Layers {
+		if err := checkFilesystemDescriptor(d, oci.MediaTypeImageLayer); err != nil {
+			return nil, err
+		}
+		// For a raw OCI tar there is no second blob hash to trust: the
+		// digest verified by OpenBlob is also the uncompressed diffID.
+		if d.Digest != cfg.RootFS.DiffIDs[i] {
+			return nil, errors.New("battery: filesystem layer diffID mismatch")
+		}
+		if err := verifyFilesystemTar(ctx, blobs, d); err != nil {
+			return nil, err
+		}
+		provider.sizes[d.Digest] = d.Size
+		d.Annotations = map[string]string{labels.LabelUncompressed: d.Digest.String()}
+		img.chain.Layers = append(img.chain.Layers, bkcache.ExportLayer{Descriptor: d})
+	}
+	return img, nil
+}
+
+func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, d oci.Descriptor) (rerr error) {
+	f, err := blobs.OpenBlob(ctx, d.Digest)
+	if err != nil {
+		return err
+	}
+	defer func() { rerr = errors.Join(rerr, f.Close()) }()
+	s, ok := f.(io.ReadSeeker)
+	if !ok {
+		return errors.New("battery: filesystem layer is not seekable")
+	}
+	n, err := s.Seek(0, io.SeekEnd)
+	if err != nil || n != d.Size || n < 1024 || n%512 != 0 {
+		return errors.New("battery: filesystem layer size mismatch")
+	}
+	if _, err := s.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	// OpenBlob already hashed the raw file. A matching digest alone doesn't
+	// prove its claimed media type (e.g. a compressed tar mislabeled raw).
+	// Next skips regular bodies using the seekable file.
+	t := tar.NewReader(s)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		_, err := t.Next()
+		if err == io.EOF {
+			pos, err := s.Seek(0, io.SeekCurrent)
+			if err != nil || pos != d.Size {
+				return errors.New("battery: trailing bytes in filesystem layer")
+			}
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("battery: invalid OCI filesystem tar: %w", err)
+		}
+	}
+}
+
+func (r *BatteryReader) readFilesystemImage(ctx context.Context, desc oci.Descriptor, prefix int) (bkcache.ImmutableRef, Platform, error) {
+	img, err := verifyFilesystemImage(ctx, r.store, desc)
+	if err != nil {
+		return nil, Platform{}, err
+	}
+	switch prefix {
+	case 1:
+		img.chain.Layers = img.chain.Layers[:1]
+	case -1:
+	default:
+		return nil, Platform{}, fmt.Errorf("battery: invalid workspace image prefix %d", prefix)
+	}
+	q, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, Platform{}, err
+	}
+	ref, err := q.SnapshotManager().ImportChain(ctx, &img.chain)
+	return ref, img.platform, err
+}

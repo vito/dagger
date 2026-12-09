@@ -1,0 +1,145 @@
+package core
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"encoding/json"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"github.com/dagger/dagger/engine/agentcheckpoint"
+	"github.com/dagger/dagger/engine/snapshots/testutil"
+	"github.com/opencontainers/go-digest"
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBatteryFilesystemImage(t *testing.T) {
+	// Only the checkpoint store is shared with the empty import engine. No
+	// image pull, source snapshot, lease, or producer recipe is available.
+	ctx, _, _ := transferCache(t, testutil.NewStore(t), "", "images")
+	store, err := agentcheckpoint.Open(filepath.Join(t.TempDir(), "cas"))
+	require.NoError(t, err)
+	w := &BatteryWriter{store: store, required: map[digest.Digest]bool{}}
+	layer := func(files ...string) oci.Descriptor {
+		var b bytes.Buffer
+		tw := tar.NewWriter(&b)
+		for i := 0; i < len(files); i += 2 {
+			body := []byte(files[i+1])
+			require.NoError(t, tw.WriteHeader(&tar.Header{Name: files[i], Size: int64(len(body)), Mode: 0644, Typeflag: tar.TypeReg}))
+			_, err := tw.Write(body)
+			require.NoError(t, err)
+		}
+		require.NoError(t, tw.Close())
+		n := int64(b.Len())
+		d, err := store.PutBlob(ctx, &b)
+		require.NoError(t, err)
+		return oci.Descriptor{MediaType: oci.MediaTypeImageLayer, Size: n, Digest: d}
+	}
+	base := layer("obsolete", "old", "unchanged", "keep")
+	delta := layer(".wh.obsolete", "", "new", "added")
+	plat := Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
+	desc, err := w.writeFilesystemImage(ctx, []oci.Descriptor{base, delta}, plat)
+	require.NoError(t, err)
+	var m oci.Manifest
+	wire, err := readBatteryBlob(ctx, store, desc.Digest)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(wire, &m))
+	require.Equal(t, 2, m.SchemaVersion)
+	require.Equal(t, oci.MediaTypeImageManifest, m.MediaType)
+	require.Equal(t, []oci.Descriptor{base, delta}, m.Layers)
+	var cfg oci.Image
+	wire, err = readBatteryBlob(ctx, store, m.Config.Digest)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(wire, &cfg))
+	require.Equal(t, oci.Image{Platform: plat.Spec(), RootFS: oci.RootFS{Type: "layers", DiffIDs: []digest.Digest{base.Digest, delta.Digest}}}, cfg)
+
+	// Exercise the actual scoped store, including rejection of surplus pins.
+	s := store.WithVerifier(func(ctx context.Context, b []byte, blobs agentcheckpoint.BlobReader) error {
+		var d oci.Descriptor
+		if err := decodeSnapshotJSON(b, &d); err != nil {
+			return err
+		}
+		_, err := verifyFilesystemImage(ctx, blobs, d)
+		return err
+	})
+	manifest, err := json.Marshal(desc)
+	require.NoError(t, err)
+	pins := slices.Collect(maps.Keys(w.required))
+	require.ElementsMatch(t, []digest.Digest{desc.Digest, m.Config.Digest, base.Digest, delta.Digest}, pins)
+	rev, err := s.Commit(ctx, "image", "", manifest, pins)
+	require.NoError(t, err)
+	_, _, scoped, err := s.LoadScoped(ctx, "image")
+	require.NoError(t, err)
+	r := &BatteryReader{store: scoped}
+	for _, prefix := range []int{1, -1} {
+		ref, gotPlat, err := r.readFilesystemImage(ctx, desc, prefix)
+		require.NoError(t, err)
+		require.Equal(t, plat, gotPlat)
+		root := testutil.Root(t, ref)
+		read := func(name string) string {
+			b, err := os.ReadFile(filepath.Join(root, name))
+			require.NoError(t, err)
+			return string(b)
+		}
+		require.Equal(t, "keep", read("unchanged"))
+		if prefix == 1 {
+			require.Equal(t, "old", read("obsolete"))
+			require.NoFileExists(t, filepath.Join(root, "new"))
+		} else {
+			require.NoFileExists(t, filepath.Join(root, "obsolete"))
+			require.Equal(t, "added", read("new"))
+		}
+		require.NoError(t, ref.Release(ctx))
+	}
+	extra, err := store.PutBlob(ctx, bytes.NewBufferString("unreferenced"))
+	require.NoError(t, err)
+	_, err = s.Commit(ctx, "image", rev, manifest, append(slices.Clone(pins), extra))
+	require.ErrorIs(t, err, agentcheckpoint.ErrCorrupt)
+	for _, d := range pins {
+		incomplete := slices.DeleteFunc(slices.Clone(pins), func(p digest.Digest) bool { return p == d })
+		_, err = s.Commit(ctx, "image", rev, manifest, incomplete)
+		require.ErrorIs(t, err, agentcheckpoint.ErrCorrupt)
+	}
+	// Even if the layer has already been installed, and only the base is
+	// requested, import verifies the full manifest through the given scope.
+	missing := slices.DeleteFunc(slices.Clone(pins), func(p digest.Digest) bool { return p == delta.Digest })
+	_, err = store.Commit(ctx, "legacy", "", manifest, missing)
+	require.NoError(t, err)
+	_, _, scoped, err = store.LoadScoped(ctx, "legacy")
+	require.NoError(t, err)
+	r.store = scoped
+	_, _, err = r.readFilesystemImage(ctx, desc, 1)
+	require.ErrorIs(t, err, agentcheckpoint.ErrCorrupt)
+
+	for _, tc := range []struct {
+		name   string
+		change func(*oci.Manifest, *oci.Image)
+	}{
+		{"manifest-media-type", func(m *oci.Manifest, _ *oci.Image) { m.MediaType = oci.MediaTypeImageIndex }},
+		{"subject", func(m *oci.Manifest, _ *oci.Image) { m.Subject = &desc }},
+		{"layer-media-type", func(m *oci.Manifest, _ *oci.Image) { m.Layers[1].MediaType = oci.MediaTypeImageLayerGzip }},
+		{"alternate-source", func(m *oci.Manifest, _ *oci.Image) { m.Layers[0].URLs = []string{"unused"} }},
+		{"wrong-size", func(m *oci.Manifest, _ *oci.Image) { m.Layers[1].Size++ }},
+		{"diff-id", func(_ *oci.Manifest, c *oci.Image) { c.RootFS.DiffIDs[0] = delta.Digest }},
+		{"missing-layer", func(m *oci.Manifest, _ *oci.Image) { m.Layers = m.Layers[:1] }},
+		{"runtime-config", func(_ *oci.Manifest, c *oci.Image) { c.Config.Cmd = []string{"unused"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badM, badC := m, cfg
+			badM.Layers = slices.Clone(m.Layers)
+			badC.RootFS.DiffIDs = slices.Clone(cfg.RootFS.DiffIDs)
+			tc.change(&badM, &badC)
+			badM.Config, err = w.putFilesystemMetadata(ctx, oci.MediaTypeImageConfig, badC)
+			require.NoError(t, err)
+			bad, err := w.putFilesystemMetadata(ctx, oci.MediaTypeImageManifest, badM)
+			require.NoError(t, err)
+			_, err = verifyFilesystemImage(ctx, store, bad)
+			require.Error(t, err)
+		})
+	}
+}
