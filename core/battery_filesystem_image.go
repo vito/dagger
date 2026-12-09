@@ -170,19 +170,28 @@ func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, 
 	if err != nil || n != d.Size || n < 1024 || n%512 != 0 {
 		return errors.New("battery: filesystem layer size mismatch")
 	}
-	if _, err := s.Seek(0, io.SeekStart); err != nil {
-		return err
+	a, ok := f.(io.ReaderAt)
+	if !ok {
+		return errors.New("battery: filesystem layer is not addressable")
 	}
+	body := io.NewSectionReader(a, 0, n)
 	// OpenBlob already hashed the raw file. A matching digest alone doesn't
 	// prove its claimed media type (e.g. a compressed tar mislabeled raw).
 	// Next skips regular bodies using the seekable file.
-	t := tar.NewReader(s)
+	t := tar.NewReader(body)
+	var nextHeader int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		_, err := t.Next()
+		h, err := t.Next()
+		pos, _ := body.Seek(0, io.SeekCurrent)
 		if err == io.EOF {
+			// Go's Reader also accepts EOF on a header boundary without
+			// the two end-of-archive blocks our workspace writer emits.
+			if pos-nextHeader != 1024 {
+				return errors.New("battery: missing filesystem tar terminator")
+			}
 			// tar may pad its last record after the end-of-archive marker.
 			// Permit zero padding, not a second payload after the archive.
 			var buf [8192]byte
@@ -190,7 +199,7 @@ func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, 
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				n, err := s.Read(buf[:])
+				n, err := body.Read(buf[:])
 				if len(bytes.Trim(buf[:n], "\x00")) != 0 {
 					return errors.New("battery: trailing bytes in filesystem layer")
 				}
@@ -205,11 +214,24 @@ func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, 
 		if err != nil {
 			return fmt.Errorf("battery: invalid OCI filesystem tar: %w", err)
 		}
+		switch h.Typeflag {
+		case tar.TypeReg, tar.TypeDir, tar.TypeSymlink, tar.TypeLink:
+		default:
+			return fmt.Errorf("battery: unsupported filesystem tar member type %d", h.Typeflag)
+		}
+		if h.Size < 0 || h.Size > n-pos {
+			return errors.New("battery: invalid filesystem tar member size")
+		}
+		end := pos + h.Size
+		nextHeader = end + (-end & 511) // body plus its 512-byte block padding
 	}
 }
 
 func (r *BatteryReader) readFilesystemImage(ctx context.Context, desc oci.Descriptor, prefix int) (bkcache.ImmutableRef, Platform, error) {
-	img, err := verifyFilesystemImage(ctx, r.store, desc)
+	if r.imageTars == nil {
+		r.imageTars = filesystemTarSizes{}
+	}
+	img, err := r.imageTars.verifyFilesystemImage(ctx, r.store, desc)
 	if err != nil {
 		return nil, Platform{}, err
 	}

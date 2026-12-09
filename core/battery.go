@@ -23,10 +23,14 @@ type BatteryWriter struct {
 	visiting       map[uint64]bool
 	previous, next batteryProjections
 }
+
+// A reader belongs to one LoadScoped result; none of its decoded rows or
+// verified input facts may be carried over to another receipt.
 type BatteryReader struct {
-	store agentcheckpoint.BlobReader
-	srv   *dagql.Server
-	seen  map[uint64]dagql.AnyObjectResult
+	store     agentcheckpoint.BlobReader
+	imageTars filesystemTarSizes
+	srv       *dagql.Server
+	seen      map[uint64]dagql.AnyObjectResult
 }
 
 // batteryAttach installs a reconstructed core value without a receiver, ID

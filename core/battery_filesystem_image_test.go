@@ -66,7 +66,7 @@ func TestBatteryFilesystemImage(t *testing.T) {
 		if err := decodeSnapshotJSON(b, &d); err != nil {
 			return err
 		}
-		_, err := (filesystemTarSizes{}).verifyFilesystemImage(ctx, blobs, d)
+		_, err := verifyFilesystemImage(ctx, blobs, d)
 		return err
 	})
 	manifest, err := json.Marshal(desc)
@@ -98,6 +98,17 @@ func TestBatteryFilesystemImage(t *testing.T) {
 		}
 		require.NoError(t, ref.Release(ctx))
 	}
+	// Both prefixes are installed. A fresh receipt reader still verifies
+	// each tar once before reuse, not once per requested prefix.
+	reads := countedBatteryReads{scoped, map[digest.Digest]int{}}
+	warm := &BatteryReader{store: reads}
+	for _, prefix := range []int{1, -1} {
+		ref, _, err := warm.readFilesystemImage(ctx, desc, prefix)
+		require.NoError(t, err)
+		require.NoError(t, ref.Release(ctx))
+	}
+	require.Equal(t, 1, reads.count[base.Digest])
+	require.Equal(t, 1, reads.count[delta.Digest])
 	extra, err := store.PutBlob(ctx, bytes.NewBufferString("unreferenced"))
 	require.NoError(t, err)
 	_, err = s.Commit(ctx, "image", rev, manifest, append(slices.Clone(pins), extra))
@@ -114,7 +125,7 @@ func TestBatteryFilesystemImage(t *testing.T) {
 	require.NoError(t, err)
 	_, _, scoped, err = store.LoadScoped(ctx, "legacy")
 	require.NoError(t, err)
-	r.store = scoped
+	r = &BatteryReader{store: scoped}
 	_, _, err = r.readFilesystemImage(ctx, desc, 1)
 	require.ErrorIs(t, err, agentcheckpoint.ErrCorrupt)
 
@@ -139,6 +150,14 @@ func TestBatteryFilesystemImage(t *testing.T) {
 	t.Run("padding", func(t *testing.T) {
 		b, err := readBatteryBlob(ctx, store, base.Digest)
 		require.NoError(t, err)
+		for _, trim := range []int{1024, 1536} { // remove padding and one or both terminator blocks
+			short := b[:len(b)-trim]
+			d := base
+			d.Digest, err = store.PutBlob(ctx, bytes.NewReader(short))
+			require.NoError(t, err)
+			d.Size = int64(len(short))
+			require.ErrorContains(t, verifyFilesystemTar(ctx, store, d), "terminator")
+		}
 		b[len(b)-1] = 1
 		d := base
 		d.Digest, err = store.PutBlob(ctx, bytes.NewReader(b))
@@ -173,7 +192,7 @@ func TestBatteryFilesystemImage(t *testing.T) {
 			require.NoError(t, err)
 			bad, err := w.putFilesystemMetadata(ctx, oci.MediaTypeImageManifest, badM)
 			require.NoError(t, err)
-			_, err = (filesystemTarSizes{}).verifyFilesystemImage(ctx, store, bad)
+			_, err = verifyFilesystemImage(ctx, store, bad)
 			require.Error(t, err)
 		})
 	}
