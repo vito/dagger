@@ -85,7 +85,10 @@ func SaveBattery(ctx context.Context, q *Query, name string) (string, error) {
 		return "", err
 	}
 	w := &BatteryWriter{previous: ars.previousProjections(name, prev), next: batteryProjections{}, graphCache: graph, srv: srv, frozen: s, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
-	p, err := ars.captureBatteryAgents(func(l dagql.ObjectResult[*LLM]) (snapshotEdge, error) { return w.edge(ctx, l) })
+	p, err := ars.captureBatteryAgents(func(l dagql.ObjectResult[*LLM]) (snapshotEdge, error) {
+		w.agentHandle = l.Self().OwnerAgentHandle
+		return w.edge(ctx, l)
+	})
 	if err != nil {
 		return "", err
 	}

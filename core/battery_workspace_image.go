@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -213,11 +214,31 @@ func (w *BatteryWriter) gitWorkspaceImage(ctx context.Context, pinned, before da
 				return err
 			}
 			*views = append(*views, v)
-			d, err := w.workspaceImageLayer(ctx, root, upper)
-			if err == nil {
+			key := projectionKey(before, "workspace-image:"+w.agentHandle)
+			pinnedID := projectionKey(pinned, "").result
+			memoize := w.agentHandle != "" && key.result != 0 && pinnedID != 0 && top.snap != nil
+			if prev := w.previous[key].workspace; memoize && prev != nil && prev.pinned == pinnedID && prev.selected == top.path && prev.layers[0].Digest == b.Digest {
+				inherited, err := w.extendWorkspaceImage(ctx, prev, top, root, upper)
+				if err != nil {
+					return err
+				}
+				if inherited != nil {
+					layers = inherited
+				}
+			}
+			if len(layers) == 1 { // no proven reusable dirty image
+				d, err := w.workspaceImageLayer(ctx, root, upper)
+				if err != nil {
+					return err
+				}
 				layers = append(layers, d)
 			}
-			return err
+			if memoize {
+				w.next.record(key, batteryProjection{workspace: &workspaceImageProjection{
+					pinned: pinnedID, snapshot: top.snap.SnapshotID(), selected: top.path, layers: layers,
+				}})
+			}
+			return nil
 		})
 	})
 	if err != nil {
@@ -226,16 +247,134 @@ func (w *BatteryWriter) gitWorkspaceImage(ctx context.Context, pinned, before da
 	return w.writeFilesystemImage(ctx, layers, base.platform)
 }
 
+// Only mount the previous selection if the current immutable snapshot proves
+// it owns that ancestor. Do not use producer recipes or walk snapshot diffs:
+// their roots can contain unrelated siblings and hidden file versions.
+func (w *BatteryWriter) extendWorkspaceImage(ctx context.Context, prev *workspaceImageProjection, top workspaceImageTree, base, upper string) (layers []oci.Descriptor, rerr error) {
+	id := top.snap.SnapshotID()
+	if id == prev.snapshot {
+		return prev.layers, nil // includes no-op saves at the depth limit
+	}
+	q, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	manager := q.SnapshotManager()
+	for range 64 { // a long or unknown lineage is simply a cache miss
+		id, err = manager.SnapshotParent(ctx, id)
+		if err != nil || id == "" {
+			return nil, ctx.Err()
+		}
+		if id == prev.snapshot {
+			break
+		}
+	}
+	if id != prev.snapshot {
+		return nil, nil
+	}
+	ancestor, err := manager.GetBySnapshotID(ctx, id)
+	if err != nil {
+		return nil, ctx.Err()
+	}
+	defer func() { rerr = errors.Join(rerr, ancestor.Release(context.WithoutCancel(ctx))) }()
+	previous := workspaceImageTree{ancestor, prev.selected, top.platform}
+	var writing bool
+	err = previous.withRoot(ctx, func(lower string) error {
+		changes, safe := independentWorkspaceEdit(ctx, base, lower, upper, len(prev.layers) < maxWorkspaceImageLayers)
+		if !safe {
+			return ctx.Err()
+		}
+		layers = prev.layers
+		if len(changes) > 0 {
+			writing = true
+			d, err := w.putWorkspaceImageLayer(ctx, upper, func(emit continuityfs.ChangeFunc) error {
+				for _, c := range changes {
+					if err := emit(c.kind, c.path, c.info, nil); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+			layers = append(slices.Clip(layers), d)
+		}
+		return nil
+	})
+	if err != nil && !writing {
+		return nil, ctx.Err() // weak candidate unavailable; mandatory current roots checked separately
+	}
+	return layers, err
+}
+
+type workspaceEditEntry struct {
+	kind continuityfs.ChangeKind
+	path string
+	info os.FileInfo
+}
+
+// An OCI whiteout (or replacement) hides bytes at mount time but keeps them
+// in the receipt. Only append changes that never hide previously uncommitted
+// data: additions and same-type edits to entries still identical to HEAD.
+// In particular, no removes or type flips, even of a directory whose children
+// the diff walker would suppress. CompareArchive treats hardlinks as edits.
+// Bound the temporary overlap check; oversized edits use the cumulative diff.
+func independentWorkspaceEdit(ctx context.Context, base, lower, upper string, canAppend bool) (changes []workspaceEditEntry, safe bool) {
+	modified := map[string]bool{}
+	compact := errors.New("use cumulative workspace delta")
+	err := fsdiff.WalkChanges(ctx, lower, upper, fsdiff.CompareArchive, func(k continuityfs.ChangeKind, p string, f os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if k == continuityfs.ChangeKindUnmodified {
+			return nil
+		}
+		if !canAppend || len(changes) >= 256 {
+			return compact
+		}
+		changes = append(changes, workspaceEditEntry{k, p, f})
+		switch k {
+		case continuityfs.ChangeKindAdd:
+			return nil
+		case continuityfs.ChangeKindModify:
+			old, err := os.Lstat(filepath.Join(lower, p))
+			if err != nil || old.Mode().Type() != f.Mode().Type() {
+				return compact
+			}
+			modified[p] = true
+			return nil
+		default:
+			return compact
+		}
+	})
+	if err == nil && len(modified) > 0 {
+		err = fsdiff.WalkChanges(ctx, base, lower, fsdiff.CompareArchive, func(k continuityfs.ChangeKind, p string, _ os.FileInfo, err error) error {
+			if err == nil && k != continuityfs.ChangeKindUnmodified && modified[p] {
+				return compact
+			}
+			return err
+		})
+	}
+	return changes, err == nil
+}
+
 // Write the delta *against its lower*, not a diff applied onto scratch:
 // the latter loses tombstones. The native walker compares content when stat
 // alone is ambiguous; containerd encodes ordinary OCI tar/whiteout entries.
 func (w *BatteryWriter) workspaceImageLayer(ctx context.Context, lower, upper string) (oci.Descriptor, error) {
+	return w.putWorkspaceImageLayer(ctx, upper, func(emit continuityfs.ChangeFunc) error {
+		return fsdiff.WalkChanges(ctx, lower, upper, fsdiff.CompareArchive, emit)
+	})
+}
+
+func (w *BatteryWriter) putWorkspaceImageLayer(ctx context.Context, upper string, walk func(continuityfs.ChangeFunc) error) (oci.Descriptor, error) {
 	r, pipe := io.Pipe()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		tar := archive.NewChangeWriter(pipe, upper)
-		err := fsdiff.WalkChanges(ctx, lower, upper, fsdiff.CompareArchive, tar.HandleChange)
+		err := walk(tar.HandleChange)
 		_ = pipe.CloseWithError(errors.Join(err, tar.Close()))
 	}()
 	count := &countingReader{r: r}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"archive/tar"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -168,6 +169,97 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		info, err = os.Stat(filepath.Join(final, "tree"))
 		require.NoError(t, err)
 		require.Equal(t, os.FileMode(0755), info.Mode().Perm())
+	})
+}
+
+func TestBatteryWorkspaceImageAppend(t *testing.T) {
+	cas, err := agentcheckpoint.Open(filepath.Join(t.TempDir(), "cas"))
+	require.NoError(t, err)
+	s := testutil.NewStore(t)
+	ctx, _, srv := transferCache(t, s, "", "append")
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Changeset]{}))
+	dir := func(ref bkcache.ImmutableRef, selected string) dagql.ObjectResult[*Directory] {
+		d := partTestDirectory(ref, selected)
+		d.Platform = Platform{OS: "linux", Architecture: "amd64"}
+		r, err := batteryAttach(ctx, srv, d)
+		require.NoError(t, err)
+		return r
+	}
+	base, _ := s.Build(t, nil, "view/tracked", "HEAD")
+	before := dir(base, "/view")
+	type saved struct {
+		memo     batteryProjections
+		required map[digest.Digest]bool
+		image    oci.Descriptor
+		layers   []oci.Descriptor
+	}
+	save := func(prev saved, ref bkcache.ImmutableRef, selection, owner string, pinned dagql.ObjectResult[*Directory]) saved {
+		w := &BatteryWriter{agentHandle: owner, store: cas, required: map[digest.Digest]bool{}, previous: prev.memo, next: batteryProjections{}}
+		ch, err := NewChangeset(ctx, before, dir(ref, selection))
+		require.NoError(t, err)
+		obj, err := batteryAttach(ctx, srv, ch)
+		require.NoError(t, err)
+		image, err := w.gitWorkspaceImage(ctx, pinned, before, &WorkspaceSourceOverlay{Changes: obj}, new([]workspaceImageView))
+		require.NoError(t, err)
+		var m oci.Manifest
+		require.NoError(t, readFilesystemMetadata(ctx, cas, image, oci.MediaTypeImageManifest, &m))
+		for _, d := range m.Layers {
+			require.True(t, w.required[d.Digest], "layer must be in this receipt")
+		}
+		return saved{w.next, w.required, image, m.Layers}
+	}
+	const body = "uncommitted binary sentinel"
+	first, _ := s.Build(t, base, "view/bin", body)
+	dirty := save(saved{}, first, "/view", "a", before)
+	require.Len(t, dirty.layers, 2)
+	next, _ := s.Build(t, first, "view/tracked", "new")
+	follow := save(dirty, next, "/view", "a", before)
+	require.Len(t, follow.layers, 3)
+	require.Equal(t, dirty.layers, follow.layers[:2])
+	t.Run("compact when history is no longer authorized", func(t *testing.T) {
+		del, _ := s.BuildWith(t, next, func(root string) { require.NoError(t, os.Remove(filepath.Join(root, "view/bin"))) })
+		replaced, _ := s.Build(t, next, "view/bin", "safe bytes")
+		sibling, _ := s.Build(t, base, "view/other", "safe bytes")
+		otherView, _ := s.Build(t, next, "other/view/other", "safe bytes")
+		for _, c := range []struct {
+			ref  bkcache.ImmutableRef
+			path string
+		}{{del, "/view"}, {replaced, "/view"}, {sibling, "/view"}, {otherView, "/other/view"}} {
+			out := save(follow, c.ref, c.path, "a", before)
+			require.Len(t, out.layers, 2)
+			require.False(t, out.required[dirty.layers[1].Digest])
+			for _, layer := range out.layers {
+				r, err := cas.OpenBlob(ctx, layer.Digest)
+				require.NoError(t, err)
+				bytes, err := io.ReadAll(r)
+				require.NoError(t, r.Close())
+				require.NoError(t, err)
+				require.NotContains(t, string(bytes), body)
+			}
+		}
+	})
+	t.Run("other agent or checkout", func(t *testing.T) {
+		require.Len(t, save(dirty, next, "/view", "b", before).layers, 2)
+		require.Len(t, save(dirty, next, "/view", "a", dir(base, "/view")).layers, 2)
+	})
+	t.Run("cap", func(t *testing.T) {
+		ref, out := next, follow
+		for n := 4; n <= maxWorkspaceImageLayers; n++ {
+			ref, _ = s.Build(t, ref, fmt.Sprintf("view/add-%d", n), "x")
+			grown := save(out, ref, "/view", "a", before)
+			require.Len(t, grown.layers, n)
+			require.Equal(t, out.layers, grown.layers[:n-1])
+			out = grown
+		}
+		require.Equal(t, out.image, save(out, ref, "/view", "a", before).image)
+		// Different snapshot; selected bytes unchanged.
+		noop, _ := s.Build(t, ref, "outside", "not selected")
+		same := save(out, noop, "/view", "a", before)
+		require.Equal(t, out.image, same.image)
+		compact, _ := s.Build(t, noop, "view/last", "z")
+		result := save(same, compact, "/view", "a", before)
+		require.Len(t, result.layers, 2)
+		require.False(t, result.required[out.layers[1].Digest])
 	})
 }
 

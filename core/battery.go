@@ -22,6 +22,7 @@ type BatteryWriter struct {
 	seen           map[uint64]snapshotEdge
 	visiting       map[uint64]bool
 	previous, next batteryProjections
+	agentHandle    string // registry-scoped owner of the tip being frozen
 }
 
 // A reader belongs to one LoadScoped result; none of its decoded rows or

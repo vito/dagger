@@ -8,7 +8,7 @@ import (
 
 // One previous save, including across names. Numeric result IDs aren't reused
 // within the engine cache; they aren't meaningful on disk or across sessions.
-// Keep only digests and sizes, never a result, descriptor payload or lease.
+// No result, snapshot reference, descriptor payload or lease is kept.
 const maxBatteryProjections = 64
 
 type batteryProjectionKey struct {
@@ -19,6 +19,18 @@ type batteryProjectionKey struct {
 type batteryProjection struct {
 	bundle, layer digest.Digest
 	size          int64
+	workspace     *workspaceImageProjection
+}
+
+// Weak facts about an image this process wrote. snapshot is an identity for
+// an ancestry check, not authority to open an arbitrary root. layers holds
+// only plain (type, digest, size) descriptors emitted by workspaceImageLayer.
+// Neither the previous manifest nor these facts are inputs to restore.
+type workspaceImageProjection struct {
+	pinned   uint64
+	snapshot string
+	selected string
+	layers   []oci.Descriptor
 }
 
 type batteryProjections map[batteryProjectionKey]batteryProjection
@@ -59,7 +71,14 @@ func (ars *AgentRuntimes) rememberProjections(name string, rev digest.Digest, w 
 	// Even if an adapter abandoned a candidate, remember only parts included
 	// in the complete receipt that Commit just verified.
 	for k, p := range w.next {
-		if !w.required[p.layer] || (p.bundle != "" && !w.required[p.bundle]) {
+		if p.workspace != nil {
+			for _, d := range p.workspace.layers {
+				if !w.required[d.Digest] {
+					delete(w.next, k)
+					break
+				}
+			}
+		} else if !w.required[p.layer] || (p.bundle != "" && !w.required[p.bundle]) {
 			delete(w.next, k)
 		}
 	}
