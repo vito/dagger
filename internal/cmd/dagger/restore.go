@@ -78,7 +78,23 @@ func restoreFromTrace(ctx context.Context, handler *shellCallHandler, req traceR
 	defer telemetry.EndWithCause(span, &rerr)
 	req.engineUnavailable = nestedEngineSession()
 	req.offerBackfill = func(backfill func() error) { handler.historyBackfill = backfill }
-	return restoreTraceSources(ctx, fe, &sessionRestore{dag: handler.dag, session: handler.llmSession}, req)
+	return resumeAgentTrace(ctx, handler.dag, fe, &sessionRestore{dag: handler.dag, session: handler.llmSession}, req)
+}
+
+func resumeAgentTrace(ctx context.Context, dag *dagger.Client, fe archiveFrontend, target restoreTarget, req traceRestore) (func(), error) {
+	if req.engineUnavailable == nil {
+		revision, err := restoreAgentCheckpoint(ctx, dag, req.traceID)
+		if err != nil {
+			return nil, fmt.Errorf("restore local checkpoint for %s: %w", req.traceID, err)
+		}
+		if revision != "" {
+			if err := attachCheckpointAgents(ctx, dag, target, req.agent); err != nil {
+				return nil, fmt.Errorf("attach to checkpoint %s: %w", revision, err)
+			}
+			return checkpointHistory(ctx, fe, req), nil
+		}
+	}
+	return restoreTraceSources(ctx, fe, target, req)
 }
 
 // restoredAgent is one entry of the plan, with the handle its anchor rebuilt

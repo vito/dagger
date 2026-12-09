@@ -1579,14 +1579,36 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 		checkResumable()
 	}
 
+	var checkpoints bool
+	if opts.engine != nil && nestedEngineSession() == nil {
+		var err error
+		checkpoints, err = startAgentCheckpoints(ctx, dag)
+		if err != nil {
+			return fmt.Errorf("start automatic agent checkpoints: %w", err)
+		}
+	}
 	if parker := newAgentParker(ctx, opts.engine, handler, opts.idleDisconnect); parker != nil {
+		parker.checkpoints = checkpoints
 		handler.parker = parker
 		parker.start()
-		defer parker.stop()
 	}
 
 	// Start interactive mode
 	err := handler.runInteractive(ctx)
+	if handler.parker != nil {
+		handler.parker.stop()
+	}
+	if checkpoints {
+		// If parked, the final flush happened before Disconnect. Do not
+		// reconnect the engine just to leave the prompt.
+		if current := opts.engine.Client(); current != nil {
+			if _, flushErr := flushAgentCheckpoint(ctx, current.Dagger()); flushErr != nil {
+				err = errors.Join(err, fmt.Errorf("save final agent checkpoint: %w", flushErr))
+			} else {
+				opts.engine.noteResumable(true)
+			}
+		}
+	}
 	if opts.exited != nil {
 		opts.exited(exitedDeliberately(ctx, handler))
 	}

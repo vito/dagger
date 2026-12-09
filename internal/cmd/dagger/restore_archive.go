@@ -140,8 +140,51 @@ func restoreArchive(ctx context.Context, source archiveRestoreSource, fe archive
 	if err := executeRestoreGraph(ctx, plan, target, req, subscriptions); err != nil {
 		return nil, err
 	}
+	return restoreSealedHistory(ctx, source, fe, req, importer, cut), nil
+}
+
+// checkpointHistory only reads display telemetry: the checkpoint, not the
+// archive, is authoritative for the runtime state. Never replace installed
+// agents or try Cloud because their scrollback is unavailable.
+func checkpointHistory(ctx context.Context, fe archiveFrontend, req traceRestore) func() {
+	warn := func(err error) {
+		restoreNotice(ctx, fmt.Sprintf("local checkpoint restored; historical telemetry unavailable: %v", err))
+	}
+	inspector, ok := req.source.(interface {
+		Inspect(context.Context, string) (archive.Manifest, error)
+	})
+	if !ok {
+		return func() {}
+	}
+	m, err := inspector.Inspect(ctx, req.traceID)
+	if _, unsealed := unsealedArchiveState(err); unsealed {
+		return startHistoricalImport(ctx, func(ctx context.Context) error {
+			u, err := req.source.Unsealed(ctx, req.traceID)
+			if err != nil {
+				return err
+			}
+			sink := enginetel.NewTraceImporter(enginetel.TraceImportSinks{Spans: fe.SpanExporter(), Logs: fe.LogExporter(), Metrics: fe.MetricExporter()})
+			return (unsealedArchiveFetcher{source: req.source, archive: u}).FetchTrace(ctx, req.traceID, sink)
+		}, warn)
+	}
+	if err != nil {
+		warn(err)
+		return func() {}
+	}
+	cut := enginetel.ArchiveCut{SealAt: *m.SealAt, HighWater: enginetel.ArchiveHighWater{Spans: m.HighWater.Spans, Logs: m.HighWater.Logs, Metrics: m.HighWater.Metrics}}
+	importer, err := enginetel.NewArchiveTraceImporter(enginetel.TraceImportSinks{Spans: fe.SpanExporter(), Logs: fe.LogExporter(), Metrics: fe.MetricExporter(), Barrier: fe}, cut)
+	if err != nil {
+		warn(err)
+		return func() {}
+	}
+	return restoreSealedHistory(ctx, req.source, fe, req, importer, cut)
+}
+
+// History is presentation only. A checkpoint restore uses the same lazy
+// loaders as a legacy trace restore without bootstrapping a recipe closure.
+func restoreSealedHistory(ctx context.Context, source archiveRestoreSource, fe archiveFrontend, req traceRestore, importer *enginetel.ArchiveTraceImporter, cut enginetel.ArchiveCut) func() {
 	if !req.backfill {
-		return restoreConversationOnly(ctx, source, fe, req.traceID, importer, cut, req.offerBackfill), nil
+		return restoreConversationOnly(ctx, source, fe, req.traceID, importer, cut, req.offerBackfill)
 	}
 
 	warn := func(err error) {
@@ -149,12 +192,12 @@ func restoreArchive(ctx context.Context, source archiveRestoreSource, fe archive
 	}
 	if tf, ok := fe.(idtui.TraceFrontend); ok {
 		if traceID, err := trace.TraceIDFromHex(req.traceID); err == nil {
-			return restoreArchiveDisplay(ctx, source, fe, tf, dagui.TraceID{TraceID: traceID}, req.traceID, importer, cut, warn), nil
+			return restoreArchiveDisplay(ctx, source, fe, tf, dagui.TraceID{TraceID: traceID}, req.traceID, importer, cut, warn)
 		}
 	}
 	return startHistoricalImport(ctx, func(ctx context.Context) error {
 		return importArchiveRemainder(ctx, source, req.traceID, importer, cut, false)
-	}, warn), nil
+	}, warn)
 }
 
 // restoreArchiveDisplay imports history for an interactive frontend, which

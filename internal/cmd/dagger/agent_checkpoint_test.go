@@ -1,0 +1,110 @@
+package daggercmd
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"dagger.io/dagger"
+	"github.com/dagger/dagger/engine/archive"
+	"github.com/stretchr/testify/require"
+)
+
+func checkpointTestClient(t *testing.T, reply func(dagger.Request) (int, string)) *dagger.Client {
+	t.Helper()
+	dag, err := dagger.Connect(t.Context(), dagger.WithConn(agentTestConn{do: func(r *http.Request) (*http.Response, error) {
+		require.NoError(t, r.Context().Err())
+		var req dagger.Request
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+		status, body := reply(req)
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	}}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dag.Close() })
+	return dag
+}
+
+func TestResumeAgentTracePrefersCheckpointWithoutReplay(t *testing.T) {
+	req := restoreRequest()
+	// No bootstrap, archive or Cloud source. Even if the archive has
+	// expired, the registry and its graph are already installed.
+	for _, focus := range []string{"", "assistant"} {
+		dst := newFakeRestoreTarget()
+		dag := checkpointTestClient(t, func(q dagger.Request) (int, string) {
+			switch {
+			case strings.Contains(q.Query, "__agentCheckpointRestore"):
+				require.Equal(t, map[string]any{"trace": req.traceID}, q.Variables)
+				return 200, `{"data":{"revision":"latest"}}`
+			case strings.Contains(q.Query, "__agentCheckpointAgents"):
+				return 200, `{"data":{"agents":[{"handle":"w","name":"assistant","id":"new-worker","parent":{"handle":"c"}},{"handle":"c","name":"chief","id":"new-chief"}]}}`
+			default:
+				t.Fatalf("unexpected query %s", q.Query)
+				return 500, ""
+			}
+		})
+		req.agent = focus
+		cleanup, err := resumeAgentTrace(t.Context(), dag, newRestoreTestFrontend(), dst, req)
+		require.NoError(t, err)
+		cleanup()
+		want := "c"
+		if focus != "" {
+			want = "w"
+		}
+		require.Equal(t, []string{"adopt:w", "adopt:c", "focus:" + want}, dst.calls)
+		require.Equal(t, "new-worker", dst.adopted["w"])
+	}
+}
+
+func TestResumeAgentTraceCheckpointFailureNeverReplays(t *testing.T) {
+	dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
+		require.Contains(t, req.Query, "__agentCheckpointRestore")
+		return 200, `{"errors":[{"message":"bad checkpoint digest","path":["revision"]}]}`
+	})
+	req := restoreRequest() // no other restore source is safe to consult
+	cleanup, err := resumeAgentTrace(t.Context(), dag, newRestoreTestFrontend(), newFakeRestoreTarget(), req)
+	require.ErrorContains(t, err, "bad checkpoint digest")
+	require.Nil(t, cleanup)
+}
+
+func TestCheckpointUnavailableOnOlderEngine(t *testing.T) {
+	dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
+		return 422, `{"errors":[{"message":"Cannot query field \"__agentCheckpointStart\" on type \"Query\".","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}`
+	})
+	on, err := startAgentCheckpoints(t.Context(), dag)
+	require.NoError(t, err)
+	require.False(t, on)
+}
+
+func TestCheckpointExitFlushSurvivesPromptCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
+		require.Contains(t, req.Query, "__agentCheckpointFlush")
+		return 200, `{"data":{"revision":"final"}}`
+	})
+	rev, err := flushAgentCheckpoint(ctx, dag)
+	require.NoError(t, err)
+	require.Equal(t, "final", rev)
+}
+
+func TestCheckpointPickerMergesArchiveMetadata(t *testing.T) {
+	dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
+		require.Contains(t, req.Query, "__agentCheckpointTraces")
+		return 200, `{"data":{"traces":["a0","standalone","a1"]}}`
+	})
+	all, err := (checkpointSessions{dag: dag, archives: archiveListFixture()}).ListAll(t.Context(), archive.ListOptions{})
+	require.NoError(t, err)
+	got := map[string]archive.Manifest{}
+	for _, m := range resumableArchives(all) {
+		require.NotContains(t, got, m.TraceID)
+		got[m.TraceID] = m
+	}
+	require.NotContains(t, got, "a1", "don't offer a running session")
+	require.Equal(t, checkpointState, got["a0"].State)
+	require.Equal(t, "oldest", got["a0"].Title)
+	require.Equal(t, checkpointState, got["standalone"].State)
+	require.Equal(t, archive.StateInterrupted, got["a2"].State)
+}

@@ -66,9 +66,10 @@ type agentParker struct {
 	fe      parkFrontend
 	// ctx is the prompt's context, under the command's span: what a
 	// rejoined session is set up under, whatever input woke it.
-	ctx     context.Context
-	traceID string
-	idle    time.Duration
+	ctx         context.Context
+	traceID     string
+	idle        time.Duration
+	checkpoints bool // when enabled, parking requires a durable cut
 
 	// connMu serializes parking, rejoining, and work entering the engine.
 	connMu sync.Mutex
@@ -143,6 +144,8 @@ func (p *agentParker) stop() {
 	if gater, ok := p.fe.(engineGater); ok {
 		gater.SetEngineGate(nil)
 	}
+	p.connMu.Lock() // wait for any in-progress flush, close or rejoin
+	defer p.connMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stopped = true
@@ -250,6 +253,24 @@ func (p *agentParker) tryPark() {
 		p.mu.Unlock()
 		return
 	}
+	if p.checkpoints {
+		// connMu keeps admission closed through the cut and Disconnect. A
+		// rejected cut must keep the old runtime alive, not fall back to an
+		// earlier checkpoint or a reconstructed recipe.
+		p.mu.Unlock()
+		_, err := flushAgentCheckpoint(withEngineHeld(p.ctx), sess.Dagger())
+		p.mu.Lock()
+		if err != nil {
+			p.armLocked(agentParkRecheck)
+			p.mu.Unlock()
+			slog.Warn("keeping the idle session open: could not checkpoint", "error", err)
+			return
+		}
+		if p.generation != generation {
+			p.mu.Unlock()
+			return // new work is waiting; keep the session connected
+		}
+	}
 	// Mark it parked before closing it: closing ends the session for good,
 	// even when it reports an error, so the next input must rejoin.
 	p.parked = sess.SessionID
@@ -257,7 +278,7 @@ func (p *agentParker) tryPark() {
 	slog.Debug("closing the idle engine session", "session", sess.SessionID, "idle", p.idle)
 	// What the hint printed at exit tells the user to resume from: decided
 	// now, while the engine can still be asked.
-	p.engine.noteResumable(resumeServable(p.ctx, archive.NewClient(client.EngineConn(sess)), p.traceID, cloudTraceConfigured))
+	p.engine.noteResumable(p.checkpoints || resumeServable(p.ctx, archive.NewClient(client.EngineConn(sess)), p.traceID, cloudTraceConfigured))
 	p.fe.SetSessionParked(sess.SessionID, true)
 	if err := p.engine.Disconnect(); err != nil {
 		slog.Warn("error closing the idle engine session", "error", err)
@@ -303,9 +324,11 @@ func (p *agentParker) unparkable(ctx context.Context, sessionID string) (string,
 		default:
 			return fmt.Sprintf("agent %s is %s", a.Name, a.State), agentParkRecheck
 		}
-		entry := dagui.RestoreEntryFromControl(a)
-		if _, err := resolveAnchor(p.fe, entry); err != nil {
-			return fmt.Sprintf("agent %s cannot be restored: %v", a.Name, err), agentParkRecheck
+		if !p.checkpoints {
+			entry := dagui.RestoreEntryFromControl(a)
+			if _, err := resolveAnchor(p.fe, entry); err != nil {
+				return fmt.Sprintf("agent %s cannot be restored: %v", a.Name, err), agentParkRecheck
+			}
 		}
 	}
 	// Idle counts from the agents' last activity too: a worker may have
@@ -417,7 +440,7 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 	// The engine continues the trace's archive and store with the new
 	// session once the closed one has finished archiving, waiting for it as
 	// the session connects.
-	if err := p.handler.rejoinEngine(rctx, p.ctx, sess.Dagger(), p.fe, parked, p.traceID); err != nil {
+	if err := p.handler.rejoinEngine(rctx, p.ctx, sess.Dagger(), p.fe, parked, p.traceID, p.checkpoints); err != nil {
 		return fmt.Errorf("restore the session's agents: %w", err)
 	}
 	p.mu.Lock()
@@ -433,21 +456,10 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 // and restores into it the agents and conversations of the parked session
 // with ID parked: everything the shell held belongs to the closed session.
 // baseCtx is the prompt's context, which the new conversations live under.
-func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagger.Client, fe idtui.AgentRestorer, parked, traceID string) error {
+func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagger.Client, fe idtui.AgentRestorer, parked, traceID string, checkpoints bool) error {
 	old, _ := h.llmMaybe()
 	if old == nil {
 		return errors.New("no session to restore")
-	}
-	agents, edges := parkedAgents(fe, parked, traceID)
-	if len(agents) == 0 {
-		return errors.New("the closed session left no agent records")
-	}
-	plan := appliedRestorePlan{rebuild: fe.EncodedIDForCallDigest}
-	focus := old.TargetAgentID()
-	focusRestored := false
-	for _, a := range agents {
-		plan.plan = append(plan.plan, dagui.RestoreEntryFromControl(a))
-		focusRestored = focusRestored || a.Handle == focus
 	}
 
 	// The shell's own engine state. Pipeline state is kept: its calls are
@@ -484,12 +496,39 @@ func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagge
 	old.contextVizL.Lock()
 	s.contextVizURL = old.contextVizURL
 	old.contextVizL.Unlock()
-	req := traceRestore{traceID: traceID}
-	if focusRestored {
-		req.agent = focus
-	}
-	if err := executeRestoreGraph(ctx, plan, &sessionRestore{dag: dag, session: s}, req, edges); err != nil {
-		return err
+	target := &sessionRestore{dag: dag, session: s}
+	focus := old.TargetAgentID()
+	if checkpoints {
+		revision, err := restoreAgentCheckpoint(ctx, dag, traceID)
+		if err != nil {
+			return err
+		}
+		if revision == "" {
+			return fmt.Errorf("the checkpoint for parked trace %s is missing", traceID)
+		}
+		if err := attachCheckpointAgents(ctx, dag, target, focus); err != nil {
+			return err
+		}
+		enabled, err := startAgentCheckpoints(ctx, dag)
+		if err != nil {
+			return err
+		}
+		if !enabled {
+			return errors.New("automatic checkpoints unavailable for rejoined session")
+		}
+	} else {
+		agents, edges := parkedAgents(fe, parked, traceID)
+		plan := appliedRestorePlan{rebuild: fe.EncodedIDForCallDigest}
+		req := traceRestore{traceID: traceID}
+		for _, a := range agents {
+			plan.plan = append(plan.plan, dagui.RestoreEntryFromControl(a))
+			if a.Handle == focus {
+				req.agent = focus
+			}
+		}
+		if err := executeRestoreGraph(ctx, plan, target, req, edges); err != nil {
+			return err
+		}
 	}
 	carryConversationState(old, s)
 	old.retire()

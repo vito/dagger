@@ -101,10 +101,14 @@ Use /help for everyday commands and advanced options.`,
 				engineClient := eng.Client()
 				source := archive.NewClient(eng.archiveConn())
 				if listArchives {
-					if !pickArchive {
-						return listAgentArchives(ctx, source, cmd.OutOrStdout())
+					var sessions agentArchiveLister = source
+					if nestedEngineSession() == nil {
+						sessions = checkpointSessions{dag: engineClient.Dagger(), archives: source}
 					}
-					picked, err := pickAgentArchive(ctx, source, chooseArchiveWithFrontend)
+					if !pickArchive {
+						return listAgentArchives(ctx, sessions, cmd.OutOrStdout())
+					}
+					picked, err := pickAgentArchive(ctx, sessions, chooseArchiveWithFrontend)
 					if err != nil || picked == "" {
 						return err
 					}
@@ -170,7 +174,7 @@ Use /help for everyday commands and advanced options.`,
 							}
 							return
 						}
-						if resumeServable(ctx, archive.NewClient(client.EngineConn(current)), traceID, cloudTraceConfigured) {
+						if eng.Resumable() || resumeServable(ctx, archive.NewClient(client.EngineConn(current)), traceID, cloudTraceConfigured) {
 							resumeTrace.Store(&traceID)
 						}
 					},
@@ -287,7 +291,7 @@ func init() {
 	registerCommandArtifactFlags(agentCmd)
 	agentCmd.Flags().BoolVarP(&agentListMode, "list", "l", false, "List available agents")
 	agentCmd.Flags().VarP(&agentResume, "resume", "r",
-		"Restore agents from a past session's trace: a retained engine archive, falling back to Dagger Cloud. With no trace ID, pick a retained session to resume (or list them when not interactive)")
+		"Resume agents from the latest local checkpoint for a trace. Traces without a checkpoint use a retained engine archive, falling back to Dagger Cloud. With no trace ID, pick a retained session to resume (or list them when not interactive)")
 	// A bare -r resolves to the list keyword; -r <trace-id> and -r=<trace-id>
 	// both restore (resolveResumeFlags recognizes the space-separated form).
 	agentCmd.Flags().Lookup("resume").NoOptDefVal = string(agentResumeList)
@@ -344,7 +348,11 @@ func listAgentArchives(ctx context.Context, source agentArchiveLister, out io.Wr
 	for _, m := range manifests {
 		// Quoting prevents user-provided titles from injecting terminal controls
 		// or breaking a metadata row into multiple lines.
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%q\n", m.TraceID, m.State, m.StartedAt.UTC().Format(time.RFC3339), m.Title); err != nil {
+		started := "-"
+		if !m.StartedAt.IsZero() {
+			started = m.StartedAt.UTC().Format(time.RFC3339)
+		}
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%q\n", m.TraceID, m.State, started, m.Title); err != nil {
 			return err
 		}
 	}
@@ -362,7 +370,7 @@ func sortArchivesRecentFirst(manifests []archive.Manifest) {
 // archives belong to sessions still running.
 func resumableArchives(manifests []archive.Manifest) []archive.Manifest {
 	resumable := slices.DeleteFunc(slices.Clone(manifests), func(m archive.Manifest) bool {
-		return m.State != archive.StateClosed && !m.State.Unsealed()
+		return m.State != checkpointState && m.State != archive.StateClosed && !m.State.Unsealed()
 	})
 	sortArchivesRecentFirst(resumable)
 	return resumable
@@ -427,7 +435,10 @@ func archiveLabel(m archive.Manifest, loc *time.Location) string {
 	if title == "" {
 		title = "(untitled)"
 	}
-	if m.State.Unsealed() {
+	if m.StartedAt.IsZero() && m.State == checkpointState {
+		return fmt.Sprintf("Local checkpoint  %s", m.TraceID)
+	}
+	if m.State.Unsealed() || m.State == checkpointState {
 		title += " [" + string(m.State) + "]"
 	}
 	return fmt.Sprintf("%s  %s  %s", m.StartedAt.In(loc).Format("2006-01-02 15:04"), title, m.TraceID)
