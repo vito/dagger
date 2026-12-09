@@ -45,7 +45,14 @@ func TestBatteryFilesystemImage(t *testing.T) {
 	base := layer("obsolete", "old", "unchanged", "keep")
 	delta := layer(".wh.obsolete", "", "new", "added")
 	plat := Platform{OS: "linux", Architecture: "arm64", Variant: "v8"}
-	desc, err := w.writeFilesystemImage(ctx, []oci.Descriptor{base, delta}, plat)
+	last := layer("new", "edited")
+	// Materialize a previous manifest in the same CAS. The new scope must
+	// depend on its layer bytes, but not on its config or manifest.
+	prev, err := w.writeFilesystemImage(ctx, []oci.Descriptor{base, delta}, plat)
+	require.NoError(t, err)
+	clear(w.required)
+	layers := []oci.Descriptor{base, delta, last}
+	desc, err := w.writeFilesystemImage(ctx, layers, plat)
 	require.NoError(t, err)
 	var m oci.Manifest
 	wire, err := readBatteryBlob(ctx, store, desc.Digest)
@@ -53,12 +60,12 @@ func TestBatteryFilesystemImage(t *testing.T) {
 	require.NoError(t, json.Unmarshal(wire, &m))
 	require.Equal(t, 2, m.SchemaVersion)
 	require.Equal(t, oci.MediaTypeImageManifest, m.MediaType)
-	require.Equal(t, []oci.Descriptor{base, delta}, m.Layers)
+	require.Equal(t, layers, m.Layers)
 	var cfg oci.Image
 	wire, err = readBatteryBlob(ctx, store, m.Config.Digest)
 	require.NoError(t, err)
 	require.NoError(t, json.Unmarshal(wire, &cfg))
-	require.Equal(t, oci.Image{Platform: plat.Spec(), RootFS: oci.RootFS{Type: "layers", DiffIDs: []digest.Digest{base.Digest, delta.Digest}}}, cfg)
+	require.Equal(t, oci.Image{Platform: plat.Spec(), RootFS: oci.RootFS{Type: "layers", DiffIDs: []digest.Digest{base.Digest, delta.Digest, last.Digest}}}, cfg)
 
 	// Exercise the actual scoped store, including rejection of surplus pins.
 	s := store.WithVerifier(func(ctx context.Context, b []byte, blobs agentcheckpoint.BlobReader) error {
@@ -72,16 +79,20 @@ func TestBatteryFilesystemImage(t *testing.T) {
 	manifest, err := json.Marshal(desc)
 	require.NoError(t, err)
 	pins := slices.Collect(maps.Keys(w.required))
-	require.ElementsMatch(t, []digest.Digest{desc.Digest, m.Config.Digest, base.Digest, delta.Digest}, pins)
+	require.ElementsMatch(t, []digest.Digest{desc.Digest, m.Config.Digest, base.Digest, delta.Digest, last.Digest}, pins)
 	rev, err := s.Commit(ctx, "image", "", manifest, pins)
 	require.NoError(t, err)
 	_, _, scoped, err := s.LoadScoped(ctx, "image")
 	require.NoError(t, err)
+	_, err = scoped.OpenBlob(ctx, prev.Digest)
+	require.ErrorIs(t, err, agentcheckpoint.ErrCorrupt)
 	r := &BatteryReader{store: scoped}
-	for _, prefix := range []int{1, -1} {
-		ref, gotPlat, err := r.readFilesystemImage(ctx, desc, prefix)
+	img, err := r.readFilesystemImage(ctx, desc, true)
+	require.NoError(t, err)
+	require.Equal(t, plat, img.platform)
+	for _, full := range []bool{false, true} {
+		ref, err := img.importRoot(ctx, full)
 		require.NoError(t, err)
-		require.Equal(t, plat, gotPlat)
 		root := testutil.Root(t, ref)
 		read := func(name string) string {
 			b, err := os.ReadFile(filepath.Join(root, name))
@@ -89,45 +100,72 @@ func TestBatteryFilesystemImage(t *testing.T) {
 			return string(b)
 		}
 		require.Equal(t, "keep", read("unchanged"))
-		if prefix == 1 {
+		if !full {
 			require.Equal(t, "old", read("obsolete"))
 			require.NoFileExists(t, filepath.Join(root, "new"))
 		} else {
 			require.NoFileExists(t, filepath.Join(root, "obsolete"))
-			require.Equal(t, "added", read("new"))
+			require.Equal(t, "edited", read("new"))
 		}
 		require.NoError(t, ref.Release(ctx))
 	}
-	// Both prefixes are installed. A fresh receipt reader still verifies
-	// each tar once before reuse, not once per requested prefix.
+	// Both endpoints are installed. A fresh receipt reader still verifies
+	// every tar through its scope before reusing any snapshot.
 	reads := countedBatteryReads{scoped, map[digest.Digest]int{}}
 	warm := &BatteryReader{store: reads}
-	for _, prefix := range []int{1, -1} {
-		ref, _, err := warm.readFilesystemImage(ctx, desc, prefix)
+	img, err = warm.readFilesystemImage(ctx, desc, true)
+	require.NoError(t, err)
+	for _, full := range []bool{false, true} {
+		ref, err := img.importRoot(ctx, full)
 		require.NoError(t, err)
 		require.NoError(t, ref.Release(ctx))
 	}
 	require.Equal(t, 1, reads.count[base.Digest])
 	require.Equal(t, 1, reads.count[delta.Digest])
-	extra, err := store.PutBlob(ctx, bytes.NewBufferString("unreferenced"))
-	require.NoError(t, err)
-	_, err = s.Commit(ctx, "image", rev, manifest, append(slices.Clone(pins), extra))
+	require.Equal(t, 1, reads.count[last.Digest])
+	_, err = s.Commit(ctx, "image", rev, manifest, append(slices.Clone(pins), prev.Digest))
 	require.ErrorIs(t, err, agentcheckpoint.ErrCorrupt)
 	for _, d := range pins {
 		incomplete := slices.DeleteFunc(slices.Clone(pins), func(p digest.Digest) bool { return p == d })
 		_, err = s.Commit(ctx, "image", rev, manifest, incomplete)
 		require.ErrorIs(t, err, agentcheckpoint.ErrCorrupt)
 	}
-	// Even if the layer has already been installed, and only the base is
-	// requested, import verifies the full manifest through the given scope.
+	// The missing intermediate layer is installed locally. No endpoint
+	// may be returned without first checking the entire scoped closure.
 	missing := slices.DeleteFunc(slices.Clone(pins), func(p digest.Digest) bool { return p == delta.Digest })
 	_, err = store.Commit(ctx, "legacy", "", manifest, missing)
 	require.NoError(t, err)
 	_, _, scoped, err = store.LoadScoped(ctx, "legacy")
 	require.NoError(t, err)
 	r = &BatteryReader{store: scoped}
-	_, _, err = r.readFilesystemImage(ctx, desc, 1)
+	_, err = r.readFilesystemImage(ctx, desc, true)
 	require.ErrorIs(t, err, agentcheckpoint.ErrCorrupt)
+
+	t.Run("bounded workspace shape", func(t *testing.T) {
+		r := &BatteryReader{store: store}
+		empty := layer()
+		layers := []oci.Descriptor{base}
+		for len(layers) <= maxWorkspaceImageLayers {
+			d, err := w.writeFilesystemImage(ctx, layers, plat)
+			require.NoError(t, err)
+			overlay := len(layers) > 1
+			_, err = r.readFilesystemImage(ctx, d, overlay)
+			require.NoError(t, err)
+			_, err = r.readFilesystemImage(ctx, d, !overlay)
+			require.ErrorContains(t, err, "does not match workspace")
+			layers = append(layers, empty)
+		}
+		_, err := w.writeFilesystemImage(ctx, layers, plat)
+		require.ErrorContains(t, err, "invalid filesystem image layers")
+		// The read-side cap also applies to hand-authored manifests,
+		// independent of how many *distinct* blobs are pinned.
+		oversize := m
+		oversize.Layers = layers
+		d, err := w.putFilesystemMetadata(ctx, oci.MediaTypeImageManifest, oversize)
+		require.NoError(t, err)
+		_, err = r.readFilesystemImage(ctx, d, true)
+		require.ErrorContains(t, err, "invalid filesystem image manifest")
+	})
 
 	t.Run("shared base", func(t *testing.T) {
 		clean, err := w.writeFilesystemImage(ctx, []oci.Descriptor{base}, plat)

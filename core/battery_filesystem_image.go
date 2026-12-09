@@ -19,12 +19,16 @@ import (
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-// The workspace projector writes the selected parentless base and (only if
-// pending) its authorized change tar. Never infer these inputs by exporting a
+// Count the selected base as a layer. Bound the cost of reopening one
+// workspace independently of the size of its checkpoint history.
+const maxWorkspaceImageLayers = 8
+
+// The workspace projector writes the selected parentless base and its
+// authorized changes in order. Never infer these inputs by exporting a
 // workspace producer's history. The store verifies every operand at Commit.
 func (w *BatteryWriter) writeFilesystemImage(ctx context.Context, layers []oci.Descriptor, platform Platform) (oci.Descriptor, error) {
 	var zero oci.Descriptor
-	if len(layers) < 1 || len(layers) > 2 || platform.OS == "" || platform.Architecture == "" {
+	if len(layers) < 1 || len(layers) > maxWorkspaceImageLayers || platform.OS == "" || platform.Architecture == "" {
 		return zero, errors.New("battery: invalid filesystem image layers or platform")
 	}
 	// OCI omitempty would collapse a present empty list to nil, changing
@@ -119,7 +123,7 @@ func (verified filesystemTarSizes) verifyFilesystemImage(ctx context.Context, bl
 	if err := readFilesystemMetadata(ctx, blobs, desc, oci.MediaTypeImageManifest, &m); err != nil {
 		return nil, err
 	}
-	if m.SchemaVersion != 2 || m.MediaType != oci.MediaTypeImageManifest || m.Subject != nil || m.ArtifactType != "" || m.Annotations != nil || len(m.Layers) < 1 || len(m.Layers) > 2 {
+	if m.SchemaVersion != 2 || m.MediaType != oci.MediaTypeImageManifest || m.Subject != nil || m.ArtifactType != "" || m.Annotations != nil || len(m.Layers) < 1 || len(m.Layers) > maxWorkspaceImageLayers {
 		return nil, errors.New("battery: invalid filesystem image manifest")
 	}
 	var cfg oci.Image
@@ -221,12 +225,19 @@ func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, 
 			return fmt.Errorf("battery: invalid OCI filesystem tar: %w", err)
 		}
 		for key := range h.PAXRecords {
+			if strings.HasPrefix(key, "GNU.sparse.") {
+				return errors.New("battery: unsupported sparse filesystem tar member")
+			}
 			if strings.HasPrefix(key, "SCHILY.xattr.") || strings.HasPrefix(key, "LIBARCHIVE.xattr.") {
 				return errors.New("battery: nonportable filesystem tar xattrs")
 			}
 		}
 		switch h.Typeflag {
-		case tar.TypeReg, tar.TypeDir, tar.TypeSymlink, tar.TypeLink:
+		case tar.TypeReg:
+		case tar.TypeDir, tar.TypeSymlink, tar.TypeLink:
+			if h.Size != 0 {
+				return errors.New("battery: header-only filesystem tar member has a size")
+			}
 		default:
 			return fmt.Errorf("battery: unsupported filesystem tar member type %d", h.Typeflag)
 		}
@@ -238,25 +249,38 @@ func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, 
 	}
 }
 
-func (r *BatteryReader) readFilesystemImage(ctx context.Context, desc oci.Descriptor, prefix int) (bkcache.ImmutableRef, Platform, error) {
+// Overlay denotes a pending Changeset, even when the delta tar is empty.
+// The OCI manifest, not a parent receipt or snapshot, specifies that delta's
+// complete history. The workspace receipt describes only its two endpoints.
+func workspaceLayersMatch(n int, overlay bool) bool {
+	if overlay {
+		return n >= 2 && n <= maxWorkspaceImageLayers
+	}
+	return n == 1
+}
+
+func (r *BatteryReader) readFilesystemImage(ctx context.Context, desc oci.Descriptor, overlay bool) (*checkedFilesystemImage, error) {
 	if r.imageTars == nil {
 		r.imageTars = filesystemTarSizes{}
 	}
 	img, err := r.imageTars.verifyFilesystemImage(ctx, r.store, desc)
 	if err != nil {
-		return nil, Platform{}, err
+		return nil, err
 	}
-	switch prefix {
-	case 1:
-		img.chain.Layers = img.chain.Layers[:1]
-	case -1:
-	default:
-		return nil, Platform{}, fmt.Errorf("battery: invalid workspace image prefix %d", prefix)
+	if !workspaceLayersMatch(len(img.chain.Layers), overlay) {
+		return nil, errors.New("battery: filesystem image does not match workspace")
+	}
+	return img, nil
+}
+
+func (img *checkedFilesystemImage) importRoot(ctx context.Context, full bool) (bkcache.ImmutableRef, error) {
+	chain := img.chain
+	if !full {
+		chain.Layers = chain.Layers[:1]
 	}
 	q, err := CurrentQuery(ctx)
 	if err != nil {
-		return nil, Platform{}, err
+		return nil, err
 	}
-	ref, err := q.SnapshotManager().ImportChain(ctx, &img.chain)
-	return ref, img.platform, err
+	return q.SnapshotManager().ImportChain(ctx, &chain)
 }

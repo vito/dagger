@@ -59,16 +59,12 @@ func (p *batteryWorkspace) checkBacking() error {
 	return nil
 }
 
-func (p *batteryWorkspace) snapshotImages(visit func(oci.Descriptor, int) error) error {
+func (p *batteryWorkspace) snapshotImages(visit func(oci.Descriptor, bool) error) error {
 	if err := p.checkBacking(); err != nil {
 		return err
 	}
 	if p.Image != nil {
-		layers := 1
-		if p.Overlay {
-			layers++
-		}
-		return visit(*p.Image, layers)
+		return visit(*p.Image, p.Overlay)
 	}
 	return nil
 }

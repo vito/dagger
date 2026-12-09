@@ -133,7 +133,7 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 		size   int64
 		layers int
 	})
-	visitImage := func(d oci.Descriptor, wantLayers int) error {
+	visitImage := func(d oci.Descriptor, overlay bool) error {
 		if err := checkFilesystemDescriptor(d, oci.MediaTypeImageManifest); err != nil {
 			return err
 		}
@@ -146,14 +146,14 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 			v.size, v.layers = d.Size, len(img.chain.Layers)
 			images[d.Digest] = v
 		}
-		if v.size != d.Size || v.layers != wantLayers {
+		if v.size != d.Size || !workspaceLayersMatch(v.layers, overlay) {
 			return errors.New("battery: filesystem image does not match workspace")
 		}
 		return nil
 	}
 	for _, p := range states[1:] {
 		if src, ok := p.(interface {
-			snapshotImages(func(oci.Descriptor, int) error) error
+			snapshotImages(func(oci.Descriptor, bool) error) error
 		}); ok {
 			if err := src.snapshotImages(visitImage); err != nil {
 				return err

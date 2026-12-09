@@ -444,21 +444,25 @@ func (v workspaceImageView) apply(ctx context.Context, snap bkcache.ImmutableRef
 }
 
 func (r *BatteryReader) restoreGitWorkspaceImage(ctx context.Context, ws *Workspace, p *batteryWorkspace) error {
-	load := func(prefix int) (out dagql.ObjectResult[*Directory], err error) {
-		snap, platform, err := r.readFilesystemImage(ctx, *p.Image, prefix)
+	img, err := r.readFilesystemImage(ctx, *p.Image, p.Overlay)
+	if err != nil {
+		return err
+	}
+	load := func(full bool) (out dagql.ObjectResult[*Directory], err error) {
+		snap, err := img.importRoot(ctx, full)
 		if err != nil {
 			return out, err
 		}
-		d := &Directory{Platform: platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
+		d := &Directory{Platform: img.platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
 		d.SetPath("/")
 		d.SetSnapshot(snap)
-		tree := workspaceImageTree{snap, "/", platform}
+		tree := workspaceImageTree{snap, "/", img.platform}
 		if err := tree.withRoot(ctx, func(string) error { return nil }); err != nil {
 			return out, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
 		}
 		if len(p.Views) > 0 {
 			i := 0
-			if prefix == -1 {
+			if full {
 				i = len(p.Views) - 1
 			}
 			view, selected, err := p.Views[i].apply(ctx, snap)
@@ -477,7 +481,7 @@ func (r *BatteryReader) restoreGitWorkspaceImage(ctx context.Context, ws *Worksp
 		}
 		return out, nil
 	}
-	before, err := load(1)
+	before, err := load(false)
 	if err != nil {
 		return err
 	}
@@ -501,7 +505,7 @@ func (r *BatteryReader) restoreGitWorkspaceImage(ctx context.Context, ws *Worksp
 	}
 	ws.rootfs = before
 	if p.Overlay {
-		after, err := load(-1)
+		after, err := load(true)
 		if err != nil {
 			return err
 		}

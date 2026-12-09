@@ -24,7 +24,7 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 	require.NoError(t, err)
 	writer := &BatteryWriter{store: cas, required: map[digest.Digest]bool{}}
 	platform := Platform{OS: "linux", Architecture: "amd64"}
-	var image oci.Descriptor
+	var image, noOp oci.Descriptor
 	var views []workspaceImageView
 	const unchanged = "unchanged"
 	populate := func(dir string) {
@@ -84,6 +84,26 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, baseImg.chain.Layers, 1)
 		require.Equal(t, img.chain.Layers[0].Descriptor, baseImg.chain.Layers[0].Descriptor)
+		// Append a second delta. Pending changes after restore must still
+		// include tombstones from the first delta.
+		last, _ := store.BuildWith(t, top, func(dir string) {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "selected", "last"), []byte("last"), 0644))
+			require.NoError(t, os.Chtimes(filepath.Join(dir, "selected", "touch-dir"), time.Unix(43, 0), time.Unix(43, 0)))
+		})
+		upper := filepath.Join(testutil.Root(t, top), "selected")
+		final := filepath.Join(testutil.Root(t, last), "selected")
+		delta, err := writer.workspaceImageLayer(ctx, upper, final)
+		require.NoError(t, err)
+		var manifest oci.Manifest
+		require.NoError(t, readFilesystemMetadata(ctx, cas, image, oci.MediaTypeImageManifest, &manifest))
+		image, err = writer.writeFilesystemImage(ctx, append(manifest.Layers, delta), platform)
+		require.NoError(t, err)
+		views[1], err = (workspaceImageTree{last, "/selected", platform}).view(final)
+		require.NoError(t, err)
+		empty, err := writer.workspaceImageLayer(ctx, upper, upper)
+		require.NoError(t, err)
+		noOp, err = writer.writeFilesystemImage(ctx, []oci.Descriptor{manifest.Layers[0], empty}, platform)
+		require.NoError(t, err)
 		for i, layer := range img.chain.Layers {
 			b, err := cas.OpenBlob(ctx, layer.Descriptor.Digest)
 			require.NoError(t, err)
@@ -123,6 +143,10 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		require.NoError(t, err)
 		ws := &Workspace{rootfs: root, source: &WorkspaceSourceGitRef{}}
 		r := &BatteryReader{store: cas, srv: srv}
+		noOpWS := &Workspace{rootfs: root, source: &WorkspaceSourceGitRef{}}
+		require.NoError(t, r.restoreGitWorkspaceImage(ctx, noOpWS, &batteryWorkspace{Image: &noOp, Overlay: true}))
+		_, pendingNoOp := noOpWS.OverlayChanges()
+		require.True(t, pendingNoOp)
 		require.NoError(t, r.restoreGitWorkspaceImage(ctx, ws, &batteryWorkspace{Image: &image, Overlay: true, Views: views}))
 		pending, ok := ws.OverlayChanges()
 		require.True(t, ok)
@@ -148,6 +172,7 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		require.NotEmpty(t, resaved.Digest)
 		contents(after, "same-size", "xyz")
 		contents(after, "tree", "now file")
+		contents(after, "last", "last")
 		contents(after, "link", "now file")
 		final := filepath.Join(testutil.Root(t, after), "selected")
 		info, err := os.Stat(final)
@@ -163,7 +188,7 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		require.True(t, os.SameFile(a, b))
 		touch, err := os.Stat(filepath.Join(final, "touch-dir"))
 		require.NoError(t, err)
-		require.True(t, touch.ModTime().Equal(time.Unix(42, 0)))
+		require.True(t, touch.ModTime().Equal(time.Unix(43, 0)))
 		require.NoFileExists(t, filepath.Join(final, "gone"))
 		require.NoFileExists(t, filepath.Join(final, "sibling"))
 		info, err = os.Stat(filepath.Join(final, "tree"))
@@ -335,9 +360,9 @@ func TestBatteryWorkspaceImageBacking(t *testing.T) {
 	edge := snapshotEdge{Row: 1}
 	img := &oci.Descriptor{MediaType: oci.MediaTypeImageManifest, Digest: digest.FromString("image"), Size: 123}
 	for _, p := range []batteryWorkspace{{Git: edge, Overlay: true}, {Directory: edge, Image: img}, {Git: edge, Image: img, Changes: edge}} {
-		require.Error(t, p.snapshotImages(func(oci.Descriptor, int) error { t.Fatal("invalid backing opened an image"); return nil }))
+		require.Error(t, p.snapshotImages(func(oci.Descriptor, bool) error { t.Fatal("invalid backing opened an image"); return nil }))
 	}
 	for _, p := range []batteryWorkspace{{Git: edge}, {Git: edge, Changes: edge}, {Directory: edge, Changes: edge}} {
-		require.NoError(t, p.snapshotImages(func(oci.Descriptor, int) error { t.Fatal("legacy backing opened an image"); return nil }))
+		require.NoError(t, p.snapshotImages(func(oci.Descriptor, bool) error { t.Fatal("legacy backing opened an image"); return nil }))
 	}
 }
