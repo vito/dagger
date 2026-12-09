@@ -8,6 +8,10 @@ import (
 // LifecycleDebugSnapshot is a point-in-time view of session-long client records
 // and the execution runtimes that remain published by typed leases.
 type LifecycleDebugSnapshot struct {
+	// ResultInstallSets counts the per-result install sets still retained by
+	// each cache session. It is read independently of the server session
+	// list: removing a session from that list alone is not cache release.
+	ResultInstallSets   map[string]int                  `json:"result_install_sets"`
 	GeneratedAt         time.Time                       `json:"generated_at"`
 	Records             int                             `json:"records"`
 	Runtimes            int                             `json:"runtimes"`
@@ -82,6 +86,9 @@ type LifecycleRetentionReason struct {
 func (srv *Server) ClientLifecycleDebugSnapshot() LifecycleDebugSnapshot {
 	now := time.Now()
 	out := LifecycleDebugSnapshot{GeneratedAt: now}
+	if srv.engineCache != nil {
+		out.ResultInstallSets = srv.engineCache.DebugSessionResultInstallSets()
+	}
 	allLeaseCounts := make(map[string]LifecycleRetentionReason)
 	if srv.clientDBs != nil {
 		stats := srv.clientDBs.OpenStats()

@@ -182,6 +182,19 @@ type CacheDebugArbitraryCall struct {
 	Error             string `json:"error,omitempty"`
 }
 
+// DebugSessionResultInstallSets counts the result keys that still have install
+// spans in each session. Do not walk individual span records: this snapshot is
+// intended to be cheap even for very long sessions.
+func (c *Cache) DebugSessionResultInstallSets() map[string]int {
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	counts := make(map[string]int, len(c.sessionResultInstallSpans))
+	for id, results := range c.sessionResultInstallSpans {
+		counts[id] = len(results)
+	}
+	return counts
+}
+
 type CacheDebugSessionResults struct {
 	SessionID       string   `json:"session_id"`
 	SharedResultIDs []uint64 `json:"shared_result_ids"`

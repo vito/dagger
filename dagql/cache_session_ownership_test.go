@@ -701,6 +701,7 @@ func TestCacheReleasedSessionDoesNotRecreateSpanMaps(t *testing.T) {
 	c.sessionMu.Unlock()
 	assert.Assert(t, lazyBefore)
 	assert.Assert(t, installBefore)
+	assert.Equal(t, c.DebugSessionResultInstallSets()[sessionID], 1)
 
 	assert.NilError(t, c.ReleaseSession(ctx, sessionID))
 	c.sessionMu.Lock()
@@ -719,6 +720,8 @@ func TestCacheReleasedSessionDoesNotRecreateSpanMaps(t *testing.T) {
 	c.sessionMu.Unlock()
 	assert.Assert(t, !lazyRecreated)
 	assert.Assert(t, !installRecreated)
+	_, retained := c.DebugSessionResultInstallSets()[sessionID]
+	assert.Assert(t, !retained)
 }
 
 // The span a lazy result's evaluation links as the call it evaluates is the
