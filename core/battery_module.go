@@ -156,13 +156,21 @@ func (w *BatteryWriter) pinnedDangModule(ctx context.Context, mod dagql.ObjectRe
 	return payload, nil
 }
 
-func (r *BatteryReader) pinnedDangModule(ctx context.Context, data *batteryDangModule) (mod dagql.ObjectResult[*Module], err error) {
+func (data *batteryDangModule) checkedPin() (batteryDangPin, error) {
 	if data == nil {
-		return mod, fmt.Errorf("missing module descriptor")
+		return batteryDangPin{}, fmt.Errorf("missing module descriptor")
 	}
 	p, ok := batteryDangPins[data.Name]
 	if !ok || !data.validOrigin(p) || data.Commit != p.commit || data.Manifest.Empty() || data.Program.Empty() {
-		return mod, fmt.Errorf("unknown module pin or missing executable inputs for %q", data.Name)
+		return batteryDangPin{}, fmt.Errorf("unknown module pin or missing executable inputs for %q", data.Name)
+	}
+	return p, nil
+}
+
+func (r *BatteryReader) pinnedDangModule(ctx context.Context, data *batteryDangModule) (mod dagql.ObjectResult[*Module], err error) {
+	p, err := data.checkedPin()
+	if err != nil {
+		return mod, err
 	}
 	var dir dagql.ObjectResult[*Directory]
 	if err := r.srv.Select(ctx, r.srv.Root(), &dir, dagql.Selector{Field: "directory"}); err != nil {

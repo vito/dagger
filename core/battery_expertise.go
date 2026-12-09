@@ -142,14 +142,22 @@ func (w *BatteryWriter) expertise(ctx context.Context, obj dagql.ObjectResult[*E
 	return freezePayload(ctx, w, p)
 }
 
-func (r *BatteryReader) expertise(ctx context.Context, p *batteryExpertise) (dagql.ObjectResult[*Expertise], error) {
-	var zero dagql.ObjectResult[*Expertise]
+func (p *batteryExpertise) checkedField() (string, error) {
 	if p == nil || p.Module == nil || p.Identity == "" || (!p.Workspace.Empty() && !p.ContextWorkspace.Empty()) {
-		return zero, fmt.Errorf("invalid expertise descriptor")
+		return "", fmt.Errorf("invalid expertise descriptor")
 	}
 	field, ok := batteryRole(p.Module.Name, p.URI)
 	if !ok {
-		return zero, fmt.Errorf("unsupported expertise role %q for %q", p.URI, p.Module.Name)
+		return "", fmt.Errorf("unsupported expertise role %q for %q", p.URI, p.Module.Name)
+	}
+	return field, nil
+}
+
+func (r *BatteryReader) expertise(ctx context.Context, p *batteryExpertise) (dagql.ObjectResult[*Expertise], error) {
+	var zero dagql.ObjectResult[*Expertise]
+	field, err := p.checkedField()
+	if err != nil {
+		return zero, err
 	}
 	mod, err := r.pinnedDangModule(ctx, p.Module)
 	if err != nil {

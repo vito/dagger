@@ -82,8 +82,18 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 			}
 		}
 		switch p := state.(type) {
+		case *batteryExpertise:
+			if _, err := p.checkedField(); err != nil {
+				return err
+			}
+			if _, err := p.Module.checkedPin(); err != nil {
+				return err
+			}
 		case *batteryDangObject:
-			if p.Module == nil || batteryDangLayouts[p.Module.Name][p.Type] == nil {
+			if _, err := p.Module.checkedPin(); err != nil {
+				return err
+			}
+			if batteryDangLayouts[p.Module.Name][p.Type] == nil {
 				return fmt.Errorf("unknown checkpoint tool class %q", p.Type)
 			}
 			// Only the pinned class's own workspace slots are graph inputs.
