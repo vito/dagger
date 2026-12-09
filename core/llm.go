@@ -1166,6 +1166,10 @@ func (q *Query) DefaultLLMRoute(ctx context.Context, provider string) (string, s
 	if err != nil {
 		return "", "", err
 	}
+	return router.defaultLLMRoute(provider)
+}
+
+func (router *LLMRouter) defaultLLMRoute(provider string) (string, string, error) {
 	if provider != "" {
 		model := router.providerDefaultModel(LLMProvider(provider))
 		if model == "" {

@@ -64,19 +64,10 @@ func TestBatteryLiveConversation(t *testing.T) {
 	require.NoError(t, decodeSnapshotJSON(wire, &snapshot))
 	require.True(t, snapshot.State.Live)
 
-	// A recording selected via the configured default must stay offline,
-	// even though its selector is empty rather than prefixed by recording/.
-	smd, err := engine.ClientMetadataFromContext(src)
-	require.NoError(t, err)
-	smd.LLMConfig.DefaultModel = "recording/W10="
+	// An unpinned tip could have used a different client's recording.
+	// Don't turn it into a live checkpoint or substitute a new recording.
 	defaultModel, err := batteryAttach(src, srv, llm.WithModel("", ""))
 	require.NoError(t, err)
-	row, err = w.conversation(WithBatteryModel(src, "", ""), defaultModel)
-	require.NoError(t, err)
-	recording := row.Unwrap().(*frozen[*batteryConversation]).State
-	require.False(t, recording.Live)
-	require.Equal(t, smd.LLMConfig.DefaultModel, recording.Model)
-	smd.LLMConfig.DefaultModel = "claude"
 	_, err = w.conversation(WithBatteryModel(src, "", ""), defaultModel)
 	require.ErrorContains(t, err, "pin source model and provider")
 
@@ -110,6 +101,7 @@ func TestBatteryLiveConversation(t *testing.T) {
 		require.Equal(t, "destination-token", ep.AuthToken)
 		require.Equal(t, env.anthropic.BaseURL, ep.BaseURL)
 	}
+	r = &BatteryReader{srv: srv} // a fresh restore takes a new destination config snapshot
 	dmd.LLMConfig.DefaultProvider = "local"
 	dmd.LLMConfig.DefaultModel = "local-test-model"
 	dmd.LLMConfig.Providers["local"] = &engine.LLMProviderConfig{Model: "local-test-model", BaseURL: "http://127.0.0.1:1", APICompat: "openai"}

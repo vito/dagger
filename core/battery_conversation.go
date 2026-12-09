@@ -86,7 +86,10 @@ func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult
 		// the capturing client's current configuration. If an empty or
 		// recording-shaped selector now resolves to a live backend, the
 		// caller must pin its model/provider before opting into live capture.
-		if l.provider == "" && (l.model == "" || new(LLMRouter).isRecording(l.model)) {
+		if l.provider == "" && l.model == "" {
+			return nil, fmt.Errorf("battery: pin source model and provider before capturing a default route")
+		}
+		if l.provider == "" && new(LLMRouter).isRecording(l.model) {
 			route, err := l.Route(ctx)
 			if err != nil {
 				return nil, err
@@ -162,13 +165,19 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 		// Pin model and provider using only the destination's metadata.
 		// Endpoint (including credential lookup and tunnel construction)
 		// remains lazy until the restored agent actually needs inference.
-		l.model, l.provider = dst.model, dst.provider
-		if l.model == "" {
+		if r.router == nil {
 			q, err := CurrentQuery(ctx)
 			if err != nil {
 				return out, err
 			}
-			l.model, l.provider, err = q.DefaultLLMRoute(ctx, l.provider)
+			r.router, err = loadLLMRouter(ctx, q)
+			if err != nil {
+				return out, err
+			}
+		}
+		l.model, l.provider = dst.model, dst.provider
+		if l.model == "" {
+			l.model, l.provider, err = r.router.defaultLLMRoute(l.provider)
 			if err != nil {
 				return out, err
 			}
@@ -176,9 +185,12 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 				return out, fmt.Errorf("battery: no destination model configured")
 			}
 		}
-		route, err := l.Route(ctx)
+		route, err := r.router.Route(l.model, l.provider)
 		if err != nil {
 			return out, fmt.Errorf("battery: destination model: %w", err)
+		}
+		if route.Model == "" {
+			return out, fmt.Errorf("battery: no destination model configured")
 		}
 		// Keep the selector for aliases/prefixes; a resolved model ID is
 		// not another selector (e.g. openai-codex/gpt resolves to gpt).
