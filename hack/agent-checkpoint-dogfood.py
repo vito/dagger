@@ -99,6 +99,10 @@ class Provider(BaseHTTPRequestHandler):
                 assert label in last_prompt, (label, last_prompt)
                 history = [m for m in messages if m['role'] != 'system']
                 assert history[:len(state.prefix)] == state.prefix, 'restored model history differs from the committed turn'
+                # A matching prefix alone would allow a duplicated conversation
+                # between the restored messages and the new prompt.
+                if state.step == 0 and state.prefix:
+                    assert len(history) == len(state.prefix) + 1 and history[-1]['role'] == 'user', 'unexpected messages before resumed prompt'
                 # Distinct argv forces a fresh binary execution on every cycle.
                 verify = VERIFY.replace('__LABEL__', label)
                 actions = [EDIT, BUILD, verify] if label == 'build' else [verify]

@@ -31,6 +31,9 @@ func TestBatteryAgentsFreshRegistry(t *testing.T) {
 func TestAutomaticAgentCheckpoint(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "private")
 	t.Setenv("_DAGGER_AGENT_CHECKPOINT_DIR", dir)
+	// This writer-lifetime test has no live provider. Classify the seed
+	// unambiguously as a recording even before its first model step.
+	t.Setenv("_DAGGER_BATTERY_DIR", t.TempDir())
 	const tid = "1234567890abcdef1234567890abcdef"
 	const fork = "abcdefabcdef1234567890abcdef1234"
 	store, err := core.OpenBatteryStore(dir)
