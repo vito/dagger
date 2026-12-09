@@ -73,6 +73,12 @@ func (s GitAttachable) CheckoutState(ctx context.Context, req *CheckoutStateRequ
 	if req.IncludeOpeningBase {
 		res.HeadSha, res.Remotes, res.UpstreamRemote = state.headSHA, state.remotes, state.upstreamRemote
 	}
+	if len(req.VerifyPaths) != 0 {
+		res.PathsMatchHead, err = checkpointInputsClean(ctx, req.CheckoutPath, state.headSHA, req.VerifyPaths)
+		if err != nil {
+			return newCheckoutStateErrorResponse(UNKNOWN, "cannot verify checkpoint module inputs"), nil
+		}
+	}
 	return res, nil
 }
 

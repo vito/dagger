@@ -81,6 +81,38 @@ func commitFile(t *testing.T, repo, home, name, content, msg string) {
 	gitCmd(t, home, repo, "commit", "-m", msg)
 }
 
+func TestCheckpointDirtyModuleInputs(t *testing.T) {
+	repo, home := initRepo(t, "main")
+	write := func(name, body string) {
+		require.NoError(t, os.WriteFile(filepath.Join(repo, name), []byte(body), 0600))
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, "tools/nested"), 0755))
+	for _, p := range []string{"README.md", ".gitignore", "dagger.toml", "tools/nested/main.dang"} {
+		commitFile(t, repo, home, p, "initial", p)
+	}
+	check := func(want bool) {
+		t.Helper()
+		res, err := (GitAttachable{}).CheckoutState(t.Context(), &CheckoutStateRequest{CheckoutPath: repo, IncludeOpeningBase: true, VerifyPaths: []string{"dagger.toml", "dagger.lock", "tools", "tools/nested"}})
+		require.NoError(t, err)
+		require.Nil(t, res.GetError())
+		require.Equal(t, want, res.PathsMatchHead)
+	}
+	write(".gitignore", "ignored\n")
+	write("README.md", "after save")
+	write("unrelated", "scratch")
+	check(true)
+	write("tools/ignored", "untracked code input")
+	check(false)
+	require.NoError(t, os.Remove(filepath.Join(repo, "tools/ignored")))
+	gitCmd(t, home, repo, "update-index", "--assume-unchanged", "tools/nested/main.dang")
+	write("tools/nested/main.dang", "new implementation")
+	check(false)
+	write("tools/nested/main.dang", "initial")
+	check(true)
+	write("dagger.toml", "different installation")
+	check(false)
+}
+
 // checkoutDigest calls CheckoutState and asserts a digest result, returning it.
 func checkoutDigest(t *testing.T, path string) string {
 	t.Helper()

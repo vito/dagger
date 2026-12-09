@@ -552,7 +552,20 @@ func (c *Client) GitOpeningBase(ctx context.Context, checkoutPath string) (*git.
 	return c.gitCheckoutState(ctx, checkoutPath, true)
 }
 
-func (c *Client) gitCheckoutState(ctx context.Context, checkoutPath string, opening bool) (*git.CheckoutStateResponse, error) {
+// CheckGitModuleInputs verifies literal paths chosen from the opening
+// checkout's own module definitions. Older clients cannot attest a match.
+func (c *Client) CheckGitModuleInputs(ctx context.Context, checkoutPath, sha string, paths []string) error {
+	res, err := c.gitCheckoutState(ctx, checkoutPath, true, paths...)
+	if err != nil {
+		return err
+	}
+	if !res.PathsMatchHead || res.HeadSha != sha {
+		return errors.New("destination module inputs differ from HEAD or the client cannot verify them")
+	}
+	return nil
+}
+
+func (c *Client) gitCheckoutState(ctx context.Context, checkoutPath string, opening bool, paths ...string) (*git.CheckoutStateResponse, error) {
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -566,7 +579,7 @@ func (c *Client) gitCheckoutState(ctx context.Context, checkoutPath string, open
 	}
 
 	response, err := git.NewGitClient(caller.Conn()).CheckoutState(ctx, &git.CheckoutStateRequest{
-		CheckoutPath: checkoutPath, IncludeOpeningBase: opening,
+		CheckoutPath: checkoutPath, IncludeOpeningBase: opening, VerifyPaths: paths,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to query git checkout state: %w", err)

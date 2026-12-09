@@ -5,7 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
+	"path"
 	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/dagger/dagger/core/workspace"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
@@ -107,9 +114,31 @@ func (s *checkpointModuleSet) resolve(ctx context.Context, srv *dagql.Server, op
 		if err != nil {
 			return zero, fmt.Errorf("snapshot destination workspace for checkpoint tools: %w", err)
 		}
+		paths, err := checkpointConfigInputs(ctx, srv, ws.Self())
+		if err != nil {
+			return zero, err
+		}
+		check, err := checkpointModuleInputCheck(ctx, ws.Self())
+		if err != nil {
+			return zero, err
+		}
+		if err := check(paths); err != nil {
+			return zero, fmt.Errorf("verify opening tool configuration: %w", err)
+		}
 		installed, err := LoadWorkspaceModules(dagql.ContextWithServer(ctx, srv), ws)
 		if err != nil {
 			return zero, fmt.Errorf("discover destination checkpoint tools: %w", err)
+		}
+		// Definitions were loaded from the immutable opening base, never from
+		// newly introduced local code. Before using any, prove its local
+		// source operands (including transitive dependencies) still match it.
+		for _, mod := range installed.Loaded {
+			if err := checkpointSourceInputs(ws.Self(), mod.Self().GetSource(), paths, map[*ModuleSource]bool{}); err != nil {
+				return zero, err
+			}
+		}
+		if err := check(paths); err != nil {
+			return zero, fmt.Errorf("verify opening tool sources: %w", err)
 		}
 		s.modules = installed
 	}
@@ -132,6 +161,126 @@ func (s *checkpointModuleSet) resolve(ctx context.Context, srv *dagql.Server, op
 		}
 	}
 	return zero, fmt.Errorf("checkpoint module %q is not installed in the destination workspace", d.Name)
+}
+
+// Paths are derived only from the independently selected destination base.
+// Check selection metadata before discovering definitions, then check local
+// source trees before trusting the discovered set. A matching name or HEAD
+// alone says nothing about the working tree's current module implementation.
+func checkpointConfigInputs(ctx context.Context, srv *dagql.Server, ws *Workspace) (map[string]bool, error) {
+	if ws == nil || !fs.ValidPath(ws.ConfigFile) {
+		return nil, errors.New("checkpoint tools need an opening workspace config")
+	}
+	paths := map[string]bool{ws.ConfigFile: true}
+	dir := path.Dir(ws.ConfigFile)
+	lock := ws.LockFile
+	if lock == "" {
+		lock = path.Join(dir, "dagger.lock")
+	}
+	paths[workspace.CanonicalLockFilePath(lock)] = true
+	paths[workspace.LegacyLockFilePathForCanonical(lock)] = true
+	// A nearer config that didn't exist in the opening commit would change
+	// which workspace the next CLI discovers.
+	for p := path.Clean(ws.Cwd); ; p = path.Dir(p) {
+		for _, name := range []string{"dagger.toml", "dagger.json", ".env"} {
+			paths[path.Join(p, name)] = true
+		}
+		if p == "." {
+			break
+		}
+		if !fs.ValidPath(p) {
+			return nil, errors.New("invalid opening workspace cwd")
+		}
+	}
+	var config dagql.String
+	if err := srv.Select(ctx, ws.rootfs, &config, dagql.Selector{Field: "file", Args: []dagql.NamedInput{{Name: "path", Value: dagql.String(ws.ConfigFile)}}}, dagql.Selector{Field: "contents"}); err != nil {
+		return nil, err
+	}
+	cfg, err := workspace.ParseConfig([]byte(config))
+	if err != nil {
+		return nil, err
+	}
+	for _, inc := range cfg.Include {
+		if !IncludeSourceIsGit(inc.Source) {
+			p := path.Join(dir, inc.Source)
+			if !fs.ValidPath(p) || path.IsAbs(inc.Source) {
+				return nil, errors.New("checkpoint tools cannot verify an external config include")
+			}
+			paths[p] = true
+		}
+	}
+	return paths, nil
+}
+
+func checkpointModuleInputCheck(ctx context.Context, base *Workspace) (func(map[string]bool) error, error) {
+	q, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, err
+	}
+	live, err := q.CurrentWorkspace(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if live == nil {
+		return nil, errors.New("missing opening client workspace")
+	}
+	if live.IsValueWorkspace() {
+		return func(map[string]bool) error { return nil }, nil
+	} // no independent working tree
+	host, ok := live.LocalSourceHostPath()
+	if !ok || host == "" {
+		return nil, errors.New("missing opening checkout path")
+	}
+	ref, ok := base.SourceGitRef()
+	if !ok || ref.Self() == nil || ref.Self().Ref == nil {
+		return nil, errors.New("missing opening checkout commit")
+	}
+	bk, err := q.Engine(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return func(paths map[string]bool) error {
+		return bk.CheckGitModuleInputs(ctx, host, ref.Self().Ref.SHA, slices.Sorted(maps.Keys(paths)))
+	}, nil
+}
+
+func checkpointSourceInputs(ws *Workspace, src *ModuleSource, paths map[string]bool, seen map[*ModuleSource]bool) error {
+	if src == nil || seen[src] {
+		return nil
+	}
+	seen[src] = true
+	if src.Kind != ModuleSourceKindGit || src.Git == nil {
+		return errors.New("cannot verify non-Git source in installed checkpoint toolset")
+	}
+	if src.Workspace.Self() != nil || workspace.NormalizeGitRemote(src.Git.CloneRef) == WorkspaceOrigin(ws) {
+		// Nondefault source declarations may include workspace files outside
+		// their module. If the implementation isn't bounded by these trees,
+		// require a clean checkout rather than authorizing an unknown input.
+		if src.Entrypoint != nil || len(src.IncludePaths) != 0 || len(src.ConfigClients) != 0 {
+			paths["."] = true
+		}
+		for _, p := range append([]string{src.SourceRootSubpath, src.SourceSubpath}, ws.ModuleClients(src.SourceRootSubpath)...) {
+			p = path.Clean(p)
+			if !fs.ValidPath(p) || strings.ContainsAny(p, "\\\x00") {
+				return errors.New("unsafe local module source path")
+			}
+			paths[p] = true
+			for a := path.Dir(p); ; a = path.Dir(a) {
+				paths[path.Join(a, "dang.toml")] = true
+				if a == "." {
+					break
+				}
+			}
+		}
+	}
+	for _, deps := range []dagql.ObjectResultArray[*ModuleSource]{src.Dependencies, src.Toolchains} {
+		for _, dep := range deps {
+			if err := checkpointSourceInputs(ws, dep.Self(), paths, seen); err != nil {
+				return err
+			}
+		}
+	}
+	return checkpointSourceInputs(ws, src.Blueprint.Self(), paths, seen)
 }
 
 // Most Dang private state is plain SDK JSON (including nested records/maps,
