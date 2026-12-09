@@ -214,7 +214,7 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 			if result.err == nil {
 				prev = digest.Digest(result.revision)
 			} else {
-				if errors.Is(result.err, agentcheckpoint.ErrConflict) || errors.Is(result.err, agentcheckpoint.ErrIndeterminate) {
+				if errors.Is(result.err, agentcheckpoint.ErrConflict) || errors.Is(result.err, agentcheckpoint.ErrIndeterminate) || errors.Is(result.err, agentcheckpoint.ErrCorruptHead) {
 					// We no longer know the head. Don't keep generating orphaned
 					// inputs for writes that cannot safely advance it.
 					fenced = result.err

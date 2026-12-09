@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,7 +13,7 @@ import (
 )
 
 func TestCheckpointFenceAfterLostHead(t *testing.T) {
-	for _, reason := range []error{agentcheckpoint.ErrConflict, agentcheckpoint.ErrIndeterminate} {
+	for _, reason := range []error{agentcheckpoint.ErrConflict, agentcheckpoint.ErrIndeterminate, agentcheckpoint.ErrCorruptHead} {
 		t.Run(reason.Error(), func(t *testing.T) {
 			var attempts atomic.Int32
 			w := newAgentCheckpointWriter(t.Context(), "test", "", func(context.Context, digest.Digest) (string, error) {
@@ -37,14 +38,18 @@ func TestCheckpointTeardownDeadline(t *testing.T) {
 		<-resume // model an uninterruptible filesystem call
 		return "", ctx.Err()
 	}, func() { close(released) })
-	t.Cleanup(func() { close(resume); <-w.done })
+	unblock := sync.OnceFunc(func() { close(resume); <-w.done })
+	t.Cleanup(unblock)
 	ars := NewAgentRuntimes()
 	ars.checkpoint.Store(w)
 	ars.notifyCheckpoint()
 	<-entered
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	_, err := ars.CloseControl(ctx)
+	witness, err := ars.CloseControl(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, witness, "checkpoint IO cannot invalidate control revisions")
+	err = ars.KillAll(ctx, context.Canceled)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	select {
 	case <-released:

@@ -1423,7 +1423,9 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 			slog.Warn("error stopping agents", "error", err)
 			killErr := fmt.Errorf("stop session agents: %w", err)
 			errs = errors.Join(errs, killErr)
-			archiveErrs = errors.Join(archiveErrs, killErr)
+			// The producer witness above already records whether all
+			// control revisions settled. Later cleanup (including joining a
+			// checkpoint writer) cannot change that cut.
 		}
 	}
 

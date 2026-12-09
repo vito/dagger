@@ -24,6 +24,9 @@ import (
 var (
 	ErrConflict = errors.New("checkpoint head changed")
 	ErrCorrupt  = errors.New("corrupt checkpoint")
+	// ErrCorruptHead means Commit could not validate the existing head,
+	// not that it rejected the caller's proposed next revision.
+	ErrCorruptHead = errors.New("corrupt checkpoint head")
 	// ErrIndeterminate means the head may have changed, but publication could
 	// not be confirmed. Reconcile the head before retrying. No receipt was issued.
 	ErrIndeterminate = errors.New("checkpoint publication indeterminate")
@@ -357,6 +360,9 @@ func (s *Store) publish(ctx context.Context, expected digest.Digest, r revision,
 	}
 	defer lock.Unlock()
 	prev, _, err := s.Load(ctx, name)
+	if errors.Is(err, ErrCorrupt) {
+		return "", fmt.Errorf("%w: %w", ErrCorruptHead, err)
+	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}

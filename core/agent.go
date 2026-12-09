@@ -1258,6 +1258,12 @@ func (ars *AgentRuntimes) MessageResponse(ctx context.Context, msg *AgentMessage
 // the error reports the stuck loop, but teardown never stays half-done.
 func (ars *AgentRuntimes) KillAll(ctx context.Context, cause error) error {
 	_, err := ars.closeControl(ctx, cause)
+	if writer := ars.checkpoint.Load(); writer != nil {
+		if stopErr := writer.stop(ctx); stopErr != nil {
+			return errors.Join(err, fmt.Errorf("join agent checkpoint writer: %w", stopErr))
+		}
+		ars.checkpoint.CompareAndSwap(writer, nil)
+	}
 	return err
 }
 

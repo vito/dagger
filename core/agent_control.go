@@ -244,18 +244,18 @@ func (ars *AgentRuntimes) closeControl(ctx context.Context, cause error) (map[st
 	defer ars.closeMu.Unlock()
 	ars.mu.Lock()
 	ars.closing = true
-	writer := ars.checkpoint.Swap(nil)
+	if writer := ars.checkpoint.Load(); writer != nil {
+		// A checkpoint cannot advance control revisions. Cancel it now so
+		// it unwinds concurrently, but don't consume the archive seal's
+		// deadline waiting on its filesystem. KillAll joins it separately.
+		writer.cancel()
+	}
 	entries := make([]*AgentRuntime, 0, len(ars.entries))
 	for _, rt := range ars.entries {
 		entries = append(entries, rt)
 	}
 	ars.mu.Unlock()
 	var stopErrs error
-	if writer != nil {
-		if err := writer.stop(ctx); err != nil {
-			stopErrs = fmt.Errorf("stop agent checkpoint writer: %w", err)
-		}
-	}
 	// Freeze every endpoint before stopping any: teardown notifications must
 	// not enqueue new work and change another agent's pre-teardown state.
 	for _, rt := range entries {
