@@ -106,7 +106,11 @@ func (w *BatteryWriter) describeModule(ctx context.Context, mod dagql.ObjectResu
 		// Keep that representation on subsequent saves, rechecking the pin.
 		if m := mod.Self(); m != nil && m.GetSource() != nil {
 			src := m.GetSource()
-			if p, ok := batteryDangPins[m.Name()]; ok && src.DangVersion == "" && src.Git != nil && src.Git.Commit == p.commit {
+			sourceCall, err := m.Source.Value.ResultCall()
+			if err != nil {
+				return nil, err
+			}
+			if p, ok := batteryDangPins[m.Name()]; ok && sourceCall != nil && sourceCall.Kind == dagql.ResultCallKindSynthetic && sourceCall.SyntheticOp == "batteryState" && src.Git != nil && src.Git.Commit == p.commit {
 				return w.pinnedDangModule(ctx, mod)
 			}
 		}

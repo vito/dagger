@@ -121,7 +121,7 @@ func (o *batteryOpeningCheckout) snapshot(ctx context.Context, srv *dagql.Server
 		// The live workspace's user-config key names origin, not necessarily
 		// the remote its branch tracks. Compare the actual captured remote.
 		probeCtx := context.WithValue(ctx, cleanOpeningCaptureKey{}, true)
-		if err := srv.Select(probeCtx, live, &v, dagql.Selector{Field: "snapshot"}, dagql.Selector{Field: "withUserConfig"}); err != nil {
+		if err := srv.Select(probeCtx, live, &v, dagql.Selector{Field: "withUserConfig"}, dagql.Selector{Field: "snapshot"}); err != nil {
 			return v, fmt.Errorf("snapshot opening checkout: %w", err)
 		}
 		match, err := checkoutMatch(ctx, v.Self())
