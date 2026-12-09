@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/dagger/dagger/dagql"
@@ -53,6 +54,9 @@ func (d *batteryConversation) liveDestination(ctx context.Context) (batteryModel
 	if !ok {
 		return batteryModel{}, fmt.Errorf("battery: live conversation requires a local destination model binding")
 	}
+	if os.Getenv("_DAGGER_BATTERY_DIR") != "" {
+		return batteryModel{}, fmt.Errorf("battery: live conversations disabled on a recording-only engine")
+	}
 	if d.Model != "" || d.Provider != "" || d.Effort != "" {
 		return batteryModel{}, fmt.Errorf("battery: unexpected source route on live conversation")
 	}
@@ -81,23 +85,27 @@ func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult
 	}
 	d := batteryConversation{Owner: l.OwnerAgentHandle, NoDefaultPrompt: l.disableDefaultSystemPrompt, MaxSteps: l.maxSteps, Messages: l.Messages}
 	_, local := ctx.Value(batteryModelKey{}).(batteryModel)
-	if local && !l.batteryRecordingOnly {
-		// Never upgrade an ambiguous recording selector to live based on
-		// the capturing client's current configuration. If an empty or
-		// recording-shaped selector now resolves to a live backend, the
-		// caller must pin its model/provider before opting into live capture.
+	if local && !l.batteryRecordingOnly && os.Getenv("_DAGGER_BATTERY_DIR") == "" {
+		// The capturing client's configuration need not be the one that
+		// served this conversation. Never guess that a default is live.
 		if l.provider == "" && l.model == "" {
 			return nil, fmt.Errorf("battery: pin source model and provider before capturing a default route")
 		}
 		if l.provider == "" && new(LLMRouter).isRecording(l.model) {
-			route, err := l.Route(ctx)
-			if err != nil {
-				return nil, err
+			// Only the source's memo can distinguish a recording from a
+			// local provider serving a recording-shaped model name. Read
+			// its kind, never its endpoint configuration or credentials.
+			l.endpointMtx.Lock()
+			route := l.endpoint
+			l.endpointMtx.Unlock()
+			if route == nil || route.Model != l.model {
+				return nil, fmt.Errorf("battery: pin source provider before capturing an ambiguous route")
 			}
-			if _, recording := route.Client.(*RecordedResponseProvider); !recording {
-				return nil, fmt.Errorf("battery: pin source model and provider before capturing an ambiguous route")
+			if _, recording := route.Client.(*RecordedResponseProvider); recording {
+				d.Model, d.Effort = l.model, l.reasoningEffort
+			} else {
+				d.Live = true
 			}
-			d.Model, d.Effort = route.Model, l.reasoningEffort
 		} else {
 			d.Live = true
 		}

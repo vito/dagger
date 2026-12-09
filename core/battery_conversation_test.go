@@ -103,7 +103,7 @@ func TestBatteryLiveConversation(t *testing.T) {
 	}
 	r = &BatteryReader{srv: srv} // a fresh restore takes a new destination config snapshot
 	dmd.LLMConfig.DefaultProvider = "local"
-	dmd.LLMConfig.DefaultModel = "local-test-model"
+	dmd.LLMConfig.DefaultModel = "llama" // aliases behave as on an ordinary llm()
 	dmd.LLMConfig.Providers["local"] = &engine.LLMProviderConfig{Model: "local-test-model", BaseURL: "http://127.0.0.1:1", APICompat: "openai"}
 	restored, err := r.conversation(WithBatteryModel(dst, "", ""), snapshot.State)
 	require.NoError(t, err)
@@ -111,7 +111,12 @@ func TestBatteryLiveConversation(t *testing.T) {
 	route, err := restored.Self().Route(dst)
 	require.NoError(t, err)
 	require.Equal(t, Local, route.Provider)
-	require.Equal(t, "local-test-model", route.Model)
+	require.Equal(t, modelDefaultMeta, route.Model)
+	dmd.LLMConfig.DefaultProvider, dmd.LLMConfig.DefaultModel = "anthropic", "next-model"
+	second, err := r.conversation(WithBatteryModel(dst, "", ""), snapshot.State)
+	require.NoError(t, err)
+	require.Equal(t, restored.Self().model, second.Self().model)
+	require.Equal(t, restored.Self().provider, second.Self().provider)
 
 	// A destination recording has no provider string. A later change to
 	// the local backend must not start sending that recording's history.
@@ -126,4 +131,12 @@ func TestBatteryLiveConversation(t *testing.T) {
 	bad.Model = "unexpected-model"
 	_, err = r.conversation(WithBatteryModel(dst, "", ""), &bad)
 	require.ErrorContains(t, err, "unexpected source route")
+
+	// The legacy engine-wide offline restriction wins even if the new
+	// auto-checkpoint path is also enabled.
+	t.Setenv("_DAGGER_BATTERY_DIR", t.TempDir())
+	_, err = r.conversation(WithBatteryModel(dst, "claude", "anthropic"), snapshot.State)
+	require.ErrorContains(t, err, "recording-only engine")
+	_, err = w.conversation(WithBatteryModel(src, "", ""), source)
+	require.ErrorContains(t, err, "keyless recording")
 }
