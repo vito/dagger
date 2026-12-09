@@ -237,7 +237,9 @@ func (s *Store) verifyRequired(ctx context.Context, manifest []byte, required []
 		r.allowed[d] = false
 	}
 	if s.verify != nil {
-		if err := s.verify(ctx, manifest, verifyingBlobs{r}); err != nil {
+		// A codec may use its input as scratch. It must not modify the
+		// receipt bytes published by Commit/Import or returned by Load.
+		if err := s.verify(ctx, bytes.Clone(manifest), verifyingBlobs{r}); err != nil {
 			return nil, err
 		}
 		for d, seen := range r.allowed {

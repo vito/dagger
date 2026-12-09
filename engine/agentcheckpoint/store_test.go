@@ -92,11 +92,15 @@ func TestImportRevisionWithoutHistory(t *testing.T) {
 	body, err := os.ReadFile(filepath.Join(source.base, "revisions", id.Encoded()))
 	require.NoError(t, err)
 
-	dest := newStore(t)
-	_, err = dest.ImportRevision(ctx, "label", id, body)
+	opaque := newStore(t)
+	putBlob(t, opaque, "current data")
+	_, err = opaque.ImportRevision(ctx, "label", id, body)
 	require.Error(t, err, "an opaque store cannot attest this receipt")
-	dest = dest.WithVerifier(func(ctx context.Context, manifest []byte, r BlobReader) error {
+	_, _, err = opaque.Load(ctx, "label")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	dest := newStore(t).WithVerifier(func(ctx context.Context, manifest []byte, r BlobReader) error {
 		f, err := r.OpenBlob(ctx, digest.Digest(manifest))
+		clear(manifest) // simulate a decoder that uses its argument as scratch
 		if err != nil {
 			return err
 		}
