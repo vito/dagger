@@ -83,6 +83,13 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 			}
 		}
 		switch p := state.(type) {
+		case *batteryConversation:
+			// A normal store reader (including transfer) is recording-only.
+			if p.Live {
+				if _, err := p.liveDestination(ctx); err != nil {
+					return err
+				}
+			}
 		case *batteryExpertise:
 			if _, err := p.checkedField(); err != nil {
 				return err

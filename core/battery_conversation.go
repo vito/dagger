@@ -2,16 +2,25 @@ package core
 
 import (
 	"context"
-
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/dagger/dagger/dagql"
 )
 
+type batteryModelKey struct{}
+type batteryModel struct{ model, provider string }
+
+// WithBatteryModel opts a local capture or restore into live conversations.
+// The selectors come from the destination, never the checkpoint. Empty
+// selectors request the destination's configured default; without this
+// explicit opt-in a reader or writer supports keyless recordings only.
+func WithBatteryModel(ctx context.Context, model, provider string) context.Context {
+	return context.WithValue(ctx, batteryModelKey{}, batteryModel{model, provider})
+}
+
 func batteryRecordingEndpoint(model, provider, effort string) (*LLMEndpoint, error) {
-	if provider != "" || (!strings.HasPrefix(model, "recording/") && !strings.HasPrefix(model, "recording-")) {
+	if provider != "" || !new(LLMRouter).isRecording(model) {
 		return nil, fmt.Errorf("battery: only keyless recording models without provider overrides are supported")
 	}
 	ep, err := new(LLMRouter).routeRecordingModel(model)
@@ -24,6 +33,9 @@ func batteryRecordingEndpoint(model, provider, effort string) (*LLMEndpoint, err
 }
 
 type batteryConversation struct {
+	// Live carries no source routing data. Model, Provider and Effort
+	// belong to the older, self-contained recording representation only.
+	Live                           bool `json:"live,omitempty"`
 	Model, Provider, Effort, Owner string
 	NoDefaultPrompt                bool
 	MaxSteps                       int
@@ -33,6 +45,18 @@ type batteryConversation struct {
 	Skills                         []batterySkill
 	Expertise                      []snapshotEdge
 }
+
+func (d *batteryConversation) liveDestination(ctx context.Context) (batteryModel, error) {
+	dst, ok := ctx.Value(batteryModelKey{}).(batteryModel)
+	if !ok {
+		return batteryModel{}, fmt.Errorf("battery: live conversation requires a local destination model binding")
+	}
+	if d.Model != "" || d.Provider != "" || d.Effort != "" {
+		return batteryModel{}, fmt.Errorf("battery: unexpected source route on live conversation")
+	}
+	return dst, nil
+}
+
 type batterySkill struct {
 	Value snapshotEdge
 	Owner string
@@ -46,9 +70,6 @@ type batteryTool struct {
 
 func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult[*LLM]) (dagql.AnyObjectResult, error) {
 	l := res.Self()
-	if _, err := batteryRecordingEndpoint(l.model, l.provider, l.reasoningEffort); err != nil {
-		return nil, err
-	}
 	if len(l.ComposingExpertise) != 0 {
 		return nil, fmt.Errorf("battery: composition still in progress")
 	}
@@ -56,7 +77,16 @@ func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult
 	if m == nil || len(m.mcpServers) != 0 || m.standalone || m.scopeBase.Self() != nil || m.continuation.Self() != nil || m.selfLLM.Self() != nil || m.stateChanged || m.returned || m.lastResult != nil {
 		return nil, fmt.Errorf("battery: live or unsupported MCP state")
 	}
-	d := batteryConversation{Model: l.model, Provider: l.provider, Effort: l.reasoningEffort, Owner: l.OwnerAgentHandle, NoDefaultPrompt: l.disableDefaultSystemPrompt, MaxSteps: l.maxSteps, Messages: l.Messages}
+	d := batteryConversation{Owner: l.OwnerAgentHandle, NoDefaultPrompt: l.disableDefaultSystemPrompt, MaxSteps: l.maxSteps, Messages: l.Messages}
+	_, local := ctx.Value(batteryModelKey{}).(batteryModel)
+	if !local || l.batteryRecordingOnly || new(LLMRouter).isRecording(l.model) {
+		if _, err := batteryRecordingEndpoint(l.model, l.provider, l.reasoningEffort); err != nil {
+			return nil, err
+		}
+		d.Model, d.Provider, d.Effort = l.model, l.provider, l.reasoningEffort
+	} else {
+		d.Live = true
+	}
 	var err error
 	if m.workspace.Self() != nil {
 		d.Workspace, err = w.edge(ctx, m.workspace)
@@ -98,9 +128,6 @@ func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult
 	return freezePayload(ctx, w, &d)
 }
 func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation) (out dagql.ObjectResult[*LLM], err error) {
-	if _, err := batteryRecordingEndpoint(d.Model, d.Provider, d.Effort); err != nil {
-		return out, err
-	}
 	for i, m := range d.Messages {
 		if m == nil {
 			return out, fmt.Errorf("nil message %d", i)
@@ -109,7 +136,28 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 			return out, err
 		}
 	}
-	l := &LLM{batteryRecordingOnly: true, model: d.Model, provider: d.Provider, reasoningEffort: d.Effort, maxSteps: d.MaxSteps, disableDefaultSystemPrompt: d.NoDefaultPrompt, OwnerAgentHandle: d.Owner, Messages: d.Messages, mcp: newMCP(), endpointMtx: new(sync.Mutex)}
+	l := &LLM{maxSteps: d.MaxSteps, disableDefaultSystemPrompt: d.NoDefaultPrompt, OwnerAgentHandle: d.Owner, Messages: d.Messages, mcp: newMCP(), endpointMtx: new(sync.Mutex)}
+	if d.Live {
+		dst, err := d.liveDestination(ctx)
+		if err != nil {
+			return out, err
+		}
+		// Pin model and provider using only the destination's metadata.
+		// Endpoint (including credential lookup and tunnel construction)
+		// remains lazy until the restored agent actually needs inference.
+		l.model, l.provider = dst.model, dst.provider
+		route, err := l.Route(ctx)
+		if err != nil {
+			return out, fmt.Errorf("battery: destination model: %w", err)
+		}
+		l.model, l.provider = route.Model, string(route.Provider)
+	} else {
+		if _, err := batteryRecordingEndpoint(d.Model, d.Provider, d.Effort); err != nil {
+			return out, err
+		}
+		l.model, l.provider, l.reasoningEffort = d.Model, d.Provider, d.Effort
+		l.batteryRecordingOnly = true
+	}
 	l.mcp.ownerAgent = d.Owner
 	if !d.Workspace.Empty() {
 		v, err := r.valueOfType(ctx, d.Workspace, "Workspace")
