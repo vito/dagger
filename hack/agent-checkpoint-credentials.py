@@ -255,7 +255,11 @@ class Credentials:
             actual = history[-1]['content']
             if name == 'gh':
                 assert self.auth == ([True] if self.expected else []), 'unexpected authenticated request count before model reply'
-            assert re.search(re.escape(expected), actual, re.I), f'{name}: {actual[:1000]}'
+            if isinstance(expected, list):
+                rows = [json.loads(row) for row in re.findall(r'^SNAPSHOT=(.*)$', actual, re.M)]
+                assert rows == expected, f'{label}: wrong workspace snapshot: {rows!r}'
+            else:
+                assert re.search(re.escape(expected), actual, re.I), f'{name}: {actual[:1000]}'
         if step == len(actions):
             text = 'VERIFIED-' + label
             state.prefix = history + [{'role': 'assistant', 'content': text}]
@@ -392,7 +396,8 @@ class Away(Credentials):
         image_hash = hashlib.sha256(self.image['3.22'][1]).hexdigest()
         with lock.open('a') as f:
             f.write(f'["","oci-sha",["docker.io/library/unrelated:test"],"sha256:{image_hash}"]\n')
-        self.lock = lock.read_text().rstrip('\n')
+        self.lock = lock.read_text()
+        self.toml = Path('dagger.toml').read_text()
         assert git('diff', '--name-only') == 'dagger.lock'
         assert git('check-ignore', 'out') == 'out'
 
@@ -402,11 +407,15 @@ class Away(Credentials):
             actions.insert(1, ('DangEval', {'source': 'ws = ws.withNewFile("out", "pending\\u0000binary", permissions: 493)'}, 'ws written'))
         # Do not mistake an ID, a displayed transcript, or B's current
         # files for a working tool: read the pending bytes/mode and walk Git.
-        verify = '''print(ws.git.head.log.{{sha}}.map { c => c.sha }.join(","))
-print(JSON.encode(ws.file("out").contents))
-print(toString(ws.file("out").stat.permissions))
-print(ws.file("dagger.lock").contents)'''
-        actions.append(('DangEval', {'source': verify}, ','.join(self.history) + '\n"pending\\u0000binary"\n493\n' + self.lock))
+        checks = [('ws.git.head.log.{{sha}}.map { c => c.sha }', self.history),
+                  ('ws.file("main.go").contents', self.edit),
+                  ('ws.file("out").contents', 'pending\0binary'),
+                  ('ws.file("out").stat.permissions', 0o755),
+                  ('ws.file("dagger.lock").contents', self.lock),
+                  ('ws.file("dagger.toml").contents', self.toml),
+                  ('ws.directory("/").exists("untracked")', False)]
+        verify = '\n'.join(f'print("SNAPSHOT=" + JSON.encode({expr}))' for expr, _ in checks)
+        actions.append(('DangEval', {'source': verify}, [expected for _, expected in checks]))
         return actions
 
     @contextmanager
@@ -420,13 +429,16 @@ print(ws.file("dagger.lock").contents)'''
         def snapshot():
             # Include untracked/ignored files, empty directories, and Git
             # config, refs, and index. Don't run git status (refreshes index).
-            return {str(p): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
-                    for p in Path('.').rglob('*')}
+            return {str(p): (p.lstat().st_mode, p.read_bytes() if p.is_file() else None)
+                    for root in (self.source, self.empty, self.other) if root.exists()
+                    for p in (root, *root.rglob('*'))}
         before = snapshot()
-        yield
-        after = snapshot()
-        changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
-        assert not changed, f'{label}: CLI wrote host paths: {changed}'
+        try:
+            yield
+        finally:
+            after = snapshot()
+            changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+            assert not changed, f'{label}: CLI wrote host paths: {changed}'
         print(f'{label}: cwd={Path.cwd().name}, host unchanged', flush=True)
 
 
