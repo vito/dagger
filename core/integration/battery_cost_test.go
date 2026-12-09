@@ -165,6 +165,27 @@ exec /usr/local/bin/dagger-entrypoint.sh "$@"`
 			summarize("edit_and_materialize", turns)
 			sample(fmt.Sprintf("edit=%t,i=%d", edit, n), edit && saves)
 		}
+		if saves {
+			// Same store AND same warm engine, but a fresh session/registry,
+			// after all source retention observations (thaw creates live rows).
+			start := time.Now()
+			warm := batteryConnect(ctx, t, ep, nil)
+			connected := time.Now()
+			var loaded struct{ Revision string }
+			batteryQuery(ctx, t, warm, `{revision:__batteryLoad(name:"cost")}`, nil, &loaded)
+			require.Equal(t, rev, loaded.Revision)
+			ready := time.Now()
+			a := batteryLookup(ctx, t, warm, "bench")
+			_, err := a.Resume(ctx)
+			require.NoError(t, err)
+			batterySend(ctx, t, a, "inspect")
+			done := time.Now()
+			got, err := a.Snapshot().Transcript(ctx)
+			require.NoError(t, err)
+			require.Contains(t, got, "edit 100")
+			t.Logf("BENCH warm_engine connect=%s load=%s loaded_to_stateful_reply=%s connect_to_stateful_reply=%s", connected.Sub(start), ready.Sub(connected), done.Sub(ready), done.Sub(start))
+			_ = warm.Close()
+		}
 		_, err = svc.Stop(ctx, core.ServiceStopOpts{Kill: true})
 		require.NoError(t, err)
 		_, _ = tunnel.Stop(ctx)
