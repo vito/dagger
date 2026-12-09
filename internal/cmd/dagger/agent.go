@@ -47,8 +47,9 @@ save it as your default, and /logout to disconnect a saved account.
 Use /help for everyday commands and advanced options.
 
 The engine checkpoints at safe turn boundaries. To check progress, filter its
-logs for 'agent checkpoint '. 'receipt committed' confirms a durable save;
-'approved session retired' and 'rejoin installed' confirm a session change.
+logs for 'agent checkpoint '. 'receipt committed' confirms a durable save.
+'approved session retired' marks teardown; 'rejoin installed' marks the
+checkpoint loaded in the next engine session, before the CLI attaches.
 Use dagger agent -r to resume.`,
 	Args: cobra.ArbitraryArgs,
 	Annotations: map[string]string{
