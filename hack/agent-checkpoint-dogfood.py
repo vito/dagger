@@ -33,7 +33,9 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
+
+LOOPBACK = build_opener(ProxyHandler({}))
 
 DEBUG = 'http://127.0.0.1:6060'
 CONSOLE = 'http://127.0.0.1:6061'
@@ -51,11 +53,11 @@ print("added=" + JSON.encode(ws.git.uncommitted.addedPaths))
 print("source=" + JSON.encode(ws.file("main.go").contents))
 print("mode=" + toString(f.stat.permissions))
 print("digest=" + f.digest(excludeMetadata: true))
-print(container.withFile("/out", f).withExec(["/out"]).stderr)'''
+print(container.withFile("/out", f).withExec(["/out", "__LABEL__"]).stderr)'''
 
 
 def request(url, data=None):
-    with urlopen(url, data=data.encode() if data is not None else None, timeout=15) as r:
+    with LOOPBACK.open(url, data=data.encode() if data is not None else None, timeout=15) as r:
         return r.read().decode('utf-8', 'replace')
 
 
@@ -95,15 +97,20 @@ class Provider(BaseHTTPRequestHandler):
             else:
                 label = state.label
                 assert label in last_prompt, (label, last_prompt)
-                history = [m.get('content') for m in messages if m['role'] == 'assistant' and isinstance(m.get('content'), str) and m['content'].startswith('VERIFIED-')]
-                assert history == state.markers, (history, state.markers)
-                actions = [EDIT, BUILD, VERIFY] if label == 'build' else [VERIFY]
+                history = [m for m in messages if m['role'] != 'system']
+                assert history[:len(state.prefix)] == state.prefix, 'restored model history differs from the committed turn'
+                # Distinct argv forces a fresh binary execution on every cycle.
+                verify = VERIFY.replace('__LABEL__', label)
+                actions = [EDIT, BUILD, verify] if label == 'build' else [verify]
                 assert state.step <= len(actions)
                 if state.step:
                     assert messages[-1]['role'] == 'tool' and messages[-1]['tool_call_id'] == f'{label}-{state.step-1}', messages[-1]
                     result = messages[-1]['content']
                     print(f'tool result {label}/{state.step}: {result[:800]}', flush=True)
                     assert not result.startswith('error:') and 'error:' not in result[:200], result
+                    if state.step < len(actions):
+                        path = 'main.go' if state.step == 1 else 'out'
+                        assert 'ws written' in result and path in result, result
                     if state.step == len(actions):
                         assert f'head={state.head}' in result and 'modified=["main.go"]' in result, result
                         assert 'source=' + json.dumps('package main\nfunc main() { println("LANTERN-BINARY") }\n') in result, result
@@ -117,6 +124,7 @@ class Provider(BaseHTTPRequestHandler):
                     text = None
                 else:
                     text = 'VERIFIED-' + label
+                    state.prefix = history + [{'role': 'assistant', 'content': text}]
                 state.step += 1
             msg = {'role': 'assistant', 'content': text}
             if calls:
@@ -193,7 +201,6 @@ def session(server, env, pid, label, trace=None):
                 request(CONSOLE + '/key', 'enter')
                 until(lambda: healthy() and 'VERIFIED-' + label in request(CONSOLE + '/screen'), 150)
                 server.prior = 'VERIFIED-' + label
-                server.markers.append(server.prior)
                 if not server.smoke:
                     live_trace = until(lambda: committed_turn(Path(env['HOME']) / 'checkpoints', server.prior), 12)
             sample(label + '-live', pid, True)
@@ -244,7 +251,7 @@ def run(home, cycles, smoke):
     git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
     server = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
     server.smoke = smoke
-    server.markers = []
+    server.prefix = []
     server.head, server.digest, server.prior = git('rev-parse', 'HEAD'), None, None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     cli_env = {'HOME': home, 'PATH': os.environ['PATH'], 'DAGGER_PROGRESS': 'tty',
@@ -259,7 +266,9 @@ def run(home, cycles, smoke):
         # using archive reconstruction rather than the receipt must fail.
         (state_dir / 'telemetry').mkdir()
         (state_dir / 'telemetry/archives').touch()
-    engine_env = {'PATH': os.environ['PATH'], 'HOME': home, '_DAGGER_AGENT_CHECKPOINT_DIR': home + '/checkpoints'}
+    engine_env = {'PATH': os.environ['PATH'], 'HOME': home}
+    if not smoke:
+        engine_env['_DAGGER_AGENT_CHECKPOINT_DIR'] = home + '/checkpoints'
     with tempfile.TemporaryFile() as log:
         engine = subprocess.Popen(['dagger-entrypoint.sh', '--network-name', 'dogfood', '--network-cidr', '10.90.0.0/16', '--addr', 'tcp://127.0.0.1:1234', '--debugaddr', '127.0.0.1:6060'], env=engine_env, stdout=log, stderr=log)
         try:
@@ -297,5 +306,7 @@ if __name__ == '__main__':
     parser.add_argument('--cycles', type=int, default=3)
     parser.add_argument('--smoke', action='store_true', help='test the workload only; no restore')
     args = parser.parse_args()
+    if args.cycles < 1:
+        parser.error('--cycles must be positive (use --smoke for workload-only)')
     with tempfile.TemporaryDirectory() as home:
         run(home, args.cycles, args.smoke)
