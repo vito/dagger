@@ -131,13 +131,20 @@ class Service(BaseHTTPRequestHandler):
             mime, data = f.image[match[1]]
             headers['Docker-Content-Digest'] = 'sha256:' + hashlib.sha256(data).hexdigest()
         else:
-            match = re.fullmatch(r'/(work|vito/agents)(?:\.git)?/(info/refs|git-upload-pack)', path)
+            match = re.fullmatch(r'/(work|vito/agents|other/agents)(?:\.git)?/(info/refs|git-upload-pack)', path)
             if not match or (self.command == 'GET') != (match[2] == 'info/refs'):
                 self.send_error(404)
                 return
+            if match[1] == 'other/agents':
+                # Serve B normally. Even a speculative load that discards
+                # its result (before dispatching A) is a test failure.
+                if not hasattr(f, 'other_requests'):
+                    self.send_error(404)
+                    return
+                f.other_requests.append(path)
             advertise = self.command == 'GET'
             cmd = ['git', 'upload-pack', '--stateless-rpc'] + (['--advertise-refs'] if advertise else [])
-            repo = f.home / ('work.git' if match[1] == 'work' else 'agents.git')
+            repo = f.home / {'work': 'work.git', 'vito/agents': 'agents.git', 'other/agents': 'other.git'}[match[1]]
             data = subprocess.check_output(cmd + [repo], input=self.rfile.read(int(self.headers.get('Content-Length', 0))))
             if advertise:
                 data = b'001e# service=git-upload-pack\n0000' + data
@@ -372,14 +379,15 @@ class Away(Credentials):
         assert original.count(needle) == 1
         code.write_text(original.replace(needle, '    if (!args.isEmpty) { return "WRONG-PIN-B" }\n' + needle))
         git('-C', alt, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qam', 'Different gh implementation')
-        # Fetch into the private mirror, never push to the named remote.
-        git('--git-dir', self.home / 'agents.git', 'fetch', alt, 'HEAD:refs/heads/other')
+        # A separate loopback URL makes even a discarded load of B visible.
+        self.other_requests = []
+        git('clone', '--bare', alt, self.home / 'other.git')
         alt_pin = git('-C', alt, 'rev-parse', 'HEAD')
         assert alt_pin != PIN
         shutil.rmtree(alt)
 
         self.other.mkdir()
-        (self.other / 'dagger.toml').write_text(Path('dagger.toml').read_text().replace(PIN, alt_pin))
+        (self.other / 'dagger.toml').write_text(Path('dagger.toml').read_text().replace('vito/agents#' + PIN, 'other/agents#' + alt_pin))
         (self.other / 'main.go').write_text('B committed\n')
         git('-C', self.other, 'init', '-q', '-b', 'other')
         git('-C', self.other, 'add', '.')
@@ -414,6 +422,10 @@ class Away(Credentials):
                   ('ws.file("dagger.lock").contents', self.lock),
                   ('ws.file("dagger.toml").contents', self.toml),
                   ('ws.directory("/").exists("untracked")', False)]
+        if label == 'approved':
+            actions.append(('DangEval', {'source': 'ws = ws.withNewFile("continued", "after first resume")'}, 'ws written'))
+        if label != 'source':
+            checks.append(('ws.file("continued").contents', 'after first resume'))
         verify = '\n'.join(f'print("SNAPSHOT=" + JSON.encode({expr}))' for expr, _ in checks)
         actions.append(('DangEval', {'source': verify}, [expected for _, expected in checks]))
         return actions
@@ -439,7 +451,8 @@ class Away(Credentials):
             after = snapshot()
             changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
             assert not changed, f'{label}: CLI wrote host paths: {changed}'
-        print(f'{label}: cwd={Path.cwd().name}, host unchanged', flush=True)
+        assert not self.other_requests, f'CLI tried to load tools from B: {self.other_requests}'
+        print(f'{label}: cwd={Path.cwd().name}, host unchanged, no B tool loads', flush=True)
 
 
 if __name__ == '__main__':
