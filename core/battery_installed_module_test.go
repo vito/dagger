@@ -20,8 +20,8 @@ func TestInstalledCheckpointBoundToLocalWorkspace(t *testing.T) {
 	d.Name = "https://example.org/another-module"
 	require.Error(t, d.validate(ctx))
 	d.Name = "dang-dev"
-	r := &BatteryReader{installed: &InstalledWorkspaceModules{}}
-	_, err := r.installedModule(ctx, d)
+	s := &checkpointModuleSet{modules: &InstalledWorkspaceModules{}}
+	_, err := s.resolve(ctx, nil, d)
 	require.ErrorContains(t, err, "not installed")
 	p := &batteryExpertise{Module: d, Identity: "role", URI: "dag://dang-dev/agent"}
 	field, err := p.checkedField()
@@ -37,7 +37,7 @@ func TestInstalledCheckpointBoundToLocalWorkspace(t *testing.T) {
 func TestInstalledCheckpointPrivateState(t *testing.T) {
 	d := &batteryDangModule{Name: "context", Installed: digest.FromString("code").String()}
 	p := &batteryDangObject{Module: d, Type: "Context"}
-	input := map[string]any{"questionCount": json.Number("9007199254740993"), "blocks": map[string]any{"facts/test": map[string]any{"kind": "FACT", "text": "pending change", "tags": []any{"rotation"}, "pin": true, "answer": nil}}}
+	input := map[string]any{"questionCount": json.Number("9007199254740993"), "blocks": map[string]any{"facts/test": map[string]any{"kind": "FACT", "text": "pending change", "summary": "", "tags": []any{"rotation"}, "pin": true, "answer": nil}}}
 	projected, err := d.fields(t.Context(), p.Type, input, nil)
 	require.NoError(t, err)
 	require.NoError(t, p.storeState(projected))

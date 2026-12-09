@@ -75,7 +75,7 @@ func describeBatteryExpertise(e *Expertise) (*batteryExpertise, error) {
 		return nil, fmt.Errorf("unsupported expertise scope")
 	}
 	mod := n.OriginalModule.Self()
-	if mod == nil || r.Module.Self() != mod || r.OriginalModule.Self() != mod || n.Module.Self() != mod || a.ModuleName != mod.Name() || r.Name != mod.Name() || !slices.Equal(a.Path, []string{r.Name, n.Name}) {
+	if mod == nil || r.Module.Self() != mod || r.OriginalModule.Self() != mod || n.Module.Self() != mod || a.ModuleName != mod.Name() || r.Name != mod.Name() || !slices.Equal(a.Path, n.CLIPath()) {
 		return nil, fmt.Errorf("unsupported expertise provenance")
 	}
 	uri := "dag://" + r.Name + "/" + n.Name

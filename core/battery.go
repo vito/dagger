@@ -15,6 +15,7 @@ import (
 // Frozen values live in a private serialization schema. Live tools and
 // restored conversation values belong to srv, not to that schema.
 type BatteryWriter struct {
+	installed      checkpointModuleSet
 	store          *agentcheckpoint.Store
 	required       map[digest.Digest]bool
 	srv, frozen    *dagql.Server
@@ -29,7 +30,7 @@ type BatteryWriter struct {
 // A reader belongs to one LoadScoped result; none of its decoded rows or
 // verified input facts may be carried over to another receipt.
 type BatteryReader struct {
-	installed *InstalledWorkspaceModules // destination composition, scoped to this restore
+	installed checkpointModuleSet
 	opening   *batteryOpeningCheckout
 	router    *LLMRouter // destination metadata snapshot for this restore only
 	store     agentcheckpoint.BlobReader

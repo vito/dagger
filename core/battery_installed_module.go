@@ -73,29 +73,51 @@ func describeInstalledModule(ctx context.Context, mod dagql.ObjectResult[*Module
 	return &batteryDangModule{Name: m.Name(), Installed: digest.FromBytes(b).String()}, nil
 }
 
-func (r *BatteryReader) installedModule(ctx context.Context, d *batteryDangModule) (zero dagql.ObjectResult[*Module], _ error) {
+// Per-cut only. Never retain loaded modules or a workspace in the writer's
+// cross-cut memo, which survives until the retiring session disconnects.
+type checkpointModuleSet struct {
+	modules     *InstalledWorkspaceModules
+	descriptors map[*Module]*batteryDangModule
+}
+
+func (s *checkpointModuleSet) describe(ctx context.Context, m dagql.ObjectResult[*Module]) (*batteryDangModule, error) {
+	if d := s.descriptors[m.Self()]; d != nil {
+		return d, nil
+	}
+	d, err := describeInstalledModule(ctx, m)
+	if err != nil {
+		return nil, err
+	}
+	if s.descriptors == nil {
+		s.descriptors = make(map[*Module]*batteryDangModule)
+	}
+	s.descriptors[m.Self()] = d
+	return d, nil
+}
+
+func (s *checkpointModuleSet) resolve(ctx context.Context, srv *dagql.Server, d *batteryDangModule) (zero dagql.ObjectResult[*Module], _ error) {
 	if err := d.validate(ctx); err != nil {
 		return zero, err
 	}
-	if r.installed == nil {
+	if s.modules == nil {
 		// Exactly the workspace selection used by normal `dagger agent`.
 		// Inputs come from the destination client, never the receipt. Discover
 		// definitions, not artifact values, constructors, or @agent methods.
 		var ws dagql.ObjectResult[*Workspace]
-		if err := r.srv.Select(ctx, r.srv.Root(), &ws, dagql.Selector{Field: "currentWorkspace"}, dagql.Selector{Field: "snapshot"}); err != nil {
+		if err := srv.Select(ctx, srv.Root(), &ws, dagql.Selector{Field: "currentWorkspace"}, dagql.Selector{Field: "snapshot"}); err != nil {
 			return zero, fmt.Errorf("snapshot destination workspace for checkpoint tools: %w", err)
 		}
-		installed, err := LoadWorkspaceModules(dagql.ContextWithServer(ctx, r.srv), ws)
+		installed, err := LoadWorkspaceModules(dagql.ContextWithServer(ctx, srv), ws)
 		if err != nil {
 			return zero, fmt.Errorf("discover destination checkpoint tools: %w", err)
 		}
-		r.installed = installed
+		s.modules = installed
 	}
-	for _, mod := range r.installed.Loaded {
+	for _, mod := range s.modules.Loaded {
 		if mod.Self().Name() != d.Name {
 			continue
 		}
-		got, err := describeInstalledModule(ctx, mod)
+		got, err := s.describe(ctx, mod)
 		if err != nil {
 			return zero, err
 		}
@@ -103,6 +125,11 @@ func (r *BatteryReader) installedModule(ctx context.Context, d *batteryDangModul
 			return zero, fmt.Errorf("installed module %q changed since checkpoint (%s != %s)", d.Name, got.Installed, d.Installed)
 		}
 		return mod, nil
+	}
+	for _, f := range s.modules.Failures {
+		if f.Name == d.Name {
+			return zero, fmt.Errorf("destination module %q failed to load: %s", d.Name, f.Message)
+		}
 	}
 	return zero, fmt.Errorf("checkpoint module %q is not installed in the destination workspace", d.Name)
 }
@@ -119,7 +146,8 @@ func checkpointPlainValue(v any) (any, error) {
 	case batteryDangString:
 		return checkpointPlainValue(string(x))
 	case string:
-		if new(call.ID).Decode(x) == nil {
+		var id call.ID
+		if id.Decode(x) == nil && id.Type() != nil {
 			return nil, errors.New("opaque object ID in checkpoint module state")
 		}
 		return x, nil
