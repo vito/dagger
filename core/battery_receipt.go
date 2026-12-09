@@ -81,8 +81,19 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 				return err
 			}
 		}
-		if p, ok := state.(*batteryDangObject); ok && (p.Module == nil || batteryDangLayouts[p.Module.Name][p.Type] == nil) {
-			return fmt.Errorf("unknown checkpoint tool class %q", p.Type)
+		switch p := state.(type) {
+		case *batteryDangObject:
+			if p.Module == nil || batteryDangLayouts[p.Module.Name][p.Type] == nil {
+				return fmt.Errorf("unknown checkpoint tool class %q", p.Type)
+			}
+			// Only the pinned class's own workspace slots are graph inputs.
+			if _, err := p.loadState(); err != nil {
+				return err
+			}
+		case *batteryFilesystem:
+			if err := p.checkEntry(); err != nil {
+				return err
+			}
 		}
 		states[i+1] = state
 	}
@@ -105,9 +116,10 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 			return fmt.Errorf("checkpoint conversation owner mismatch")
 		}
 	}
+	files := batteryFilesystemVerifier{blobs, map[digest.Digest]int{}, map[digest.Digest]int64{}}
 	for _, p := range states[1:] {
 		if fs, ok := p.(*batteryFilesystem); ok {
-			if err := verifyBatteryFilesystem(ctx, blobs, fs); err != nil {
+			if err := files.verify(ctx, fs); err != nil {
 				return err
 			}
 		}
@@ -115,8 +127,19 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 	return nil
 }
 
-func verifyBatteryFilesystem(ctx context.Context, blobs agentcheckpoint.BlobReader, fs *batteryFilesystem) error {
-	wire, err := readBatteryBlob(ctx, blobs, fs.Bundle)
+// Cache verification facts only within one immutable revision preflight. A
+// repeated descriptor still has to agree with the size actually verified.
+type batteryFilesystemVerifier struct {
+	blobs       agentcheckpoint.BlobReader
+	layerCounts map[digest.Digest]int
+	sizes       map[digest.Digest]int64
+}
+
+func (v *batteryFilesystemVerifier) verify(ctx context.Context, fs *batteryFilesystem) error {
+	if count, ok := v.layerCounts[fs.Bundle]; ok {
+		return fs.checkLayerCount(count)
+	}
+	wire, err := readBatteryBlob(ctx, v.blobs, fs.Bundle)
 	if err != nil {
 		return err
 	}
@@ -136,22 +159,32 @@ func verifyBatteryFilesystem(ctx context.Context, blobs agentcheckpoint.BlobRead
 	}
 	for _, layer := range out.Chain.Layers {
 		d := layer.Descriptor
-		f, err := blobs.OpenBlob(ctx, d.Digest)
-		if err != nil {
-			return err
-		}
-		// The scoped reader already hashed this immutable file and rewound it.
-		s, ok := f.(io.Seeker)
+		n, ok := v.sizes[d.Digest]
 		if !ok {
-			return errors.Join(errors.New("battery: layer is not seekable"), f.Close())
-		}
-		n, err := s.Seek(0, io.SeekEnd)
-		if err := errors.Join(err, f.Close()); err != nil {
-			return err
+			n, err = verifiedBatteryBlobSize(ctx, v.blobs, d.Digest)
+			if err != nil {
+				return err
+			}
+			v.sizes[d.Digest] = n
 		}
 		if n != d.Size {
 			return fmt.Errorf("battery: layer size mismatch for %s", d.Digest)
 		}
 	}
+	v.layerCounts[fs.Bundle] = len(out.Chain.Layers)
 	return nil
+}
+
+func verifiedBatteryBlobSize(ctx context.Context, blobs agentcheckpoint.BlobReader, d digest.Digest) (int64, error) {
+	f, err := blobs.OpenBlob(ctx, d)
+	if err != nil {
+		return 0, err
+	}
+	// The scoped reader already hashed this immutable file and rewound it.
+	s, ok := f.(io.Seeker)
+	if !ok {
+		return 0, errors.Join(errors.New("battery: layer is not seekable"), f.Close())
+	}
+	n, err := s.Seek(0, io.SeekEnd)
+	return n, errors.Join(err, f.Close())
 }

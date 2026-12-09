@@ -2,7 +2,9 @@ package core
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -15,6 +17,16 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 )
+
+type countedBatteryReads struct {
+	agentcheckpoint.BlobReader
+	count map[digest.Digest]int
+}
+
+func (r countedBatteryReads) OpenBlob(ctx context.Context, d digest.Digest) (io.ReadCloser, error) {
+	r.count[d]++
+	return r.BlobReader.OpenBlob(ctx, d)
+}
 
 // Build a synthetic roster with a skill directory. All inputs exist on disk
 // throughout the pin tests: a missing pin, not a missing file, must refuse
@@ -48,7 +60,10 @@ func TestBatteryReceiptClosure(t *testing.T) {
 	if layer == pack {
 		layer = pins[1]
 	}
-	c, err := freezePayload(ctx, w, &batteryConversation{Owner: "author", Skills: []batterySkill{{Value: edge(fs)}}})
+	// Distinct rows can still name the same immutable bytes.
+	second, err := freezePayload(ctx, w, fs.Unwrap().(*frozen[*batteryFilesystem]).State)
+	require.NoError(t, err)
+	c, err := freezePayload(ctx, w, &batteryConversation{Owner: "author", Skills: []batterySkill{{Value: edge(fs)}, {Value: edge(second)}}})
 	require.NoError(t, err)
 	r, err := freezePayload(ctx, w, &batteryRoster{Version: batteryRosterVersion, Agents: []batteryAgent{{Handle: "author", State: AgentStateIdle, Conversation: edge(c)}}})
 	require.NoError(t, err)
@@ -64,6 +79,9 @@ func TestBatteryReceiptClosure(t *testing.T) {
 		return id, manifest
 	}
 	g, manifest := publishGraph(graph)
+	reads := countedBatteryReads{s, map[digest.Digest]int{}}
+	require.NoError(t, verifyBatteryManifest(ctx, manifest, reads))
+	require.Equal(t, map[digest.Digest]int{g: 1, pack: 1, layer: 1}, reads.count)
 	pins = append(pins, g)
 	extra, err := s.PutBlob(ctx, bytes.NewBufferString("unrelated"))
 	require.NoError(t, err)
@@ -103,7 +121,7 @@ func TestBatteryReceiptClosure(t *testing.T) {
 		var conv frozen[*batteryConversation]
 		require.NoError(t, json.Unmarshal(rec.ObjectJSON, &conv))
 		conv.State.Workspace = conv.State.Skills[0].Value
-		conv.State.Skills = nil
+		conv.State.Skills = conv.State.Skills[1:]
 		rec.ObjectJSON, err = json.Marshal(conv)
 		require.NoError(t, err)
 		d, m := publishGraph(g)

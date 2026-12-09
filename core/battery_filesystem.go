@@ -292,11 +292,25 @@ func (f *batteryFilesystem) isRoot() bool {
 	return f.Kind == "Directory" && (f.Name == "/" || f.Name == ".")
 }
 
-func (f *batteryFilesystem) checkBundle(b dagql.ValueBundle) error {
+func (f *batteryFilesystem) checkEntry() error {
 	if f.Kind != "Directory" && f.Kind != "File" || !f.isRoot() && (f.Name == "" || f.Name == "." || f.Name == ".." || strings.Contains(f.Name, "/")) {
 		return fmt.Errorf("battery: invalid filesystem entry")
 	}
-	if len(b.Outputs) != 1 || b.Outputs[0].Chain == nil || len(b.Outputs[0].Chain.Layers) > 1 || (len(b.Outputs[0].Chain.Layers) == 0 && !f.isRoot()) {
+	return nil
+}
+
+func (f *batteryFilesystem) checkBundle(b dagql.ValueBundle) error {
+	if err := f.checkEntry(); err != nil {
+		return err
+	}
+	if len(b.Outputs) != 1 || b.Outputs[0].Chain == nil {
+		return fmt.Errorf("battery: missing filesystem chain")
+	}
+	return f.checkLayerCount(len(b.Outputs[0].Chain.Layers))
+}
+
+func (f *batteryFilesystem) checkLayerCount(count int) error {
+	if count > 1 || count == 0 && !f.isRoot() {
 		return fmt.Errorf("battery: expected one parentless snapshot")
 	}
 	return nil
