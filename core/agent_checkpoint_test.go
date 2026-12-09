@@ -49,6 +49,8 @@ func TestCheckpointTeardownDeadline(t *testing.T) {
 	witness, err := ars.CloseControl(ctx)
 	require.NoError(t, err)
 	require.NotNil(t, witness, "checkpoint IO cannot invalidate control revisions")
+	_, err = w.flush(ctx)
+	require.ErrorContains(t, err, "writer closed")
 	err = ars.KillAll(ctx, context.Canceled)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	select {

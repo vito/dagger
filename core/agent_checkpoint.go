@@ -112,7 +112,16 @@ func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
 				slog.Warn("release agent checkpoint operation lease", "error", err)
 			}
 		}()
-		return saveBattery(WithBatteryModel(ctx, "", ""), q, store, name, prev)
+		ctx = WithBatteryModel(ctx, "", "")
+		rev, err := saveBattery(ctx, q, store, name, prev)
+		if errors.Is(err, agentcheckpoint.ErrCorrupt) && !errors.Is(err, agentcheckpoint.ErrCorruptHead) {
+			// Deduplication can hit a damaged input before Commit checks the
+			// head. Fence only if that head itself is now provably corrupt.
+			if _, _, headErr := store.Load(ctx, name); errors.Is(headErr, agentcheckpoint.ErrCorrupt) {
+				err = errors.Join(err, agentcheckpoint.ErrCorruptHead, headErr)
+			}
+		}
+		return rev, err
 	}, lease.Release)
 	ars.checkpoint.Store(writer)
 	if len(ars.entries) != 0 {
@@ -158,6 +167,7 @@ type agentCheckpointWriter struct {
 	wake     chan struct{}
 	requests chan chan checkpointResult
 	cancel   context.CancelFunc
+	closing  <-chan struct{} // no new flushes, even if a save is stuck in IO
 	done     chan struct{}
 }
 
@@ -172,7 +182,7 @@ type checkpointResult struct {
 // stale cut onto a newer durable head. Resume reads the store, not this hint.
 func newAgentCheckpointWriter(base context.Context, name string, prev digest.Digest, save func(context.Context, digest.Digest) (string, error), release func()) *agentCheckpointWriter {
 	ctx, cancel := context.WithCancel(base)
-	w := &agentCheckpointWriter{name: name, cancel: cancel, wake: make(chan struct{}, 1), requests: make(chan chan checkpointResult), done: make(chan struct{})}
+	w := &agentCheckpointWriter{name: name, cancel: cancel, closing: ctx.Done(), wake: make(chan struct{}, 1), requests: make(chan chan checkpointResult), done: make(chan struct{})}
 	go func() {
 		defer close(w.done)
 		defer release()
@@ -237,7 +247,7 @@ func (w *agentCheckpointWriter) flush(ctx context.Context) (string, error) {
 	case w.requests <- reply:
 	case <-ctx.Done():
 		return "", ctx.Err()
-	case <-w.done:
+	case <-w.closing:
 		return "", errors.New("agent checkpoint writer closed")
 	}
 	select {
@@ -245,7 +255,7 @@ func (w *agentCheckpointWriter) flush(ctx context.Context) (string, error) {
 		return r.revision, r.err
 	case <-ctx.Done():
 		return "", ctx.Err()
-	case <-w.done:
+	case <-w.closing:
 		return "", errors.New("agent checkpoint writer closed")
 	}
 }
@@ -258,6 +268,11 @@ func (w *agentCheckpointWriter) stop(ctx context.Context) error {
 	case <-ctx.Done():
 		// The save may be stuck in filesystem IO. The worker still owns
 		// its lease until it exits, but cannot block unrelated teardown.
-		return ctx.Err()
+		select {
+		case <-w.done:
+			return nil
+		default:
+			return ctx.Err()
+		}
 	}
 }
