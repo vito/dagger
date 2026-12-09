@@ -173,6 +173,9 @@ func (s *workspaceSchema) checkpointClientLocal(
 		if !errors.As(err, &approvalErr) {
 			break
 		}
+		if core.IsCleanOpeningCapture(ctx) {
+			return inst, errors.New("opening checkout needs approval; refusing noninteractive checkpoint capture")
+		}
 		if policy.DropUntracked {
 			return inst, fmt.Errorf("client did not honor dropping untracked files; upgrade the dagger CLI")
 		}
@@ -195,6 +198,12 @@ func (s *workspaceSchema) checkpointClientLocal(
 		return inst, fmt.Errorf("client included untracked files despite Drop; upgrade the dagger CLI")
 	}
 
+	if core.IsCleanOpeningCapture(ctx) {
+		remote, err := gitutil.ParseURL(metadata.RemoteUrl)
+		if err != nil || remote.Scheme != gitutil.HTTPSProtocol || remote.User != nil || metadata.WorktreeSha != "" || len(bundle) != 0 || metadata.BaseSha != metadata.HeadSha {
+			return inst, errors.New("local checkpoint requires a clean public HTTPS checkout")
+		}
+	}
 	clientCtx, err = withCapturedCheckoutSSHAuth(clientCtx, bk, caller, metadata.RemoteUrl)
 	if err != nil {
 		return inst, fmt.Errorf("prepare workspace snapshot SSH authentication: %w", err)

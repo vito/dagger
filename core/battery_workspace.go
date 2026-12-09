@@ -255,7 +255,13 @@ func (r *BatteryReader) workspace(ctx context.Context, p *batteryWorkspace) (out
 		return out, err
 	}
 	if p.Opening != nil {
-		return r.opening.resolve(ctx, r.srv, *p.Opening)
+		opening, err := r.opening.resolve(ctx, r.srv, *p.Opening)
+		if err != nil {
+			return out, err
+		}
+		// Each frozen row owns its peer edges. Never attach registry-scoped
+		// dependencies to the session's original current workspace.
+		return batteryAttach(ctx, r.srv, opening.Self().Clone())
 	}
 	ws := &Workspace{Cwd: p.Cwd, ConfigFile: p.ConfigFile, LockFile: p.LockFile, selectedEnv: p.SelectedEnv, moduleClients: cloneSnapshotModuleClients(p.ModuleClients)}
 	if !p.Git.Empty() {

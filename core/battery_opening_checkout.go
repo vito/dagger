@@ -21,6 +21,16 @@ type batteryCheckoutMatch struct {
 	State  digest.Digest `json:"state"`
 }
 
+type cleanOpeningCaptureKey struct{}
+
+// IsCleanOpeningCapture reports whether a snapshot is probing the opening
+// checkout for a local checkpoint. This probe must never prompt for files or
+// rebind private Git authentication.
+func IsCleanOpeningCapture(ctx context.Context) bool {
+	ok, _ := ctx.Value(cleanOpeningCaptureKey{}).(bool)
+	return ok
+}
+
 type batteryOpeningCheckout struct {
 	value dagql.ObjectResult[*Workspace]
 	match batteryCheckoutMatch
@@ -92,11 +102,10 @@ func (o *batteryOpeningCheckout) resolve(ctx context.Context, srv *dagql.Server,
 		if err := srv.Select(ctx, srv.Root(), &live, dagql.Selector{Field: "currentWorkspace"}); err != nil {
 			return v, err
 		}
-		origin := WorkspaceOrigin(live.Self())
-		if origin == "" || digest.FromString(origin) != want.Origin {
-			return v, errors.New("opening checkout origin does not match checkpoint")
-		}
-		if err := srv.Select(ctx, live, &v, dagql.Selector{Field: "snapshot"}); err != nil {
+		// The live workspace's user-config key names origin, not necessarily
+		// the remote its branch tracks. Compare the actual captured remote.
+		probeCtx := context.WithValue(ctx, cleanOpeningCaptureKey{}, true)
+		if err := srv.Select(probeCtx, live, &v, dagql.Selector{Field: "snapshot"}); err != nil {
 			return v, fmt.Errorf("snapshot opening checkout: %w", err)
 		}
 		match, err := checkoutMatch(ctx, v.Self())

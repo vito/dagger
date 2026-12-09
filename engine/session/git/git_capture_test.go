@@ -339,6 +339,23 @@ func TestCaptureGitStagesSelectedFilesInConstantGitInvocations(t *testing.T) {
 	require.Contains(t, gitCmd(t, home, clone, "ls-tree", "-r", meta.GetWorktreeSha(), "--", "mnt/link"), "120000 blob")
 }
 
+func TestCaptureGitSeesDirtySubmoduleDespiteIgnore(t *testing.T) {
+	repo, home := initRepo(t, "main")
+	nested := filepath.Join(repo, "dep")
+	require.NoError(t, os.Mkdir(nested, 0o755))
+	gitCmd(t, home, nested, "init", "-b", "main")
+	commitFile(t, nested, home, "payload", "committed", "submodule")
+	pin := gitCmd(t, home, nested, "rev-parse", "HEAD")
+	gitCmd(t, home, repo, "update-index", "--add", "--cacheinfo", "160000", pin, "dep")
+	commitFile(t, repo, home, ".gitmodules", "[submodule \"dep\"]\n\tpath = dep\n\turl = https://example.invalid/dep\n\tignore = dirty\n", "superproject")
+	gitCmd(t, home, repo, "config", "submodule.dep.ignore", "dirty")
+	require.NoError(t, os.WriteFile(filepath.Join(nested, "payload"), []byte("changed"), 0o644))
+	require.Empty(t, gitCmd(t, home, repo, "diff", "--name-only", "HEAD"))
+	paths, _, err := selectWorktreePaths(t.Context(), repo, "HEAD", &CaptureGitPolicy{})
+	require.NoError(t, err)
+	require.Equal(t, []capturePathCandidate{{"dep", true}}, paths)
+}
+
 func TestCaptureGitRemoteHeadCleanOmitsBundleDirtyRestores(t *testing.T) {
 	skipIfNoGit(t)
 	repo, home, remote := initCaptureRepo(t)

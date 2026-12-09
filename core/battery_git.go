@@ -89,6 +89,18 @@ func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitR
 			if reuse {
 				return nil
 			}
+			// The local opening-checkout path can bind gitlinks without
+			// transporting the superproject. Don't pack its entire history
+			// on every turn just to detect a gitlink in the pinned tree.
+			if _, remote := ref.Backend.(*RemoteGitRef); remote && w.opening != nil {
+				modes, err := git.Run(ctx, "ls-tree", "--format=%(objectmode)", "-r", ref.Ref.SHA)
+				if err != nil {
+					return err
+				}
+				if strings.Contains(string(modes), "160000\n") {
+					return errCheckpointGitlinks
+				}
+			}
 			if err := writeBatteryGitPack(ctx, git, ref.Ref.SHA, root); err != nil {
 				return err
 			}
