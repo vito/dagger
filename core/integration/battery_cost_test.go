@@ -165,9 +165,14 @@ exec /usr/local/bin/dagger-entrypoint.sh "$@"`
 			summarize("edit_and_materialize", turns)
 			sample(fmt.Sprintf("edit=%t,i=%d", edit, n), edit && saves)
 		}
+		// The writer stays live on its own disposable engine. Measure before
+		// any restore adds reader-owned cache entries to the disk sample.
+		sample("before-live-prune", false)
+		require.NoError(t, src.Engine().LocalCache().Prune(ctx))
+		sample("after-live-prune", false)
 		if saves {
-			// Same store AND same warm engine, but a fresh session/registry,
-			// after all source retention observations (thaw creates live rows).
+			// Same live writer and store, but freshly pruned engine cache;
+			// not a warm-load latency comparison with the unpruned baseline.
 			start := time.Now()
 			warm := batteryConnect(ctx, t, ep, nil)
 			connected := time.Now()
@@ -186,12 +191,6 @@ exec /usr/local/bin/dagger-entrypoint.sh "$@"`
 			t.Logf("BENCH warm_engine connect=%s load=%s loaded_to_stateful_reply=%s connect_to_stateful_reply=%s", connected.Sub(start), ready.Sub(connected), done.Sub(ready), done.Sub(start))
 			_ = warm.Close()
 		}
-		// On this arm's disposable engine only, distinguish scratch on disk
-		// from bytes still held by the live writer. Keep the original session
-		// open. The matched samples follow (and exclude) warm-load timing.
-		sample("before-live-prune", false)
-		require.NoError(t, src.Engine().LocalCache().Prune(ctx))
-		sample("after-live-prune", false)
 		_, err = svc.Stop(ctx, core.ServiceStopOpts{Kill: true})
 		require.NoError(t, err)
 		_, _ = tunnel.Stop(ctx)
