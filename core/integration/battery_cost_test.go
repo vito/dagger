@@ -1,6 +1,7 @@
 package core
 
 import (
+	"archive/tar"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -29,7 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// engine-dev testProfile, --pkg ./core/integration --run TestAgentRestore/TestBatteryRepeatedSave.
+// engine-dev testProfile --test-verbose --pkg ./core/integration --run TestAgentRestore/TestBatteryRepeatedSave.
 // Every arm gets its own engine, state volume and battery. No model requests,
 // upstream Git refs, existing engine state or remote checkpoint endpoint.
 func (AgentRestoreSuite) TestBatteryRepeatedSave(ctx context.Context, t *testctx.T) {
@@ -58,6 +59,10 @@ func (AgentRestoreSuite) TestBatteryRepeatedSave(ctx context.Context, t *testctx
 	git("add", ".")
 	git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-m", "fixture")
 	head := git("rev-parse", "HEAD")
+	// Pin the actual commit (including exact blob contents), not just the
+	// generator: a global ignore, attribute filter or Git hook must not
+	// silently turn this into a benchmark of a nine-byte repository.
+	require.Equal(t, "39a2be602b0f3e22a9f3ee5303419f5625610504", head)
 	t.Logf("BENCH git=%s files=1025 tracked_bytes=%d payload=ChaCha8/seed=01", head, 1024*len(data)+9)
 	outer := connect(ctx, t)
 	q := core.NewQuery(outer)
@@ -188,6 +193,9 @@ exec /usr/local/bin/dagger-entrypoint.sh "$@"`
 		require.NoError(t, err)
 		require.Equal(t, tools, restored)
 		require.Equal(t, head, batteryHead(ctx, t, a))
+		marker, err := a.Snapshot().Workspace().File("marker").Contents(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "edit 100\n", marker)
 		t.Logf("BENCH cold boot_connect=%s load=%s loaded_to_stateful_reply=%s boot_to_stateful_reply=%s", loadStart.Sub(cold), loaded.Sub(loadStart), done.Sub(loaded), done.Sub(cold))
 		var toolStart, toolEnd time.Time
 		require.Eventually(t, func() bool {
@@ -236,30 +244,30 @@ func TestBatteryCostSample(t *testing.T) {
 			require.NoError(t, json.NewDecoder(resp.Body).Decode(out))
 		}
 	}
-	var cache struct {
-		Results []struct {
-			TypeName string            `json:"type_name"`
-			Call     *dagql.ResultCall `json:"result_call"`
-		}
+	// Bracket (don't charge) diagnostic traffic. Subtract the previous
+	// after_observer from before_observer. These process counters include
+	// reaped children; rchar/wchar are logical, not physical storage bytes.
+	procIO := func(at string) {
+		ioCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		body, err := exec.CommandContext(ioCtx, "sh", "-ec", "echo sample > /meter/request; exec cat /meter/result").CombinedOutput()
+		require.NoError(t, err, "%s", body)
+		require.Contains(t, string(body), "write_bytes:")
+		t.Logf("IO phase=%s at=%s %s", label, at, strings.Join(strings.Fields(string(body)), " "))
 	}
-	get("dagql/cache", &cache)
+	procIO("before_observer")
+	defer procIO("after_observer")
+	var cache struct{ Results []dagql.EGraphDebugResult }
+	get("dagql/egraph", &cache)
 	var export, frozen int
 	for _, r := range cache.Results {
-		if r.Call != nil && r.Call.SyntheticOp == "batteryState" && (r.TypeName == "File" || r.TypeName == "Directory") {
+		if r.SyntheticOp == "batteryState" && (r.TypeName == "File" || r.TypeName == "Directory") {
 			export++
 		}
 		if strings.HasPrefix(r.TypeName, "Frozen") {
 			frozen++
 		}
 	}
-	// Cumulative kernel counters: rchar/wchar include page-cache hits;
-	// read_bytes/write_bytes measure block I/O attributed to this process
-	// (including reaped children), not the whole filesystem or just CAS hits.
-	ioCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	procIO, err := exec.CommandContext(ioCtx, "sh", "-ec", "echo sample > /meter/request; exec cat /meter/result").CombinedOutput()
-	require.NoError(t, err, "%s", procIO)
-	t.Logf("IO phase=%s %s", label, strings.Join(strings.Fields(string(procIO)), " "))
 	get("gc", nil)
 	var vars struct {
 		Memstats struct{ HeapAlloc, HeapObjects uint64 }
@@ -268,7 +276,20 @@ func TestBatteryCostSample(t *testing.T) {
 	require.Positive(t, vars.Memstats.HeapAlloc)
 	type size struct{ Files, Logical, Allocated int64 }
 	sizes := map[string]*size{}
-	err = filepath.WalkDir("/battery", func(p string, d fs.DirEntry, err error) error {
+	// Unoptimized implementations can consume tens of GiB before GC. Stop
+	// rather than filling a shared worker; never prune anyone else's data.
+	minFree := uint64(16 << 30)
+	if label == "start" {
+		minFree = 64 << 30
+	}
+	for _, path := range []string{"/battery", "/state", os.TempDir()} {
+		var stat syscall.Statfs_t
+		require.NoError(t, syscall.Statfs(path, &stat))
+		free := stat.Bavail * uint64(stat.Bsize)
+		t.Logf("DISK phase=%s path=%s available_bytes=%d", label, path, free)
+		require.GreaterOrEqual(t, free, minFree, "insufficient disk budget on %s", path)
+	}
+	err := filepath.WalkDir("/battery", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -321,10 +342,13 @@ func costTransfer(t *testing.T, ctx context.Context) {
 	dest, err := agentcheckpoint.Open(filepath.Join(t.TempDir(), "cas"))
 	require.NoError(t, err)
 	seen := map[digest.Digest]int64{}
-	var fresh, hit int64
+	var fresh, hit, largeNew, largeNewBytes, largeHit int64
 	for i, r := range revs {
 		for _, d := range r.Required {
 			if size, ok := seen[d]; ok {
+				if size >= 32<<20 {
+					largeHit++
+				}
 				hit += size
 				continue
 			}
@@ -332,16 +356,43 @@ func costTransfer(t *testing.T, ctx context.Context) {
 			require.NoError(t, err)
 			st, err := f.Stat()
 			require.NoError(t, err)
+			// An unchanged repository can still acquire a new layer digest.
+			// Compare actual tar member hash and mtime across two new packs;
+			// distinguish byte churn from changing layer metadata.
+			if st.Size() >= 32<<20 && largeNew < 2 && i <= 100 {
+				tr := tar.NewReader(f)
+				for {
+					h, err := tr.Next()
+					if err == io.EOF {
+						break
+					}
+					require.NoError(t, err)
+					if filepath.Base(h.Name) == "history.pack" {
+						hash := sha256.New()
+						_, err := io.Copy(hash, tr)
+						require.NoError(t, err)
+						t.Logf("PACK rev=%d layer=%s bytes=%d mtime=%s pack_bytes=%d sha256=%x", i+1, d, st.Size(), h.ModTime.UTC(), h.Size, hash.Sum(nil))
+						break
+					}
+				}
+				_, err = f.Seek(0, io.SeekStart)
+				require.NoError(t, err)
+			}
 			got, err := dest.PutBlob(ctx, f)
 			_ = f.Close()
 			require.NoError(t, err)
 			require.Equal(t, d, got)
 			seen[d] = st.Size()
 			fresh += st.Size()
+			if st.Size() >= 32<<20 {
+				largeNew++
+				largeNewBytes += st.Size()
+			}
 		}
 		if i == 0 || i == 100 || i == 200 {
 			t.Logf("TRANSFER through_revision=%d missing_bytes_copied=%d already_present_bytes=%d all_required_body_bytes=%d distinct_cumulative=%d", i+1, fresh, hit, fresh+hit, len(seen))
-			fresh, hit = 0, 0
+			t.Logf("LAYERS through_revision=%d threshold=32MiB distinct_new=%d new_bytes=%d already_present=%d", i+1, largeNew, largeNewBytes, largeHit)
+			fresh, hit, largeNew, largeNewBytes, largeHit = 0, 0, 0, 0, 0
 		}
 	}
 }
