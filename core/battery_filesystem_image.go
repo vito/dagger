@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"reflect"
+	"strings"
 
 	"github.com/containerd/containerd/v2/pkg/labels"
 	"github.com/dagger/dagger/engine/agentcheckpoint"
@@ -189,8 +190,13 @@ func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, 
 		if err == io.EOF {
 			// Go's Reader also accepts EOF on a header boundary without
 			// the two end-of-archive blocks our workspace writer emits.
-			if pos-nextHeader != 1024 {
+			if n-nextHeader < 1024 {
 				return errors.New("battery: missing filesystem tar terminator")
+			}
+			// Start at the last entry's end, not Reader.Next's final offset:
+			// Next can consume extension headers before reporting EOF.
+			if _, err := body.Seek(nextHeader, io.SeekStart); err != nil {
+				return err
 			}
 			// tar may pad its last record after the end-of-archive marker.
 			// Permit zero padding, not a second payload after the archive.
@@ -213,6 +219,11 @@ func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, 
 		}
 		if err != nil {
 			return fmt.Errorf("battery: invalid OCI filesystem tar: %w", err)
+		}
+		for key := range h.PAXRecords {
+			if strings.HasPrefix(key, "SCHILY.xattr.") || strings.HasPrefix(key, "LIBARCHIVE.xattr.") {
+				return errors.New("battery: nonportable filesystem tar xattrs")
+			}
 		}
 		switch h.Typeflag {
 		case tar.TypeReg, tar.TypeDir, tar.TypeSymlink, tar.TypeLink:

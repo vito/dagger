@@ -164,6 +164,22 @@ func TestBatteryFilesystemImage(t *testing.T) {
 		require.NoError(t, err)
 		require.ErrorContains(t, verifyFilesystemTar(ctx, store, d), "trailing bytes")
 	})
+	t.Run("portable tar members", func(t *testing.T) {
+		for _, hdr := range []*tar.Header{
+			{Name: "entry", Typeflag: tar.TypeFifo},
+			{Name: "entry", Typeflag: tar.TypeReg, PAXRecords: map[string]string{"SCHILY.xattr.user.example": "test"}},
+		} {
+			var b bytes.Buffer
+			tw := tar.NewWriter(&b)
+			require.NoError(t, tw.WriteHeader(hdr))
+			require.NoError(t, tw.Close())
+			d := base
+			d.Size = int64(b.Len())
+			d.Digest, err = store.PutBlob(ctx, &b)
+			require.NoError(t, err)
+			require.Error(t, verifyFilesystemTar(ctx, store, d))
+		}
+	})
 	t.Run("unrepresentable platform", func(t *testing.T) {
 		p := plat
 		p.OSFeatures = []string{}
