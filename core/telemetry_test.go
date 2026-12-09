@@ -173,6 +173,8 @@ func (ms *mockServer) CurrentServedDeps(context.Context) (*SchemaBuilder, error)
 	return NewSchemaBuilder(nil, nil), nil
 }
 
+func (ms *mockServer) AgentCheckpointDir() string { return "" }
+
 func (ms *mockServer) MainClientCallerMetadata(context.Context) (*engine.ClientMetadata, error) {
 	if ms.clientMetadata != nil {
 		return ms.clientMetadata, nil

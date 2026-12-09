@@ -70,6 +70,9 @@ type SpecificClientAttachableConnOpts struct {
 
 // APIs from the server+session+client that are needed by core APIs
 type Server interface {
+	// Default directory for the dedicated engine's local agent checkpoints.
+	AgentCheckpointDir() string
+
 	// Register a unique nested transport using the creating context's held
 	// client scope before the proxy begins serving.
 	RegisterNestedClientTransport(context.Context, *engine.ClientMetadata, string) (*engine.NestedClientTransport, error)

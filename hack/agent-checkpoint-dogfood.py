@@ -521,8 +521,7 @@ def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir, local_ar
         (state_dir / 'telemetry').mkdir()
         (state_dir / 'telemetry/archives').touch()
     engine_env = {'PATH': os.environ['PATH'], 'HOME': home}
-    if not smoke:
-        engine_env['_DAGGER_AGENT_CHECKPOINT_DIR'] = home + '/checkpoints'
+    engine_env['_DAGGER_AGENT_CHECKPOINT_DIR'] = '' if smoke else home + '/checkpoints'
     with tempfile.TemporaryFile() as log:
         engine = subprocess.Popen(['dagger-entrypoint.sh', '--network-name', 'dogfood', '--network-cidr', '10.90.0.0/16', '--addr', 'tcp://127.0.0.1:1234', '--debugaddr', '127.0.0.1:6060'], env=engine_env, stdout=log, stderr=log)
         try:
@@ -537,8 +536,7 @@ def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir, local_ar
             pid, = engines
             sample('baseline', pid, False, server)
             if arm:
-                if arm == 'rotate':
-                    cli_env['_DAGGER_AGENT_ROTATE_TURNS'] = str(interval)
+                cli_env['_DAGGER_AGENT_ROTATE_TURNS'] = str(interval) if arm == 'rotate' else '0'
                 print(json.dumps(dict(arm=arm, turns=turns, interval=interval)), flush=True)
                 trace = session(server, cli_env, pid, 'benchmark')
                 if local_archive:

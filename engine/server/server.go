@@ -630,6 +630,10 @@ func (srv *Server) initStateLocations(cacheVolumes config.CacheVolumesConfig) er
 	return srv.initCacheVolumeDir(cacheVolumes)
 }
 
+func (srv *Server) AgentCheckpointDir() string {
+	return filepath.Join(srv.rootDir, "agent-checkpoints")
+}
+
 func (srv *Server) initRootPaths() error {
 	var err error
 	srv.rootDir, err = filepath.Abs(srv.rootDir)

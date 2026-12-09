@@ -18,11 +18,14 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// The engine operator must dedicate a private directory to the trusted local
-// client. A trace ID is a locator, not an access-control credential. Do not
-// enable this store on a shared engine or reuse the legacy fixture store.
+// This branch assumes a dedicated engine: its main clients share a store.
+// A trace ID is a locator, not an access-control credential. For a shared
+// engine set the override to the empty string to disable the store.
 func agentCheckpointStore(ctx context.Context, q *Query) (*agentcheckpoint.Store, error) {
-	p := os.Getenv("_DAGGER_AGENT_CHECKPOINT_DIR")
+	p, set := os.LookupEnv("_DAGGER_AGENT_CHECKPOINT_DIR")
+	if !set {
+		p = q.AgentCheckpointDir()
+	}
 	if p == "" {
 		return nil, nil
 	}

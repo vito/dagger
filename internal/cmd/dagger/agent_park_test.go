@@ -23,7 +23,8 @@ func TestRetireSessionWhilePromptRemainsOpen(t *testing.T) {
 }
 
 func TestAgentRotateTurns(t *testing.T) {
-	for _, v := range []string{"", "0", "-1", "never", "999999999999999999999999"} {
+	require.Equal(t, 10, agentRotateTurns(""))
+	for _, v := range []string{"0", "-1", "never", "999999999999999999999999"} {
 		require.Zero(t, agentRotateTurns(v))
 	}
 	require.Equal(t, 10, agentRotateTurns("10"))

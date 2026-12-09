@@ -93,9 +93,12 @@ type agentParker struct {
 	stopped bool
 }
 
-// Invalid values fail closed. Rotation is a private local experiment, not a
-// change to the idle timeout or a fallback to telemetry-only restore.
+// Attempt rotation every ten completed turns unless overridden. This only
+// applies with a checkpoint writer; never fall back to telemetry-only restore.
 func agentRotateTurns(value string) int {
+	if value == "" {
+		return 10
+	}
 	n, err := strconv.Atoi(value)
 	if err != nil || n <= 0 {
 		return 0

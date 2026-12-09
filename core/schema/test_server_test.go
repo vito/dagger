@@ -189,6 +189,8 @@ func (s *currentTypeDefsTestServer) Services(context.Context) (*core.Services, e
 
 func (s *currentTypeDefsTestServer) Platform() core.Platform { return s.platform }
 
+func (s *currentTypeDefsTestServer) AgentCheckpointDir() string { return "" }
+
 func (s *currentTypeDefsTestServer) Agents(context.Context) (*core.AgentRuntimes, error) {
 	return nil, nil
 }
