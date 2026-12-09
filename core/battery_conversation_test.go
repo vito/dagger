@@ -96,7 +96,6 @@ func TestBatteryLiveConversation(t *testing.T) {
 		restored, err := r.conversation(WithBatteryModel(dst, model, provider), snapshot.State)
 		require.NoError(t, err)
 		l := restored.Self()
-		require.Equal(t, want, l.model)
 		require.Equal(t, "anthropic", l.provider)
 		require.Equal(t, llm.Messages, l.Messages)
 		require.Empty(t, l.reasoningEffort)
@@ -104,6 +103,7 @@ func TestBatteryLiveConversation(t *testing.T) {
 		require.Equal(t, reads, env.readCount(uri), "restore must not resolve a credential")
 		ep, err := l.Endpoint(dst) // constructs a client but does not send a request
 		require.NoError(t, err)
+		require.Equal(t, want, ep.Model)
 		require.Equal(t, "destination-token", ep.AuthToken)
 		require.Equal(t, env.anthropic.BaseURL, ep.BaseURL)
 	}
@@ -112,10 +112,20 @@ func TestBatteryLiveConversation(t *testing.T) {
 	dmd.LLMConfig.Providers["local"] = &engine.LLMProviderConfig{Model: "llama", BaseURL: "http://127.0.0.1:1", APICompat: "openai"}
 	restored, err := r.conversation(WithBatteryModel(dst, "", ""), snapshot.State)
 	require.NoError(t, err)
+	dmd.LLMConfig.Providers["local"].Model = "new-default"
 	route, err := restored.Self().Route(dst)
 	require.NoError(t, err)
 	require.Equal(t, Local, route.Provider)
 	require.Equal(t, "llama", route.Model)
+
+	// A destination recording has no provider string. A later change to
+	// the local backend must not start sending that recording's history.
+	restored, err = r.conversation(WithBatteryModel(dst, "recording/W10=", ""), snapshot.State)
+	require.NoError(t, err)
+	dmd.LLMConfig.Providers["local"].Model = "recording/W10="
+	route, err = restored.Self().Route(dst)
+	require.NoError(t, err)
+	require.IsType(t, (*RecordedResponseProvider)(nil), route.Client)
 
 	bad := *snapshot.State
 	bad.Model = "unexpected-model"

@@ -81,7 +81,11 @@ func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult
 	}
 	d := batteryConversation{Owner: l.OwnerAgentHandle, NoDefaultPrompt: l.disableDefaultSystemPrompt, MaxSteps: l.maxSteps, Messages: l.Messages}
 	_, local := ctx.Value(batteryModelKey{}).(batteryModel)
-	if local {
+	if local && l.provider != "" && !l.batteryRecordingOnly {
+		// Explicit providers bypass recording dispatch. Do not depend on a
+		// now-unavailable source configuration just to discard that route.
+		d.Live = true
+	} else if local {
 		// A default may be a recording, and a live provider may serve a
 		// model named recording-*. Classify the route, not the selector.
 		route, err := l.Route(ctx)
@@ -175,7 +179,16 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 		if err != nil {
 			return out, fmt.Errorf("battery: destination model: %w", err)
 		}
-		l.model, l.provider = route.Model, string(route.Provider)
+		// Keep the selector for aliases/prefixes; a resolved model ID is
+		// not another selector (e.g. openai-codex/gpt resolves to gpt).
+		// Explicit local routes take literal model IDs instead. Recordings
+		// have no provider name: pin them to the offline path explicitly.
+		l.provider = string(route.Provider)
+		if _, recording := route.Client.(*RecordedResponseProvider); recording {
+			l.model, l.batteryRecordingOnly = route.Model, true
+		} else if route.Provider == Local {
+			l.model = route.Model
+		}
 	} else {
 		if _, err := batteryRecordingEndpoint(d.Model, d.Provider, d.Effort); err != nil {
 			return out, err
