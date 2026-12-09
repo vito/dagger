@@ -198,7 +198,7 @@ func (w *CheckpointSnapshotWriter) workspace(ctx context.Context, obj dagql.Obje
 	if !ws.IsValueWorkspace() || ws.HostPath() != "" {
 		return nil, fmt.Errorf("checkpoint requires a frozen value workspace, not a host route")
 	}
-	if w.opening != nil && ws.userConfigOverlay != nil {
+	if w.opening != nil && (ws.userConfigOverlay != nil || len(w.opening.slots) > 0 && ws.userConfigKey != "") {
 		return w.openingWorkspace(ctx, ws)
 	}
 	if ws.mounts.Self() != nil || len(ws.mountPoints) != 0 || ws.userConfigOverlay != nil || ws.compatWorkspace != nil || len(ws.clientModules) != 0 {

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"path"
 	"strings"
 
@@ -46,6 +47,7 @@ type checkpointDangObject struct {
 	// ordinary JSON live here, never engine handles or ValueBundle references.
 	Fields     map[string]any                 `json:"fields"`
 	Workspaces *checkpointCommitterWorkspaces `json:"workspaces,omitempty"`
+	Credential *checkpointCredentialSlot      `json:"credential,omitempty"`
 }
 
 func (*checkpointDangObject) snapshotName() string { return "FrozenModuleObject" }
@@ -280,11 +282,17 @@ func (w *CheckpointSnapshotWriter) moduleObject(ctx context.Context, obj dagql.A
 			return w.encodeDangRef(ctx, typ, val)
 		}
 	}
-	fields, err := m.fields(ctx, v.TypeDef.Name, v.Fields, encode)
+	inputFields := v.Fields
+	slot, _ := sourceCheckpointSlot(ctx, obj)
+	if slot != nil {
+		inputFields = maps.Clone(v.Fields)
+		inputFields[slot.Field] = nil
+	}
+	fields, err := m.fields(ctx, v.TypeDef.Name, inputFields, encode)
 	if err != nil {
 		return nil, err
 	}
-	p := &checkpointDangObject{Module: m, Type: v.TypeDef.Name}
+	p := &checkpointDangObject{Module: m, Type: v.TypeDef.Name, Credential: slot}
 	if err := p.storeState(fields); err != nil {
 		return nil, err
 	}
@@ -334,6 +342,15 @@ func (r *CheckpointSnapshotReader) moduleObject(ctx context.Context, payload *ch
 		return nil, err
 	}
 	value := &ModuleObject{Module: mod, TypeDef: def, Fields: fields}
+	if slot := payload.Credential; slot != nil {
+		setting, addr, ok := checkpointSecretSetting(mod.Self())
+		v, exists := fields[slot.Field]
+		main, isMain := mod.Self().MainObject()
+		if !acceptsInstalledModules(ctx) || payload.Module.Installed == "" || !ok || slot.Setting != setting || !checkpointSegment.MatchString(slot.Field) || !exists || v != nil || !isMain || main.Name != def.Name {
+			return nil, fmt.Errorf("invalid configured Secret slot")
+		}
+		value.restoredSlot = &restoredCheckpointSlot{slot: *slot, addr: addr}
+	}
 	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindSynthetic, SyntheticOp: "checkpointModuleObject", Type: dagql.NewResultCallType(value.Type()), Module: provenance, Args: []*dagql.ResultCallArg{{Name: "instance", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: rand.Text()}}}}
 	detached, err := dagql.NewObjectResultForCall(value, srv, frame)
 	if err != nil {

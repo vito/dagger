@@ -76,8 +76,14 @@ func describeInstalledModule(ctx context.Context, mod dagql.ObjectResult[*Module
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint module %q definition: %w", m.Name(), err)
 	}
+	variant := m.AsModuleVariantDigest
+	if slot, _, ok := checkpointSecretSetting(m); ok {
+		if key, ok := checkpointCredentialVariant(m, slot); ok {
+			variant = key
+		}
+	}
 	g := src.Git
-	b, err := json.Marshal([]any{m.Name(), m.OriginalName, implementation, definition, m.AsModuleVariantDigest, src.SDK, g.CloneRef, g.Symbolic, g.Commit, g.Ref, g.Selector, g.Version})
+	b, err := json.Marshal([]any{m.Name(), m.OriginalName, implementation, definition, variant, src.SDK, g.CloneRef, g.Symbolic, g.Commit, g.Ref, g.Selector, g.Version})
 	if err != nil {
 		return nil, err
 	}

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"strings"
 
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
@@ -47,6 +49,8 @@ func CheckOpeningBaseIdentity(ctx context.Context, sha, remote string) error {
 type checkpointOpeningCheckout struct {
 	value dagql.ObjectResult[*Workspace]
 	match checkpointCheckoutMatch
+	// Settings selected from the verified installation's constructor schema.
+	slots map[string]string
 }
 
 func (m checkpointCheckoutMatch) validate() error {
@@ -56,7 +60,10 @@ func (m checkpointCheckoutMatch) validate() error {
 	return nil
 }
 
-func checkoutMatch(ctx context.Context, ws *Workspace) (m checkpointCheckoutMatch, err error) {
+func checkoutMatch(ctx context.Context, ws *Workspace) (checkpointCheckoutMatch, error) {
+	return checkoutMatchWithSlots(ctx, ws, nil)
+}
+func checkoutMatchWithSlots(ctx context.Context, ws *Workspace, slots map[string]string) (m checkpointCheckoutMatch, err error) {
 	if ws == nil || ws.ClientID != "" || ws.HostPath() != "" || ws.mounts.Self() != nil || len(ws.mountPoints) != 0 || ws.compatWorkspace != nil || len(ws.clientModules) != 0 || ws.rootfs.Self() == nil || len(ws.rootfs.Self().Services) != 0 {
 		return m, errors.New("opening checkout must be a frozen workspace without client routes or mounts")
 	}
@@ -82,7 +89,7 @@ func checkoutMatch(ctx context.Context, ws *Workspace) (m checkpointCheckoutMatc
 	if err != nil {
 		return m, err
 	}
-	overlay, err := workspace.EncodeUserWorkspaceOverlay(ws.UserConfigOverlay())
+	overlay, err := checkpointOpeningOverlay(ws.UserConfigOverlay(), slots)
 	if err != nil {
 		return m, err
 	}
@@ -99,6 +106,37 @@ func checkoutMatch(ctx context.Context, ws *Workspace) (m checkpointCheckoutMatc
 	}
 	m = checkpointCheckoutMatch{digest.FromString(origin), ref.Ref.SHA, digest.FromBytes(state)}
 	return m, m.validate()
+}
+
+// Strip only the direct setting for a verified constructor binding. The
+// rest of the user's overlay, including code, pins and environments, is
+// compared exactly. Work on copies: the live installation needs its settings.
+func checkpointOpeningOverlay(in *workspace.UserWorkspaceOverlay, slots map[string]string) (string, error) {
+	if in == nil || len(slots) == 0 {
+		return workspace.EncodeUserWorkspaceOverlay(in)
+	}
+	out := *in
+	out.Modules = maps.Clone(in.Modules)
+	for name, slot := range slots {
+		m, ok := out.Modules[name]
+		if !ok {
+			continue
+		}
+		m.Settings = maps.Clone(m.Settings)
+		for k := range m.Settings {
+			if strings.EqualFold(k, slot) {
+				delete(m.Settings, k)
+			}
+		}
+		out.Modules[name] = m
+		if len(m.Settings) == 0 && m.Pin == "" && m.Source == "" {
+			delete(out.Modules, name)
+		}
+	}
+	if len(out.Modules) == 0 && len(out.Env) == 0 {
+		return "", nil
+	}
+	return workspace.EncodeUserWorkspaceOverlay(&out)
 }
 
 // Only select the normal main client's own snapshot. Never evaluate a selector
@@ -139,7 +177,7 @@ func (o *checkpointOpeningCheckout) snapshot(ctx context.Context, srv *dagql.Ser
 		if err := srv.Select(ctx, live, &v, dagql.Selector{Field: "withUserConfig"}, dagql.Selector{Field: "snapshot"}); err != nil {
 			return v, fmt.Errorf("snapshot opening checkout: %w", err)
 		}
-		match, err := checkoutMatch(ctx, v.Self())
+		match, err := checkoutMatchWithSlots(ctx, v.Self(), o.slots)
 		if err != nil {
 			return v, err
 		}
@@ -161,7 +199,7 @@ func (w *CheckpointSnapshotWriter) openingWorkspace(ctx context.Context, ws *Wor
 		base = ws.Clone()
 		base.source, base.rootfs = overlay.Base, overlay.Changes.Self().Before
 	}
-	m, err := checkoutMatch(ctx, base)
+	m, err := checkoutMatchWithSlots(ctx, base, w.opening.slots)
 	if err != nil {
 		return nil, err
 	}

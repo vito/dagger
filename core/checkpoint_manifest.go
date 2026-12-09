@@ -109,6 +109,19 @@ func saveCheckpointSnapshot(ctx context.Context, q *Query, store *agentcheckpoin
 	w := &CheckpointSnapshotWriter{previous: ars.previousProjections(name, prev), next: checkpointProjections{}, graphCache: graph, srv: srv, frozen: s, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
 	if acceptsInstalledModules(ctx) {
 		w.opening = new(checkpointOpeningCheckout)
+		w.opening.slots = map[string]string{}
+		for _, tip := range tips {
+			m := tip.conversation.Self().mcp
+			if m == nil {
+				continue
+			}
+			for _, b := range m.boundTools {
+				if slot, _ := sourceCheckpointSlot(ctx, b.object); slot != nil {
+					o, _ := dagql.UnwrapAs[*ModuleObject](b.object)
+					w.opening.slots[o.Module.Self().Name()] = slot.Setting
+				}
+			}
+		}
 	}
 	p, err := freezeCheckpointCut(cut, tips, func(slot string, l dagql.AnyObjectResult) (snapshotEdge, error) {
 		w.agentHandle = slot
@@ -210,6 +223,9 @@ func loadCheckpointSnapshot(ctx context.Context, q *Query, store *agentcheckpoin
 	if automatic {
 		r.opening = new(checkpointOpeningCheckout)
 		base = checkpointBase{name, rev}
+		if err = r.prepareCredentialSlots(ctx, root.State); err != nil {
+			return "", err
+		}
 	}
 	err = restoreCheckpointAgents(ctx, root.State, base, func(ctx context.Context, e snapshotEdge) (dagql.ObjectResult[*LLM], error) {
 		return thawEdge[*LLM](ctx, r, e)
@@ -285,7 +301,7 @@ func (w *CheckpointSnapshotWriter) edge(ctx context.Context, o dagql.AnyObjectRe
 		}
 		peers = append(peers, p[2])
 	}
-	if len(nonportable) != 0 {
+	if len(nonportable) != 0 && !mappedCheckpointResource(ctx, o, nonportable) {
 		if tip, ok := o.(dagql.ObjectResult[*LLM]); ok {
 			if tool := tip.Self().checkpointToolHoldingSecret(nonportable); tool != "" {
 				return empty, fmt.Errorf("checkpoint: LLM %w: bound tool %s retains a Secret", errCheckpointSessionResource, tool)

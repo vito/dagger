@@ -210,6 +210,9 @@ func (t *ModuleObjectType) objectToSDKInput(ctx context.Context, parentCall *dag
 	if err != nil {
 		return nil, err
 	}
+	if obj.restoredSlot != nil {
+		return nil, fmt.Errorf("restored credential binding is available only on its receiver")
+	}
 	return moduleObjectFieldsToSDKInput(ctx, t, parentCall, fields)
 }
 
@@ -639,7 +642,8 @@ func (t *ModuleObjectType) GetCallable(ctx context.Context, name string) (Callab
 }
 
 type ModuleObject struct {
-	Module dagql.ObjectResult[*Module]
+	restoredSlot *restoredCheckpointSlot
+	Module       dagql.ObjectResult[*Module]
 
 	TypeDef *ObjectTypeDef
 	Fields  map[string]any
@@ -1010,6 +1014,9 @@ func persistedModuleObjectValueHasCallID(val persistedModuleObjectValue) bool {
 func (obj *ModuleObject) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEncodeContext) (dagql.PersistedObjectEncoding, error) {
 	if obj == nil {
 		return encodePersistedObjectPayload(persistedModuleObjectPayload{})
+	}
+	if obj.restoredSlot != nil {
+		return dagql.PersistedObjectEncoding{}, fmt.Errorf("restored tool credential binding requires its session")
 	}
 	payload := persistedModuleObjectPayload{
 		Fields: make(map[string]persistedModuleObjectValue, len(obj.Fields)),

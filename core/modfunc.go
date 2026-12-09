@@ -707,6 +707,23 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	// composing agent as parent, while a cache-hit call that spawned when it
 	// first ran is not re-run and keeps naming that first child.
 	agentConcurrencyKey(ctx, req)
+	if parent != nil {
+		if obj, ok := dagql.UnwrapAs[*ModuleObject](parent); ok && obj.restoredSlot != nil {
+			secret, err := obj.restoredSlot.resolve(ctx)
+			if err != nil {
+				return err
+			}
+			if secret.Self() != nil {
+				id, err := secret.ID()
+				if err != nil {
+					return err
+				}
+				if err = req.SetImplicitInput(ctx, "restoredCredential", dagql.NewID[*Secret](id)); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	var ctxArgs []*FunctionArg
 	var workspaceArgs []*FunctionArg
 	var userDefaults []*UserDefault
@@ -1305,7 +1322,7 @@ func moduleFunctionReceiverJSON(ctx context.Context, opts *CallOpts) ([]byte, er
 		}
 		return parentJSON, nil
 	}
-	if _, ok := dagql.UnwrapAs[*ModuleObject](opts.ParentTyped); !ok {
+	if obj, ok := dagql.UnwrapAs[*ModuleObject](opts.ParentTyped); !ok || obj.restoredSlot != nil {
 		return convert(ctx)
 	}
 	// Scopes other than artifact views have no identity to key the result by.
@@ -1354,6 +1371,17 @@ func moduleFunctionReceiverFields(ctx context.Context, opts *CallOpts) (map[stri
 		return opts.ParentFields, nil
 	}
 	typ := &ModuleObjectType{mod: receiver.Module, typeDef: receiver.TypeDef}
+	if slot := receiver.restoredSlot; slot != nil {
+		sec, err := slot.resolve(ctx)
+		if err != nil {
+			return nil, err
+		}
+		fields := maps.Clone(receiver.Fields)
+		if sec.Self() != nil {
+			fields[slot.slot.Field] = sec
+		}
+		return moduleObjectFieldsToSDKInput(ctx, typ, dagql.CurrentCall(ctx), fields)
+	}
 	value, err := typ.ConvertToSDKInput(ctx, opts.ParentTyped)
 	if err != nil {
 		return nil, err
