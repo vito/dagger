@@ -27,6 +27,10 @@ func withInstalledCheckpointModules(ctx context.Context) context.Context {
 	return context.WithValue(ctx, installedCheckpointKey{}, true)
 }
 
+// CheckpointModuleDiscovery requires source selection independent of any
+// caller-local directory that happens to be spelled like a Git address.
+func CheckpointModuleDiscovery(ctx context.Context) bool { return acceptsInstalledModules(ctx) }
+
 func acceptsInstalledModules(ctx context.Context) bool {
 	ok, _ := ctx.Value(installedCheckpointKey{}).(bool)
 	return ok
@@ -114,7 +118,8 @@ func (s *checkpointModuleSet) resolve(ctx context.Context, srv *dagql.Server, op
 		if err != nil {
 			return zero, fmt.Errorf("snapshot destination workspace for checkpoint tools: %w", err)
 		}
-		paths, err := checkpointConfigInputs(ctx, srv, ws.Self())
+		clientRoots := map[string]bool{}
+		paths, err := checkpointConfigInputs(ctx, srv, ws.Self(), clientRoots)
 		if err != nil {
 			return zero, err
 		}
@@ -132,10 +137,19 @@ func (s *checkpointModuleSet) resolve(ctx context.Context, srv *dagql.Server, op
 		// Definitions were loaded from the immutable opening base, never from
 		// newly introduced local code. Before using any, prove its local
 		// source operands (including transitive dependencies) still match it.
+		seen := map[*ModuleSource]bool{}
 		for _, mod := range installed.Loaded {
-			if err := checkpointSourceInputs(ws.Self(), mod.Self().GetSource(), paths, map[*ModuleSource]bool{}); err != nil {
+			if err := checkpointSourceInputs(ws.Self(), mod.Self().GetSource(), paths, seen); err != nil {
 				return zero, err
 			}
+		}
+		for src := range seen {
+			if checkpointWorkspaceModule(ws.Self(), src) {
+				delete(clientRoots, path.Clean(src.SourceRootSubpath))
+			}
+		}
+		if len(clientRoots) != 0 {
+			return zero, fmt.Errorf("cannot verify source closure of workspace SDK client %q", slices.Sorted(maps.Keys(clientRoots))[0])
 		}
 		if err := check(paths); err != nil {
 			return zero, fmt.Errorf("verify opening tool sources: %w", err)
@@ -167,7 +181,7 @@ func (s *checkpointModuleSet) resolve(ctx context.Context, srv *dagql.Server, op
 // Check selection metadata before discovering definitions, then check local
 // source trees before trusting the discovered set. A matching name or HEAD
 // alone says nothing about the working tree's current module implementation.
-func checkpointConfigInputs(ctx context.Context, srv *dagql.Server, ws *Workspace) (map[string]bool, error) {
+func checkpointConfigInputs(ctx context.Context, srv *dagql.Server, ws *Workspace, clientRoots map[string]bool) (map[string]bool, error) {
 	if ws == nil || !fs.ValidPath(ws.ConfigFile) {
 		return nil, errors.New("checkpoint tools need an opening workspace config")
 	}
@@ -182,7 +196,7 @@ func checkpointConfigInputs(ctx context.Context, srv *dagql.Server, ws *Workspac
 	// A nearer config that didn't exist in the opening commit would change
 	// which workspace the next CLI discovers.
 	for p := path.Clean(ws.Cwd); ; p = path.Dir(p) {
-		for _, name := range []string{"dagger.toml", "dagger.json", ".env"} {
+		for _, name := range []string{"dagger.toml", "dagger.json", "dagger.lock", workspace.LegacyLockFilePath, ".env"} {
 			paths[path.Join(p, name)] = true
 		}
 		if p == "." {
@@ -200,13 +214,18 @@ func checkpointConfigInputs(ctx context.Context, srv *dagql.Server, ws *Workspac
 	if err != nil {
 		return nil, err
 	}
+	for _, clients := range workspace.ModuleScopeLocalClients(cfg, dir) {
+		for _, client := range clients {
+			clientRoots[path.Clean(client)] = true
+		}
+	}
 	for _, inc := range cfg.Include {
 		if !IncludeSourceIsGit(inc.Source) {
-			p := path.Join(dir, inc.Source)
-			if !fs.ValidPath(p) || path.IsAbs(inc.Source) {
+			p, err := workspace.ResolveSDKManagedPath(dir, inc.Source)
+			if err != nil || !fs.ValidPath(p) {
 				return nil, errors.New("checkpoint tools cannot verify an external config include")
 			}
-			paths[p] = true
+			paths[includeConfigPath(p)] = true
 		}
 	}
 	return paths, nil
@@ -244,6 +263,14 @@ func checkpointModuleInputCheck(ctx context.Context, base *Workspace) (func(map[
 	}, nil
 }
 
+func checkpointWorkspaceModule(ws *Workspace, src *ModuleSource) bool {
+	if src.Workspace.Self() != nil {
+		return true
+	}
+	ref, ok := ws.SourceGitRef()
+	return ok && src.Git != nil && ref.Self().Ref != nil && src.Git.Commit == ref.Self().Ref.SHA && workspace.NormalizeGitRemote(src.Git.CloneRef) == WorkspaceOrigin(ws)
+}
+
 func checkpointSourceInputs(ws *Workspace, src *ModuleSource, paths map[string]bool, seen map[*ModuleSource]bool) error {
 	if src == nil || seen[src] {
 		return nil
@@ -252,14 +279,40 @@ func checkpointSourceInputs(ws *Workspace, src *ModuleSource, paths map[string]b
 	if src.Kind != ModuleSourceKindGit || src.Git == nil {
 		return errors.New("cannot verify non-Git source in installed checkpoint toolset")
 	}
-	if src.Workspace.Self() != nil || workspace.NormalizeGitRemote(src.Git.CloneRef) == WorkspaceOrigin(ws) {
+	if checkpointWorkspaceModule(ws, src) {
 		// Nondefault source declarations may include workspace files outside
 		// their module. If the implementation isn't bounded by these trees,
 		// require a clean checkout rather than authorizing an unknown input.
 		if src.Entrypoint != nil || len(src.IncludePaths) != 0 || len(src.ConfigClients) != 0 {
 			paths["."] = true
 		}
-		for _, p := range append([]string{src.SourceRootSubpath, src.SourceSubpath}, ws.ModuleClients(src.SourceRootSubpath)...) {
+		if src.SDKImpl != nil {
+			if sdk, ok := src.SDKImpl.AsModule(); ok && sdk.Self() != nil {
+				if err := checkpointSourceInputs(ws, sdk.Self().GetSource(), paths, seen); err != nil {
+					return err
+				}
+			}
+		}
+		root := path.Clean(src.SourceRootSubpath)
+		for a := root; ; a = path.Dir(a) {
+			paths[path.Join(a, "dagger.toml")] = true
+			if a == "." {
+				break
+			}
+			if !fs.ValidPath(a) {
+				return errors.New("invalid module root path")
+			}
+		}
+		for _, name := range []string{"dagger-module.toml", "dagger.json", src.ConfigFilename} {
+			if name != "" {
+				paths[path.Join(root, name)] = true
+			}
+		}
+		source := src.SourceSubpath
+		if source == "" {
+			source = root
+		}
+		for _, p := range append([]string{source}, ws.ModuleClients(src.SourceRootSubpath)...) {
 			p = path.Clean(p)
 			if !fs.ValidPath(p) || strings.ContainsAny(p, "\\\x00") {
 				return errors.New("unsafe local module source path")

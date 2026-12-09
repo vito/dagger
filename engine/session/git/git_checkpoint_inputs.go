@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"slices"
 	"strings"
@@ -99,6 +100,25 @@ func checkpointInputsClean(ctx context.Context, checkout, sha string, paths []st
 	if err != nil {
 		return false, errors.New("cannot inspect checkpoint input tree")
 	}
+	// A changed ignore rule can hide a previously visible tracked module
+	// from working-tree discovery. Refuse that case, not every ignore edit.
+	if len(blobs) != 0 {
+		var names strings.Builder
+		for p := range blobs {
+			names.WriteString(p)
+			names.WriteByte(0)
+		}
+		cmd := hostGitCommand(ctx, checkout, nil, "check-ignore", "--no-index", "--stdin", "-z")
+		cmd.Stdin = strings.NewReader(names.String())
+		err := cmd.Run()
+		var exit *exec.ExitError
+		if err == nil {
+			return false, nil
+		}
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			return false, errors.New("cannot verify checkpoint input visibility")
+		}
+	}
 	root, err := os.OpenRoot(checkout)
 	if err != nil {
 		return false, err
@@ -115,10 +135,12 @@ func checkpointInputsClean(ctx context.Context, checkout, sha string, paths []st
 	}
 	mismatch := errors.New("different input")
 	for p := range wanted {
-		if _, e := root.Lstat(p); errors.Is(e, fs.ErrNotExist) {
+		if st, e := root.Lstat(p); errors.Is(e, fs.ErrNotExist) {
 			continue
 		} else if e != nil {
 			return false, e
+		} else if st.Mode()&fs.ModeSymlink != 0 {
+			return false, nil
 		}
 		err = fs.WalkDir(root.FS(), p, func(name string, entry fs.DirEntry, e error) error {
 			if e != nil {
@@ -152,6 +174,13 @@ func checkpointInputsClean(ctx context.Context, checkout, sha string, paths []st
 				return e
 			}
 			defer f.Close()
+			current, e := f.Stat()
+			if e != nil {
+				return e
+			}
+			if !current.Mode().IsRegular() || !os.SameFile(info, current) {
+				return mismatch
+			}
 			h := sha1.New()
 			fmt.Fprintf(h, "blob %d\x00", info.Size())
 			n, e := io.Copy(h, io.LimitReader(f, info.Size()+1))

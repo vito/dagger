@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -31,6 +32,21 @@ func TestInstalledCheckpointBoundToLocalWorkspace(t *testing.T) {
 		p.URI = uri
 		_, err = p.checkedField()
 		require.Error(t, err)
+	}
+}
+
+func TestCheckpointProjectRelativeModuleSelection(t *testing.T) {
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	srv.InstallObject(dagql.NewClass[*Workspace](srv))
+	ws := newTypeDefDetachedResult(t, srv, "opening", &Workspace{})
+	src := &ModuleSource{Kind: ModuleSourceKindGit, Git: &GitModuleSource{}, Workspace: ws, SourceRootSubpath: "tools/build", SourceSubpath: "tools/build/src", ConfigFilename: "dagger-module.toml"}
+	paths := map[string]bool{}
+	require.NoError(t, checkpointSourceInputs(ws.Self(), src, paths, map[*ModuleSource]bool{}))
+	for _, p := range []string{"tools/build/src", "tools/build/dagger-module.toml", "tools/build/dagger.json", "tools/dagger.toml", "tools/build/dang.toml"} {
+		require.Contains(t, paths, p)
+	}
+	for _, p := range []string{".", "tools/build", ".gitignore", "README.md"} {
+		require.NotContains(t, paths, p)
 	}
 }
 
