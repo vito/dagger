@@ -224,7 +224,8 @@ type sessionAgent struct {
 
 	// tracedReset is captured once on attachment. Unlike the export baseline,
 	// it never advances on Ctrl+S or reads the destination checkout on .clear.
-	tracedReset *core.LLM
+	tracedReset     *core.LLM
+	checkpointReset bool // checkpoint attach, as distinct from legacy trace restore
 
 	// lastSyncedWorkspace is the immutable save/reload boundary in this
 	// conversation's own history, not a mirror of the live checkout. Export
@@ -442,6 +443,14 @@ func (a *sessionAgent) resetLLM() *core.LLM {
 	current, model := a.llmSnapshot()
 	if a.tracedReset != nil {
 		llm := a.tracedReset
+		if a.checkpointReset {
+			// A checkpoint restores the conversation composition and its save
+			// boundary independently. Clear keeps the latest synchronized tree,
+			// not edits left over in the old restored conversation.
+			if baseline := a.lastSynced(); baseline != nil {
+				llm = llm.WithWorkspace(baseline)
+			}
+		}
 		if model.Model != "" {
 			llm = llm.WithModel(model.Model, core.LLMWithModelOpts{Provider: model.Provider})
 		}

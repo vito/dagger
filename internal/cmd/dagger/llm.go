@@ -374,6 +374,7 @@ func (s *LLMSession) attach(ctx context.Context, agentHandle, name, encodedID st
 	// comparison baseline, or an explicit Ctrl+U imports a new client workspace.
 	attached.tracedReset = snapshot.WithoutMessageHistory()
 	if s.checkpointBaselines {
+		attached.checkpointReset = owned
 		baseline, err := rt.workspaceBoundary(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("read synchronization baseline for %q: %w", name, err)

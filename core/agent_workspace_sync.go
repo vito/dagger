@@ -20,7 +20,7 @@ func (rt *AgentRuntime) SyncedWorkspace() dagql.ObjectResult[*Workspace] {
 func (rt *AgentRuntime) ExportWorkspace(export func(source, from dagql.ObjectResult[*Workspace]) error) (dagql.ObjectResult[*Workspace], error) {
 	var none dagql.ObjectResult[*Workspace]
 	rt.mu.Lock()
-	if rt.exporting || rt.closing || rt.composing || rt.edit != nil || rt.draining || rt.stepping || rt.turnOpen {
+	if rt.exporting || rt.closing || rt.composing || rt.edit != nil || rt.draining || rt.stepping || (rt.turnOpen && !rt.paused) {
 		rt.mu.Unlock()
 		return none, errors.New("agent is not at a synchronization boundary")
 	}

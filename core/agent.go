@@ -1529,12 +1529,14 @@ func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.Obje
 		return fmt.Errorf("agent %q is not awaiting initial composition", rt.name)
 	}
 	rt.self = self
-	rt.seed = seed
 	if baseline != nil {
 		rt.syncedWorkspace = *baseline
-	} else if seed.Self() != nil && seed.Self().mcp != nil {
-		rt.syncedWorkspace = seed.Self().Workspace()
+	} else if input := rt.seed.Self(); input != nil && input.mcp != nil {
+		// Expertise can itself edit or replace the workspace. Its output is
+		// the conversation seed, not the input checkpoint handed to spawn.
+		rt.syncedWorkspace = input.Workspace()
 	}
+	rt.seed = seed
 	rt.transitionLocked(func() {
 		// commitLast leaves the seed's pending input unheld: spawn's contract
 		// is that input pending on the conversation is stepped when the loop

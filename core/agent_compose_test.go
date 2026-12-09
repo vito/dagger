@@ -39,6 +39,46 @@ func TestCompleteCompositionLeavesSeedInputUnheld(t *testing.T) {
 	require.Equal(t, AgentStateRunning, rt.State())
 }
 
+// A composition can edit the checkout even before the first model step.
+// Pausing a later open turn also leaves that committed prefix saveable;
+// exporting it is not an acknowledgment of unfinished mailbox work.
+func TestWorkspaceBoundaryAroundCompositionAndPause(t *testing.T) {
+	_, ctx := stateRecorderCtx(t)
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	srv.InstallObject(dagql.NewClass[*Workspace](srv))
+	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	value := func(name string) dagql.ObjectResult[*LLM] {
+		ws, err := dagql.NewObjectResultForCall(&Workspace{Address: name}, srv, testResultCall(name, &Workspace{}, nil))
+		require.NoError(t, err)
+		m := newMCP()
+		m.workspace = ws
+		llm, err := dagql.NewObjectResultForCall(&LLM{mcp: m, OwnerAgentHandle: "test"}, srv, testResultCall(name+"LLM", &LLM{}, nil))
+		require.NoError(t, err)
+		return llm
+	}
+	rt := testRuntime(t, ctx)
+	rt.composing = true
+	rt.seed = value("checkout")
+	base := rt.seed.Self().Workspace()
+	composed := value("edited")
+	require.NoError(t, rt.CompleteComposition(ctx, rt.self, composed, nil))
+	require.Same(t, base.Self(), rt.SyncedWorkspace().Self())
+	rt.paused, rt.turnOpen, rt.stepping = true, true, true
+	export := func(src, from dagql.ObjectResult[*Workspace]) error {
+		require.Same(t, base.Self(), from.Self())
+		require.Same(t, composed.Self().Workspace().Self(), src.Self())
+		return nil
+	}
+	_, err := rt.ExportWorkspace(export)
+	require.ErrorContains(t, err, "not at a synchronization boundary")
+	rt.stepping = false
+	_, err = rt.ExportWorkspace(export)
+	require.NoError(t, err)
+	require.True(t, rt.turnOpen)
+	require.True(t, rt.paused)
+	require.Same(t, composed.Self().Workspace().Self(), rt.SyncedWorkspace().Self())
+}
+
 // A spawn whose composition fails leaves a STOPPED tombstone reserving its
 // handle. Unlike an ordinary STOPPED agent, nothing may relaunch it: its
 // committed conversation is the provisional seed, without the expertise.

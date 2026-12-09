@@ -1589,7 +1589,19 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 		}
 	}
 	if checkpoints {
-		handler.llmSession.checkpointBaselines = true
+		s := handler.llmSession
+		s.checkpointBaselines = true
+		if opts.initialAgent != nil {
+			// The snapshot used to initialize the UI is post-composition.
+			// Preview against the same input boundary that export will use.
+			a := s.Target()
+			base, err := (liveAgent{dag: dag, agent: opts.initialAgent}).workspaceBoundary(ctx)
+			if err != nil {
+				return fmt.Errorf("read initial agent synchronization baseline: %w", err)
+			}
+			a.setLastSynced(base)
+			a.scheduleUIRefresh()
+		}
 	}
 	if parker := newAgentParker(ctx, opts.engine, handler, opts.idleDisconnect, opts.rotateTurns, checkpoints); parker != nil {
 		handler.parker = parker

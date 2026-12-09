@@ -152,7 +152,7 @@ func TestTracedResetDoesNotRebindExportBaseline(t *testing.T) {
 		var query dagger.Request
 		require.NoError(t, json.NewDecoder(req.Body).Decode(&query))
 		queries = append(queries, query.Query)
-		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"data":{"node":{"withoutMessageHistory":{"withModel":{"id":"reset"}}}}}`))}, nil
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"data":{"node":{"id":"exported-baseline","withoutMessageHistory":{"withModel":{"id":"reset"},"withWorkspace":{"withModel":{"id":"reset"}}}}}}`))}, nil
 	}}))
 	require.NoError(t, err)
 	defer dag.Close()
@@ -173,6 +173,15 @@ func TestTracedResetDoesNotRebindExportBaseline(t *testing.T) {
 	require.NotContains(t, queries[0], "withWorkspace")
 	require.NotContains(t, queries[0], "currentWorkspace")
 	require.NotContains(t, queries[0], "exported-baseline")
+	// Unlike legacy trace restore, a checkpoint remembers the save base.
+	// Clear must not roll back workspace saves made after rejoining.
+	a.checkpointReset = true
+	queries = nil
+	_, err = a.resetLLM().ID(t.Context())
+	require.NoError(t, err)
+	require.Len(t, queries, 2)
+	require.Contains(t, queries[1], `withWorkspace(workspace:"exported-baseline")`)
+	require.NotContains(t, queries[1], "currentWorkspace")
 }
 
 func (DaggerCMDSuite) TestTracePromptIgnoresBrokenDestinationModule(ctx context.Context, t *testctx.T) {
