@@ -1417,6 +1417,10 @@ func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
 			}
 
 			frame := res.loadResultCall()
+			var op string
+			if frame != nil {
+				op = frame.SyntheticOp
+			}
 			observed, found := callDigests[frame]
 			if frame != nil && !found {
 				// Do not reconstruct a new frame while holding egraphMu.
@@ -1448,6 +1452,7 @@ func (c *Cache) WriteDebugCacheSnapshot(w io.Writer) error {
 					return nil
 				}(),
 				EGraphDebugResult: EGraphDebugResult{
+					SyntheticOp:                op,
 					SharedResultID:             uint64(res.id),
 					OutputEqClassIDs:           outputEqIDs,
 					RecordType:                 handleString(res.recordType),
