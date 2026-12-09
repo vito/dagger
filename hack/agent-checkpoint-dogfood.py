@@ -18,6 +18,10 @@ To record post-GC binary heap profiles, install cmd/pprof as `pprof` on PATH
 and pass --profile-dir with a distinct output directory for each arm. This
 also saves post-GC CLI profiles at its first and last working sample.
 
+By default the benchmark deliberately disables the local telemetry archive
+to test receipt-only restore with no archive fallback. Use --local-archive
+on both arms to measure the normal archive-backed TUI, still without Cloud.
+
 To measure build/export rotation, run --benchmark rotate and --benchmark control with the
 same binaries, each on its own fresh state mount. Both run 100 turns at one
 CLI prompt, verify the exact conversation and workspace each turn, and save
@@ -481,7 +485,7 @@ def session(server, env, pid, label, trace=None, export=False):
         return m[1]
 
 
-def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir):
+def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir, local_archive):
     repo = Path(home) / 'checkout'
     repo.mkdir()
     os.chdir(repo)
@@ -511,7 +515,7 @@ def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir):
     state_dir = Path('/var/lib/dagger')
     if not state_dir.is_dir() or any(state_dir.iterdir()):
         raise RuntimeError('test requires an empty disposable /var/lib/dagger mount')
-    if not smoke:
+    if not smoke and not local_archive:
         # Make the optional archive manager unavailable at startup. Any path
         # using archive reconstruction rather than the receipt must fail.
         (state_dir / 'telemetry').mkdir()
@@ -536,7 +540,18 @@ def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir):
                 if arm == 'rotate':
                     cli_env['_DAGGER_AGENT_ROTATE_TURNS'] = str(interval)
                 print(json.dumps(dict(arm=arm, turns=turns, interval=interval)), flush=True)
-                session(server, cli_env, pid, 'benchmark')
+                trace = session(server, cli_env, pid, 'benchmark')
+                if local_archive:
+                    # Directory creation alone does not prove that this CLI
+                    # actually retained a telemetry store across rejoins.
+                    manifest = json.loads((state_dir / 'telemetry/archives' / (trace + '.json')).read_text())
+                    assert manifest['traceID'] == trace and not manifest.get('telemetryOnly') and not manifest.get('failure')
+                    segments = manifest.get('segments') or 1
+                    expected = (turns + interval - 1) // interval if arm == 'rotate' else 1
+                    # An eager rejoin after the last turn can add a final segment.
+                    assert expected <= segments <= expected + (arm == 'rotate' and turns % interval == 0)
+                    print(json.dumps(dict(archive_segments=segments, archive_bytes=manifest['sizeBytes'],
+                                          archive_state=manifest['state'], archive_high_water=manifest['highWater'])), flush=True)
                 if search:
                     search.report(server.prefix)
                 store = Path(home) / 'checkpoints'
@@ -581,7 +596,10 @@ if __name__ == '__main__':
     parser.add_argument('--interval', type=int, default=10, help='sample every N turns (also rotate in rotate arm)')
     parser.add_argument('--search-corpus', type=Path, help='replace build/export with read-only Workspace.search/glob on pinned core/integration')
     parser.add_argument('--profile-dir', type=Path, help='save post-GC engine heap pprof at sample points; requires pprof on PATH')
+    parser.add_argument('--local-archive', action='store_true', help='leave local telemetry archives enabled for the benchmark')
     args = parser.parse_args()
+    if args.local_archive and not args.benchmark:
+        parser.error('--local-archive requires --benchmark')
     if args.search_corpus and not args.benchmark:
         parser.error('--search-corpus requires --benchmark')
     if args.cycles < 1:
@@ -591,4 +609,4 @@ if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as home:
         run(home, args.cycles, args.smoke, args.benchmark, args.turns, args.interval,
             args.search_corpus.resolve() if args.search_corpus else None,
-            args.profile_dir.resolve() if args.profile_dir else None)
+            args.profile_dir.resolve() if args.profile_dir else None, args.local_archive)
