@@ -90,8 +90,9 @@ func TestBatteryOpeningCheckoutPendingEdits(t *testing.T) {
 	})
 	binary := []byte{0xff, 0, 1, 2, 0xff}
 	top, _ := store.BuildWith(t, base, func(root string) {
-		// The native test snapshotter creates fresh parent directory mtimes.
-		require.NoError(t, os.Chtimes(filepath.Join(root, "dep"), gitCheckoutTime, gitCheckoutTime))
+		// A checkout copy can give an untouched submodule file a fresh mtime.
+		now := time.Now()
+		require.NoError(t, os.Chtimes(filepath.Join(root, "dep/source"), now, now))
 		require.NoError(t, os.WriteFile(filepath.Join(root, "tracked"), []byte("updated"), 0644))
 		require.NoError(t, os.Remove(filepath.Join(root, "gone")))
 		require.NoError(t, os.Mkdir(filepath.Join(root, "out"), 0755))

@@ -50,7 +50,7 @@ func checkoutMarkers(root string) (checkoutSubmodules, error) {
 
 func (mods checkoutSubmodules) check(p string, dir bool) error {
 	for m := range mods {
-		if strings.HasPrefix(p, m+"/") || !dir && (p == m || strings.HasPrefix(m, p+"/")) {
+		if p == m || strings.HasPrefix(p, m+"/") || !dir && strings.HasPrefix(m, p+"/") {
 			return fmt.Errorf("checkpoint does not support edits to submodule %q (path %q)", m, p)
 		}
 	}
@@ -133,9 +133,12 @@ func (w *BatteryWriter) openingDelta(ctx context.Context, changes dagql.ObjectRe
 			}
 			delta.Mtime = st.ModTime().UTC()
 			delta.Layer, err = w.putWorkspaceImageLayer(ctx, upper, func(emit continuityfs.ChangeFunc) error {
-				return fsdiff.WalkChanges(ctx, lower, upper, fsdiff.CompareArchive, func(k continuityfs.ChangeKind, p string, info os.FileInfo, err error) error {
+				return fsdiff.WalkChanges(ctx, lower, upper, fsdiff.CompareCheckoutContent, func(k continuityfs.ChangeKind, p string, info os.FileInfo, err error) error {
 					if err != nil {
 						return err
+					}
+					if k == continuityfs.ChangeKindUnmodified {
+						return nil // shared backing inodes aren't changed project files
 					}
 					if err := mods.check(strings.TrimPrefix(p, "/"), info != nil && info.IsDir() && k != continuityfs.ChangeKindDelete); err != nil {
 						return err

@@ -23,4 +23,8 @@ const (
 	// targets and modes, allowing only local/remote checkout umask pairs.
 	// Timestamps aren't Git history.
 	CompareGitTree
+	// CompareCheckoutContent compares Git-checkout paths by their contents,
+	// ownership and exact modes. Snapshotter mtimes and external hardlinks
+	// are not project edits.
+	CompareCheckoutContent
 )

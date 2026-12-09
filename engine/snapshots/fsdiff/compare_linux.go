@@ -29,7 +29,10 @@ func samePathInfo(
 	p1, p2 string,
 	comparison Comparison,
 ) (bool, error) {
-	if comparison == CompareGitTree {
+	if comparison == CompareGitTree || comparison == CompareCheckoutContent {
+		if comparison == CompareCheckoutContent && f1.Mode() != f2.Mode() {
+			return false, nil
+		}
 		s1, ok1 := f1.Sys().(*syscall.Stat_t)
 		s2, ok2 := f2.Sys().(*syscall.Stat_t)
 		if !ok1 || !ok2 || s1.Uid != s2.Uid || s1.Gid != s2.Gid || !sameGitCheckoutMode(f1.Mode(), f2.Mode()) {
