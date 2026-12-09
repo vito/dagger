@@ -76,7 +76,15 @@ func saveBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, na
 	if err != nil {
 		return "", err
 	}
-	cut, tips, err := ars.batteryCut()
+	var rotationClient string
+	if strict, _ := ctx.Value(rotationCutKey{}).(bool); strict {
+		md, err := engine.ClientMetadataFromContext(ctx)
+		if err != nil || md == nil || md.ClientID == "" {
+			return "", errors.New("rotation needs main client metadata")
+		}
+		rotationClient = md.ClientID
+	}
+	cut, tips, err := ars.batteryCutFor(rotationClient)
 	if err != nil {
 		return "", err
 	}
@@ -207,6 +215,13 @@ func (w *BatteryWriter) edge(ctx context.Context, o dagql.AnyObjectResult) (snap
 	var empty snapshotEdge
 	if o == nil {
 		return empty, fmt.Errorf("nil checkpoint value")
+	}
+	// Only the roster tips have verified source routes. Reject a nested
+	// LLM (possibly inside a tool's state) even if its row was seen.
+	if strict, _ := ctx.Value(rotationCutKey{}).(bool); strict && len(w.visiting) != 0 {
+		if _, llm := o.(dagql.ObjectResult[*LLM]); llm {
+			return empty, errors.New("rotation cannot verify a bound conversation route")
+		}
 	}
 	id, err := o.ID()
 	if err != nil {

@@ -131,7 +131,19 @@ func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
 	return true, nil
 }
 
+type rotationCutKey struct{}
+
 func FlushAgentCheckpoint(ctx context.Context, q *Query) (string, error) {
+	return flushAgentCheckpoint(ctx, q, false)
+}
+
+// FlushRotationCheckpoint requests a stricter, fresh cut. It is deliberately
+// not used for explicit exit/resume or ordinary automatic checkpoints.
+func FlushRotationCheckpoint(ctx context.Context, q *Query) (string, error) {
+	return flushAgentCheckpoint(ctx, q, true)
+}
+
+func flushAgentCheckpoint(ctx context.Context, q *Query, rotation bool) (string, error) {
 	if err := q.RequireMainClient(ctx); err != nil {
 		return "", err
 	}
@@ -140,7 +152,7 @@ func FlushAgentCheckpoint(ctx context.Context, q *Query) (string, error) {
 		return "", err
 	}
 	if w := ars.checkpoint.Load(); w != nil {
-		return w.flush(ctx)
+		return w.flushFor(ctx, rotation)
 	}
 	return "", nil
 }
@@ -165,10 +177,15 @@ var errCheckpointBusy = errors.New("busy; retry at quiescence")
 type agentCheckpointWriter struct {
 	name     string
 	wake     chan struct{}
-	requests chan chan checkpointResult
+	requests chan checkpointRequest
 	cancel   context.CancelFunc
 	closing  <-chan struct{} // no new flushes, even if a save is stuck in IO
 	done     chan struct{}
+}
+
+type checkpointRequest struct {
+	reply    chan checkpointResult
+	rotation bool
 }
 
 type checkpointResult struct {
@@ -182,18 +199,23 @@ type checkpointResult struct {
 // stale cut onto a newer durable head. Resume reads the store, not this hint.
 func newAgentCheckpointWriter(base context.Context, name string, prev digest.Digest, save func(context.Context, digest.Digest) (string, error), release func()) *agentCheckpointWriter {
 	ctx, cancel := context.WithCancel(base)
-	w := &agentCheckpointWriter{name: name, cancel: cancel, closing: ctx.Done(), wake: make(chan struct{}, 1), requests: make(chan chan checkpointResult), done: make(chan struct{})}
+	w := &agentCheckpointWriter{name: name, cancel: cancel, closing: ctx.Done(), wake: make(chan struct{}, 1), requests: make(chan checkpointRequest), done: make(chan struct{})}
 	go func() {
 		defer close(w.done)
 		defer release()
 		var fenced error
 		for ctx.Err() == nil {
 			var reply chan checkpointResult
+			saveCtx := ctx
 			select {
 			case <-ctx.Done():
 				return
 			case <-w.wake:
-			case reply = <-w.requests:
+			case req := <-w.requests:
+				reply = req.reply
+				if req.rotation {
+					saveCtx = context.WithValue(ctx, rotationCutKey{}, true)
+				}
 				// This fresh cut also covers notifications already queued. A
 				// notification arriving during the cut stays pending as usual.
 				select {
@@ -209,7 +231,7 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 			}
 			var result checkpointResult
 			for {
-				result.revision, result.err = save(ctx, prev)
+				result.revision, result.err = save(saveCtx, prev)
 				if !errors.Is(result.err, errCheckpointBusy) {
 					break
 				}
@@ -242,9 +264,13 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 // Flush takes a fresh cut after any save already in flight. A prior receipt
 // is not evidence of success for an unsafe or unsupported current roster.
 func (w *agentCheckpointWriter) flush(ctx context.Context) (string, error) {
+	return w.flushFor(ctx, false)
+}
+
+func (w *agentCheckpointWriter) flushFor(ctx context.Context, rotation bool) (string, error) {
 	reply := make(chan checkpointResult, 1)
 	select {
-	case w.requests <- reply:
+	case w.requests <- checkpointRequest{reply: reply, rotation: rotation}:
 	case <-ctx.Done():
 		return "", ctx.Err()
 	case <-w.closing:

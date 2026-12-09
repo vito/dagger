@@ -33,6 +33,9 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			}
 			return core.StartAgentCheckpoint(ctx, q)
 		}).DoNotCache("starts private local checkpointing").Reevaluate(),
+		dagql.Func("__agentRotationFlush", func(ctx context.Context, q *core.Query, _ struct{}) (string, error) {
+			return core.FlushRotationCheckpoint(ctx, q)
+		}).DoNotCache("commits a rotation-safe local checkpoint").Reevaluate(),
 		dagql.Func("__agentCheckpointFlush", func(ctx context.Context, q *core.Query, _ struct{}) (string, error) {
 			return core.FlushAgentCheckpoint(ctx, q)
 		}).DoNotCache("commits a verified local checkpoint").Reevaluate(),

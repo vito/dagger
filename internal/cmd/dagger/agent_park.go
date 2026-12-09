@@ -73,6 +73,7 @@ type agentParker struct {
 	checkpoints bool // when enabled, parking requires a durable cut
 	rotateTurns int  // private, checkpoint-only experiment; zero is off
 	turns       int  // successful user turns on this connection, capped at rotateTurns
+	shellUsed   bool // interactive shell jobs have no authoritative idle boundary
 
 	// connMu serializes parking, rejoining, and work entering the engine.
 	connMu sync.Mutex
@@ -269,7 +270,7 @@ func (p *agentParker) leave() {
 	defer p.mu.Unlock()
 	p.active--
 	if p.active == 0 && p.parked == "" {
-		if p.rotateTurns > 0 && p.turns >= p.rotateTurns {
+		if !p.shellUsed && p.rotateTurns > 0 && p.turns >= p.rotateTurns {
 			p.scheduleLocked(0, true)
 		} else {
 			p.armLocked(p.idle)
@@ -331,7 +332,7 @@ func (p *agentParker) tryPark(generation uint64, rotation bool) {
 		// rejected cut must keep the old runtime alive, not fall back to an
 		// earlier checkpoint or a reconstructed recipe.
 		p.mu.Unlock()
-		_, err := flushAgentCheckpoint(withEngineHeld(p.ctx), sess.Dagger())
+		_, err := flushAgentCheckpointFor(withEngineHeld(p.ctx), sess.Dagger(), rotation)
 		p.mu.Lock()
 		if err != nil {
 			p.armLocked(agentParkRecheck)
@@ -346,6 +347,9 @@ func (p *agentParker) tryPark(generation uint64, rotation bool) {
 	}
 	// Mark it parked before closing it: closing ends the session for good,
 	// even when it reports an error, so the next input must rejoin.
+	if reads := p.engine.reads; reads != nil {
+		reads.rotationParked.Store(rotation)
+	}
 	p.parked = sess.SessionID
 	p.turns = 0
 	p.mu.Unlock()
@@ -581,6 +585,9 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 	}
 	p.mu.Lock()
 	p.parked = ""
+	if reads := p.engine.reads; reads != nil {
+		reads.rotationParked.Store(false)
+	}
 	p.mu.Unlock()
 	// The restored agents have records of the new session; one the rejoin
 	// skipped is as stopped as its record says.

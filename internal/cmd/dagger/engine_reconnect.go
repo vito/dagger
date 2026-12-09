@@ -466,6 +466,9 @@ type commandReads struct {
 	// waking is set while a request made with no session connected is
 	// connecting one (wake).
 	waking atomic.Bool
+	// Turn-rotated sessions leave passive display requests pending until the
+	// next input/work reconnects. Ordinary idle sessions keep demand wakeups.
+	rotationParked atomic.Bool
 	// demandWait bounds how long a session connected for requests is held
 	// open for them to be read.
 	demandWait time.Duration
@@ -548,7 +551,7 @@ func (r *commandReads) detach(es *engineSession) {
 // wake connects a session for the display text requested while none is,
 // and holds it open until that is read. It never blocks.
 func (r *commandReads) wake() {
-	if !r.waking.CompareAndSwap(false, true) {
+	if r.rotationParked.Load() || !r.waking.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {

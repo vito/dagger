@@ -70,12 +70,20 @@ func (h *shellCallHandler) CheckpointExitGuard() func(context.Context) error {
 }
 
 func flushAgentCheckpoint(ctx context.Context, dag *dagger.Client) (string, error) {
+	return flushAgentCheckpointFor(ctx, dag, false)
+}
+
+func flushAgentCheckpointFor(ctx context.Context, dag *dagger.Client, rotation bool) (string, error) {
 	// An intentional exit may cancel the prompt before teardown. Give the
 	// final cut a chance to finish while there is still a session to capture.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	var res struct{ Revision string }
-	err := dag.Do(ctx, &dagger.Request{Query: `{revision:__agentCheckpointFlush}`}, &dagger.Response{Data: &res})
+	query := `{revision:__agentCheckpointFlush}`
+	if rotation {
+		query = `{revision:__agentRotationFlush}`
+	}
+	err := dag.Do(ctx, &dagger.Request{Query: query}, &dagger.Response{Data: &res})
 	if err == nil && res.Revision == "" {
 		err = errors.New("no checkpoint was published")
 	}

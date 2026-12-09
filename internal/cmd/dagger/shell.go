@@ -970,6 +970,13 @@ func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptI
 	// than as markdown.
 	shellLine := line
 	contentType := mode.ContentType()
+	if mode == modeShell && h.parker != nil && h.parker.rotateTurns > 0 {
+		// A shell script can start an untracked asynchronous job (also via
+		// eval or a sourced script). Don't guess when it has finished.
+		h.parker.mu.Lock()
+		h.parker.shellUsed = true
+		h.parker.mu.Unlock()
+	}
 
 	// Handle based on the mode captured when the command was submitted.
 	if mode == modePrompt {

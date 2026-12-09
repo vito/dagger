@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/agentcheckpoint"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
@@ -29,6 +30,28 @@ func TestCheckpointFenceAfterLostHead(t *testing.T) {
 			require.EqualValues(t, 1, attempts.Load())
 		})
 	}
+}
+
+func TestRotationRejectsNestedLLM(t *testing.T) {
+	ctx := context.WithValue(t.Context(), rotationCutKey{}, true)
+	w := &BatteryWriter{visiting: map[uint64]bool{42: true}}
+	_, err := w.edge(ctx, dagql.ObjectResult[*LLM]{})
+	require.ErrorContains(t, err, "bound conversation route")
+}
+
+func TestRotationCutIsPerRequest(t *testing.T) {
+	var cuts []bool
+	w := newAgentCheckpointWriter(t.Context(), "test", "", func(ctx context.Context, _ digest.Digest) (string, error) {
+		strict, _ := ctx.Value(rotationCutKey{}).(bool)
+		cuts = append(cuts, strict)
+		return "cut", nil
+	}, func() {})
+	defer w.stop(context.Background())
+	_, err := w.flushFor(t.Context(), true)
+	require.NoError(t, err)
+	_, err = w.flush(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []bool{true, false}, cuts)
 }
 
 func TestCheckpointTeardownDeadline(t *testing.T) {

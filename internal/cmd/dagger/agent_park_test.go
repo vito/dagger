@@ -45,6 +45,13 @@ func TestAgentRotateTurns(t *testing.T) {
 	p.stop()
 }
 
+func TestRotationDefersPassiveLogWake(t *testing.T) {
+	r := &commandReads{}
+	r.rotationParked.Store(true)
+	r.wake() // no engine, no goroutine and no attempt to reconnect
+	require.False(t, r.waking.Load())
+}
+
 func TestRotationKeepsAcceptedFollowupAlive(t *testing.T) {
 	s, agents := testSession(t, "chief")
 	a := agents[0]

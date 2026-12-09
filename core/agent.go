@@ -1278,6 +1278,7 @@ type AgentRuntime struct {
 	// The registry retains executable dependencies even for dormant snapshots.
 	// Session teardown stops loops before releasing these tombstone leases.
 	clientScopeLease *engine.ClientLifecycleLease
+	loopClientID     string // route authority used by the live loop; guarded by mu
 
 	key  string
 	name string
@@ -2031,6 +2032,8 @@ func (rt *AgentRuntime) start(ctx context.Context) error {
 		rt.mu.Unlock()
 		return fmt.Errorf("acquire agent client scope: %w", err)
 	}
+	scope, _ := engine.ClientScopeFromContext(base)
+	rt.loopClientID = scope.ClientID()
 	loopCtx, cancel := context.WithCancelCause(base)
 	rt.cancel = cancel
 	rt.transitionLocked(func() {
@@ -2636,6 +2639,8 @@ func (rt *AgentRuntime) Resume(ctx context.Context) error {
 			rt.mu.Unlock()
 			return fmt.Errorf("acquire resumed agent client scope: %w", err)
 		}
+		scope, _ := engine.ClientScopeFromContext(base)
+		rt.loopClientID = scope.ClientID()
 		loopCtx, cancel := context.WithCancelCause(base)
 		rt.transitionLocked(func() {
 			rt.resetForRelaunchLocked()

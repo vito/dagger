@@ -108,6 +108,10 @@ func freezeBatteryCut(graph batteryRoster, tips []batteryTip, put func(string, d
 }
 
 func (ars *AgentRuntimes) batteryCut() (batteryRoster, []batteryTip, error) {
+	return ars.batteryCutFor("")
+}
+
+func (ars *AgentRuntimes) batteryCutFor(rotationClient string) (batteryRoster, []batteryTip, error) {
 	var graph batteryRoster
 	ars.mu.Lock()
 	defer ars.mu.Unlock()
@@ -131,6 +135,9 @@ func (ars *AgentRuntimes) batteryCut() (batteryRoster, []batteryTip, error) {
 	var tips []batteryTip
 	for _, k := range keys {
 		rt := ars.entries[k]
+		if rotationClient != "" && (rt.controlOrigin != rotationClient || (rt.started && rt.loopClientID != rotationClient) || rt.stateLocked() != AgentStateIdle || len(rt.mailbox) != 0 || rt.syncedWorkspace.Self() == nil) {
+			return graph, nil, fmt.Errorf("agent %q is not idle with a verified main-client route and save boundary", rt.name)
+		}
 		a, err := rt.batteryAgentLocked()
 		if err != nil {
 			return graph, nil, fmt.Errorf("agent %q: %w", rt.name, err)
