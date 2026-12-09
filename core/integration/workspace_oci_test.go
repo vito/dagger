@@ -210,6 +210,7 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 	require.Len(t, third.Layers, 3)
 	require.Equal(t, nextManifest.Layers, third.Layers[:2])
 	require.Equal(t, third.Layers[2].Size+third.Config.Size, thirdUpload)
+	require.Less(t, thirdUpload, int64(4<<10), "a one-line edit on this scratch image should upload less than 4 KiB of blobs")
 	require.ElementsMatch(t, []string{"continued.txt"}, layerEntries(thirdImage, third.Layers[2]))
 	continued, err := q.Container().From(thirdRef).File("/continued.txt").Contents(ctx)
 	require.NoError(t, err)
