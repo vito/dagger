@@ -52,7 +52,7 @@ func (AgentRestoreSuite) TestBatteryWorkspaceOCI(ctx context.Context, t *testctx
 	require.Contains(t, status, "!! probe.test")
 	require.Contains(t, status, "?? heap.pprof.gz")
 	var want []string
-	for _, name := range []string{"base.bin", "probe.test", "heap.pprof.gz"} {
+	for _, name := range []string{"probe.test", "heap.pprof.gz"} {
 		b, err := os.ReadFile(filepath.Join(checkout, name))
 		require.NoError(t, err)
 		if name == "heap.pprof.gz" {
@@ -69,13 +69,20 @@ func (AgentRestoreSuite) TestBatteryWorkspaceOCI(ctx context.Context, t *testctx
 	outer := connect(ctx, t)
 	q := core.NewQuery(outer)
 	vol := q.CacheVolume("battery-workspace-oci-" + rand.Text())
-	engine := func() *core.Container {
+	engine := func(vol *core.CacheVolume) *core.Container {
 		return devEngineContainer(outer).WithMountedCache("/battery", vol).WithEnvVariable("_DAGGER_BATTERY_DIR", "/battery")
 	}
-	producer, tunnel, ep := startArchiveEngine(ctx, t, outer, engine())
+	producer, tunnel, ep := startArchiveEngine(ctx, t, outer, engine(vol))
 	c := batteryConnect(ctx, t, ep, nil)
 	src := core.NewQuery(c)
 	base := src.Directory().WithDirectory(".git", src.Host().Directory(filepath.Join(checkout, ".git"))).AsGit().Head().AsWorkspace()
+	// Git tracks the executable bit, not the host's permission mask. Compare
+	// against the actual materialized Workspace, not the pre-import checkout.
+	st, err := base.Directory("/").File("base.bin").Stat(ctx)
+	require.NoError(t, err)
+	perm, err := st.Permissions(ctx)
+	require.NoError(t, err)
+	want = append(want, fmt.Sprintf("base.bin sha256=%x mode=%04o", sha256.Sum256(large), perm))
 	seed := src.LLM().WithModel(emptyReplayModel)
 	a, err := seed.WithWorkspace(base).Spawn(ctx, core.LLMSpawnOpts{Handle: "probe", Name: "probe"})
 	require.NoError(t, err)
@@ -110,14 +117,15 @@ func (AgentRestoreSuite) TestBatteryWorkspaceOCI(ctx context.Context, t *testctx
 	require.NoError(t, err)
 	expectedFiles, err := json.Marshal(want)
 	require.NoError(t, err)
-	out, err := q.Container().From(wolfiImage).WithFile("/probe", q.Host().File(exe)).WithMountedCache("/battery", vol).
+	dest := q.CacheVolume("battery-workspace-target-" + rand.Text())
+	out, err := q.Container().From(wolfiImage).WithFile("/probe", q.Host().File(exe)).WithMountedCache("/battery", vol).WithMountedCache("/dest", dest).
 		WithEnvVariable("BATTERY_OCI_FILES", string(expectedFiles)).
 		WithEnvVariable("BATTERY_OCI_CLEAN", clean).WithEnvVariable("BATTERY_OCI_SMALL", small).WithEnvVariable("BATTERY_OCI_DIRTY", dirty).
 		WithExec([]string{"/probe", "-test.v", "-test.run=^TestBatteryWorkspaceOCIWire$"}).Stdout(ctx)
 	require.NoError(t, err)
 	t.Log(out)
 
-	_, _, ep = startArchiveEngine(ctx, t, outer, engine().WithEntrypoint([]string{"sh", "-ec", batteryOffline, "offline"}, core.ContainerWithEntrypointOpts{KeepDefaultArgs: true}))
+	_, _, ep = startArchiveEngine(ctx, t, outer, engine(dest).WithEntrypoint([]string{"sh", "-ec", batteryOffline, "offline"}, core.ContainerWithEntrypointOpts{KeepDefaultArgs: true}))
 	target := batteryConnect(ctx, t, ep, nil)
 	for _, name := range []string{"missing-manifest", "missing-config", "missing-base", "missing-delta"} {
 		err = target.Do(ctx, &dagger.Request{Query: `query($name:String!){__batteryLoad(name:$name)}`, Variables: map[string]any{"name": name}}, &dagger.Response{})
@@ -166,9 +174,10 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 		t.Skip("battery volume sidecar only")
 	}
 	ctx := t.Context()
-	store, err := enginecore.OpenBatteryStore(syncDir)
+	const destDir = "/dest/checkpoints"
+	store, err := enginecore.OpenBatteryStore(destDir)
 	require.NoError(t, err)
-	opaque, err := agentcheckpoint.Open(syncDir)
+	opaque, err := agentcheckpoint.Open(destDir)
 	require.NoError(t, err)
 	var expectedFiles []string
 	require.NoError(t, json.Unmarshal([]byte(os.Getenv("BATTERY_OCI_FILES")), &expectedFiles))
@@ -176,6 +185,7 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 		oci.MediaTypeImageLayer: compression.None, oci.MediaTypeImageLayerGzip: compression.Gzip, oci.MediaTypeImageLayerZstd: compression.Zstd,
 	}
 	seen := map[digest.Digest]bool{}
+	copied := map[digest.Digest]bool{}
 	var previous digest.Digest
 	var base oci.Descriptor
 	var binaryLayer digest.Digest
@@ -188,7 +198,6 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 		var rev syncRevision
 		require.NoError(t, json.Unmarshal(body, &rev))
 		require.Equal(t, previous, rev.Previous)
-		previous = id
 		read := func(d digest.Digest) []byte {
 			t.Helper()
 			require.Contains(t, rev.Required, d)
@@ -198,6 +207,23 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 			require.Equal(t, d, digest.FromBytes(b))
 			return b
 		}
+		// Only the revision-scoped closure is copied to the destination volume,
+		// not engine state or other files from the producer's battery directory.
+		var transferred int64
+		for _, d := range rev.Required {
+			if !copied[d] {
+				b := read(d)
+				got, err := store.PutBlob(ctx, bytes.NewReader(b))
+				require.NoError(t, err)
+				require.Equal(t, d, got)
+				transferred += int64(len(b))
+				copied[d] = true
+			}
+		}
+		got, err := store.Commit(ctx, "workspace-oci", previous, rev.Manifest, rev.Required)
+		require.NoError(t, err)
+		require.Equal(t, id, got)
+		previous = id
 		var root struct{ Graph digest.Digest }
 		require.NoError(t, json.Unmarshal(rev.Manifest, &root))
 		var graph dagql.ValueBundle
@@ -300,7 +326,7 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 			}
 			require.ElementsMatch(t, want, changes)
 		}
-		t.Logf("%s manifest=%s layers=%d previously unseen OCI blob bytes=%d", phase, img.Digest, len(manifest.Layers), newOCIBytes)
+		t.Logf("%s manifest=%s layers=%d CAS body bytes copied=%d (OCI bytes=%d)", phase, img.Digest, len(manifest.Layers), transferred, newOCIBytes)
 		if phase == "SMALL" {
 			require.NotEmpty(t, binaryLayer)
 			t.Logf("one-line follow-up retained previous executable layer: %t", slices.ContainsFunc(manifest.Layers, func(d oci.Descriptor) bool { return d.Digest == binaryLayer }))
