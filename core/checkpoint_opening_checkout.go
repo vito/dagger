@@ -51,6 +51,8 @@ type checkpointOpeningCheckout struct {
 	match checkpointCheckoutMatch
 	// Settings selected from the verified installation's constructor schema.
 	slots map[string]string
+	// Lookup key of the live workspace, which may track a different fetch remote.
+	ownerScope *checkpointCredentialScope
 }
 
 func (m checkpointCheckoutMatch) validate() error {
@@ -182,6 +184,10 @@ func (o *checkpointOpeningCheckout) snapshot(ctx context.Context, srv *dagql.Ser
 			return v, err
 		}
 		o.value, o.match = v, match
+		o.ownerScope = checkpointOwnerScope(live.Self())
+		if o.ownerScope != nil && v.Self().SelectedEnv() != "" {
+			o.ownerScope.Env = digest.FromString(v.Self().SelectedEnv())
+		}
 	}
 	return o.value, nil
 }

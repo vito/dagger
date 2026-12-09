@@ -371,7 +371,7 @@ func (r *CheckpointSnapshotReader) moduleObject(ctx context.Context, payload *ch
 				return nil, fmt.Errorf("invalid legacy credential slot")
 			}
 			binding.legacy, binding.addr = true, addr
-			binding.slot.Scope = checkpointOwnerScope(r.opening.value.Self())
+			binding.slot.Scope = r.opening.ownerScope
 			if binding.slot.Scope == nil {
 				return nil, fmt.Errorf("missing legacy credential workspace")
 			}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,7 +35,7 @@ func TestConfiguredConstructorSecret(t *testing.T) {
 	f := newModuleOwnershipTest(t)
 	owner := &credentialOwnerServer{argTypeServerBase: f.root.Server, ws: &Workspace{userConfigKey: "example.org/project"}}
 	f.root.Server = owner
-	for _, class := range []dagql.ObjectType{dagql.NewClass[*Directory](f.dag), dagql.NewClass[*Secret](f.dag), dagql.NewClass[*Address](f.dag)} {
+	for _, class := range []dagql.ObjectType{dagql.NewClass[*Workspace](f.dag), dagql.NewClass[*Directory](f.dag), dagql.NewClass[*Secret](f.dag), dagql.NewClass[*Address](f.dag)} {
 		f.dag.InstallObject(class)
 	}
 	dagql.Fields[*Query]{dagql.Func("address", func(_ context.Context, _ *Query, a struct{ Value string }) (*Address, error) {
@@ -97,7 +98,9 @@ func TestConfiguredConstructorSecret(t *testing.T) {
 		stamps := map[string]digest.Digest{}
 		for _, a := range req.ImplicitInputs {
 			if slot, ok := strings.CutPrefix(a.Name, configuredSecretInput); ok {
-				stamps[slot] = digest.Digest(a.Value.StringValue)
+				var stamp constructorCredentialStamp
+				require.NoError(t, json.Unmarshal([]byte(a.Value.StringValue), &stamp))
+				stamps[slot] = digest.Digest(stamp.Proof)
 			}
 		}
 		return req.Args, stamps
@@ -111,6 +114,11 @@ func TestConfiguredConstructorSecret(t *testing.T) {
 	_, repeat := call(ctx, map[string]dagql.Input{}, nil)
 	require.Equal(t, proof, repeat)
 	require.EqualValues(t, 2, sourceReads.Load())
+	// Changing the bound value workspace changes the stamped scope without
+	// moving the CLI or touching the owner's provider again.
+	bound := newTypeDefDetachedResult(t, f.dag, "different-workspace", &Workspace{userConfigKey: "example.org/other", selectedEnv: "work"})
+	_, otherProof := call(WorkspaceToContext(ctx, bound), map[string]dagql.Input{}, nil)
+	require.NotEqual(t, proof["token"], otherProof["token"])
 	_, stamp := call(ctx, args, provided)
 	require.Empty(t, stamp)
 	require.EqualValues(t, 2, sourceReads.Load())

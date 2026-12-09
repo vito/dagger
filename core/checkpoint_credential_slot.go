@@ -35,7 +35,10 @@ type checkpointCredentialScope struct {
 }
 
 func checkpointOwnerScope(ws *Workspace) *checkpointCredentialScope {
-	origin := WorkspaceOrigin(ws)
+	origin := ws.UserConfigKey()
+	if origin == "" {
+		origin = WorkspaceOrigin(ws)
+	}
 	if origin == "" {
 		return nil
 	}
@@ -273,19 +276,11 @@ func sourceCheckpointSlot(ctx context.Context, obj dagql.AnyObjectResult) (*chec
 		return nil, nil
 	}
 	fn := &ModuleFunction{mod: m.Module, objDef: main, metadata: ctor}
-	q, err := CurrentQuery(ctx)
-	if err != nil {
+	var stamp constructorCredentialStamp
+	if json.Unmarshal([]byte(proof), &stamp) != nil || stamp.Proof == "" || !stamp.Scope.valid() || stamp.Paths.Validate() != nil || stamp.Proof != fn.newUserDefault(arg.Self(), addr).constructorSecretSlot(ctx, stamp) {
 		return nil, nil
 	}
-	ws, err := q.Server.CurrentWorkspace(ctx)
-	if err != nil || ws == nil || proof != fn.newUserDefault(arg.Self(), addr).constructorSecretSlot(ctx, ws) {
-		return nil, nil
-	}
-	scope := checkpointOwnerScope(ws)
-	ownerAddr, err := scope.overlayAddress(ws.UserConfigOverlay())
-	if err != nil || ownerAddr != addr {
-		return nil, nil
-	}
+	scope := stamp.Scope
 	var row uint64
 	for _, a := range f.Args {
 		if a.Name == setting && a.Value != nil && a.Value.Kind == dagql.ResultCallLiteralKindResultRef && a.Value.ResultRef != nil {
@@ -479,7 +474,7 @@ func (s *restoredCheckpointSlot) resolve(ctx context.Context, fn *ModuleFunction
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.secret.Self() != nil || s.missing {
-		if md.SessionID != s.session || md.ClientID != s.owner || agent.Self().Handle != s.agent {
+		if md.SessionID != s.session || md.ClientID != s.owner || !s.missing && agent.Self().Handle != s.agent {
 			return out, errors.New("restored credential belongs to another caller")
 		}
 		return s.secret, nil

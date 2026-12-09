@@ -84,13 +84,51 @@ func (ud *UserDefault) configuredSecretProof(ctx context.Context, srv *dagql.Ser
 	if err != nil || sealed.InertAttachables {
 		return ""
 	}
-	return ud.constructorSecretSlot(ctx, nil)
+	bound, _ := WorkspaceFromContext(ctx)
+	ws := bound.Self()
+	if ws == nil {
+		q, err := CurrentQuery(ctx)
+		if err != nil {
+			return ""
+		}
+		ws, err = q.Server.CurrentWorkspace(ctx)
+		if err != nil {
+			return ""
+		}
+	}
+	origin := checkpointOwnerScope(ws)
+	if origin == nil {
+		return ""
+	}
+	if checkpointContributorLayout(ud.Function.mod.Self()) {
+		// A repository-supplied locator would itself be in the saved tree.
+		addr, err := origin.overlayAddress(ws.UserConfigOverlay())
+		if err != nil || addr != ud.UserInput {
+			return ""
+		}
+	}
+	paths, _ := json.Marshal([]string{ws.ConfigFile, ws.Cwd})
+	stamp := constructorCredentialStamp{Scope: origin, Paths: digest.FromBytes(paths)}
+	stamp.Proof = ud.constructorSecretSlot(ctx, stamp)
+	if stamp.Proof == "" {
+		return ""
+	}
+	b, _ := json.Marshal(stamp)
+	return string(b)
+}
+
+// Engine-only implicit input. All comparisons are made without decoding a
+// call recipe or consulting the workspace the checkpointing CLI is now in.
+type constructorCredentialStamp struct {
+	Scope *checkpointCredentialScope `json:"scope"`
+	Paths digest.Digest              `json:"paths"`
+	Proof string                     `json:"proof"`
 }
 
 // The address must be the single direct workspace setting, not an artifact
 // recipe, .env expansion, fallback or cacheKey alias. No locator, locator
 // hash, token, resource handle or approval contributes to the stamp.
-func (ud *UserDefault) constructorSecretSlot(ctx context.Context, ws *Workspace) string {
+func (ud *UserDefault) constructorSecretSlot(ctx context.Context, stamp constructorCredentialStamp) string {
 	m := ud.Function.mod.Self()
 	src := m.GetSource()
 	if src == nil || src.Kind != ModuleSourceKindGit || src.Git == nil || !IsFullGitSHA(src.Git.Commit) || src.SDK == nil || src.SDK.Source != "dang" || src.SDK.Debug || src.Entrypoint != nil || !m.Definition.Valid || !m.ContextSource.Valid || m.ContextSource.Value.Self() != src {
@@ -118,21 +156,6 @@ func (ud *UserDefault) constructorSecretSlot(ctx context.Context, ws *Workspace)
 	if matches != 1 || path == "" || strings.Contains(ud.UserInput, "?") || (scheme != "env" && scheme != "file" && scheme != "cmd") {
 		return ""
 	}
-	// Bind to the constructor's original workspace context, independently of
-	// any workspace selected by the agent or a subsequent CLI session.
-	if ws == nil {
-		q, err := CurrentQuery(ctx)
-		if err != nil {
-			return ""
-		}
-		ws, err = q.Server.CurrentWorkspace(ctx)
-		if err != nil {
-			return ""
-		}
-	}
-	if WorkspaceOrigin(ws) == "" {
-		return ""
-	}
 	// Observe only attached identities; never force another filesystem read.
 	implementation, err := src.ContextDirectory.ContentPreferredDigest(ctx)
 	if err != nil {
@@ -143,6 +166,6 @@ func (ud *UserDefault) constructorSecretSlot(ctx context.Context, ws *Workspace)
 		return ""
 	}
 	g := src.Git
-	data, _ := json.Marshal([]any{"constructor-secret/v2", WorkspaceOrigin(ws), ws.ConfigFile, ws.Cwd, ws.SelectedEnv(), m.Name(), arg.Name, src.ModuleOriginalName, src.SourceRootSubpath, src.SourceSubpath, src.EngineVersion, src.DangVersion, g.CloneRef, g.Symbolic, g.Commit, g.Ref, g.Version, g.Selector, implementation, definition})
+	data, _ := json.Marshal([]any{"constructor-secret/v3", stamp.Scope, stamp.Paths, m.Name(), arg.Name, src.ModuleOriginalName, src.SourceRootSubpath, src.SourceSubpath, src.EngineVersion, src.DangVersion, g.CloneRef, g.Symbolic, g.Commit, g.Ref, g.Version, g.Selector, implementation, definition})
 	return digest.FromBytes(data).String()
 }
