@@ -116,22 +116,9 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 		return MountRef(ctx, ref, func(root string, _ *mount.Mount) error {
 			// Refuse indirection in the selection itself: following a File
 			// or Directory link could copy an unselected sibling subtree.
-			p := root
-			for _, component := range strings.Split(selected, "/") {
-				if component == "" || component == "." {
-					continue
-				}
-				if component == ".." {
-					return errors.New("battery: nonportable selected path")
-				}
-				p = filepath.Join(p, component)
-				info, err := os.Lstat(p)
-				if err != nil {
-					return err
-				}
-				if info.Mode()&os.ModeSymlink != 0 {
-					return errors.New("battery: symlink in selected path")
-				}
+			p, err := batterySelectedPath(root, selected)
+			if err != nil {
+				return err
 			}
 			info, err := os.Lstat(p)
 			if err != nil {
@@ -205,6 +192,29 @@ func (w *BatteryWriter) freezeSnapshot(ctx context.Context, snap bkcache.Immutab
 	}
 	w.required[spec.Bundle] = true
 	return freezePayload(ctx, w, &spec)
+}
+
+// The selector addresses a snapshot, not the host or a sibling reached
+// through a link. Never resolve it with a symlink-following join.
+func batterySelectedPath(root, selected string) (string, error) {
+	p := root
+	for _, component := range strings.Split(selected, "/") {
+		if component == "" || component == "." {
+			continue
+		}
+		if component == ".." {
+			return "", errors.New("battery: nonportable selected path")
+		}
+		p = filepath.Join(p, component)
+		info, err := os.Lstat(p)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("battery: symlink in selected path")
+		}
+	}
+	return p, nil
 }
 
 // Root metadata is not in the diff tar. Require the same canonical root at
