@@ -68,7 +68,10 @@ func RestoreAgentCheckpoint(ctx context.Context, q *Query, tid string) (string, 
 	if err != nil || store == nil {
 		return "", err
 	}
-	return loadBattery(WithBatteryModel(ctx, "", ""), q, store, name, true)
+	if _, bound := ctx.Value(batteryModelKey{}).(batteryModel); !bound {
+		ctx = WithBatteryModel(ctx, "", "")
+	}
+	return loadBattery(ctx, q, store, name, true)
 }
 
 func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
@@ -163,6 +166,7 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 	go func() {
 		defer close(w.done)
 		defer release()
+		var fenced error
 		for ctx.Err() == nil {
 			var reply chan checkpointResult
 			select {
@@ -176,6 +180,12 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 				case <-w.wake:
 				default:
 				}
+			}
+			if fenced != nil {
+				if reply != nil {
+					reply <- checkpointResult{err: fenced}
+				}
+				continue
 			}
 			var result checkpointResult
 			for {
@@ -194,6 +204,11 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 			if result.err == nil {
 				prev = digest.Digest(result.revision)
 			} else {
+				if errors.Is(result.err, agentcheckpoint.ErrConflict) || errors.Is(result.err, agentcheckpoint.ErrIndeterminate) {
+					// We no longer know the head. Don't keep generating orphaned
+					// inputs for writes that cannot safely advance it.
+					fenced = result.err
+				}
 				slog.Debug("automatic agent checkpoint not committed", "name", name, "error", result.err)
 			}
 			if reply != nil {
@@ -225,7 +240,14 @@ func (w *agentCheckpointWriter) flush(ctx context.Context) (string, error) {
 	}
 }
 
-func (w *agentCheckpointWriter) stop() {
+func (w *agentCheckpointWriter) stop(ctx context.Context) error {
 	w.cancel()
-	<-w.done
+	select {
+	case <-w.done:
+		return nil
+	case <-ctx.Done():
+		// The save may be stuck in filesystem IO. The worker still owns
+		// its lease until it exits, but cannot block unrelated teardown.
+		return ctx.Err()
+	}
 }

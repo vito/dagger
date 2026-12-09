@@ -486,6 +486,7 @@ func restoreBatteryAgents(ctx context.Context, r *batteryRoster, base checkpoint
 	}
 	ars.entries, ars.incarnation, ars.restoredCheckpoint = entries, ns.Incarnation, base
 	published = true
+	ars.notifyCheckpoint()
 	return nil
 }
 
