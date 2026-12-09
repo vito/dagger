@@ -266,7 +266,41 @@ func (s *Store) Commit(ctx context.Context, name string, expectedPrevious digest
 	return s.commit(ctx, name, expectedPrevious, manifest, required, os.Rename)
 }
 
+// ImportRevision installs an already-issued receipt under an absent local
+// head. expectedID is the independently selected receipt, not a digest learned
+// from body. Stage its required blobs first. Previous describes the source's
+// history; it is not an input to decoding this revision, and is not rewritten
+// to the local head. Import never replaces an existing head.
+func (s *Store) ImportRevision(ctx context.Context, name string, expectedID digest.Digest, body []byte) (digest.Digest, error) {
+	if s.verify == nil {
+		return "", errors.New("import requires a manifest verifier")
+	}
+	if !validDigest(expectedID) || digest.FromBytes(body) != expectedID {
+		return "", fmt.Errorf("%w: imported revision digest mismatch", ErrCorrupt)
+	}
+	r, err := decodeRevision(name, body)
+	if err != nil {
+		return "", err
+	}
+	// Accept only the canonical envelope our Commit emits. In particular,
+	// don't silently normalize a different envelope into a different receipt.
+	canonical, err := json.Marshal(r)
+	if err != nil || !bytes.Equal(body, canonical) || !slices.IsSorted(r.Required) || len(slices.Compact(slices.Clone(r.Required))) != len(r.Required) {
+		return "", fmt.Errorf("%w: noncanonical import", ErrCorrupt)
+	}
+	return s.publish(ctx, "", *r, os.Rename)
+}
+
 func (s *Store) commit(ctx context.Context, name string, expected digest.Digest, manifest []byte, required []digest.Digest, rename func(string, string) error) (digest.Digest, error) {
+	required = slices.Clone(required)
+	slices.Sort(required)
+	return s.publish(ctx, expected, revision{1, name, expected, slices.Compact(required), manifest}, rename)
+}
+
+// expected is the required local head; r.Previous is part of the immutable
+// source receipt. They differ only when bootstrapping from an imported cut.
+func (s *Store) publish(ctx context.Context, expected digest.Digest, r revision, rename func(string, string) error) (digest.Digest, error) {
+	name := r.Name
 	if !validName.MatchString(name) {
 		return "", errors.New("invalid checkpoint name")
 	}
@@ -289,17 +323,14 @@ func (s *Store) commit(ctx context.Context, name string, expected digest.Digest,
 	if prev != expected {
 		return "", ErrConflict
 	}
-	required = slices.Clone(required)
-	slices.Sort(required)
-	required = slices.Compact(required)
-	if _, err := s.verifyRequired(ctx, manifest, required); err != nil {
+	if _, err := s.verifyRequired(ctx, r.Manifest, r.Required); err != nil {
 		return "", err
 	}
 	// PutBlob may have linked a verified blob and not yet synced its directory.
 	if err := syncDir(filepath.Join(s.base, "blobs")); err != nil {
 		return "", err
 	}
-	body, err := json.Marshal(revision{1, name, prev, required, manifest})
+	body, err := json.Marshal(r)
 	if err != nil {
 		return "", err
 	}
@@ -382,16 +413,24 @@ func (s *Store) loadRevision(ctx context.Context, name string) (digest.Digest, *
 	if digest.FromBytes(body) != d {
 		return "", nil, fmt.Errorf("%w: revision digest mismatch", ErrCorrupt)
 	}
+	rev, err := decodeRevision(name, body)
+	if err != nil {
+		return "", nil, err
+	}
+	return d, rev, nil
+}
+
+func decodeRevision(name string, body []byte) (*revision, error) {
 	var rev revision
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&rev); err != nil {
-		return "", nil, fmt.Errorf("%w: invalid revision", ErrCorrupt)
+		return nil, fmt.Errorf("%w: invalid revision", ErrCorrupt)
 	}
 	if err := dec.Decode(new(any)); err != io.EOF || rev.Version != 1 || rev.Name != name || (rev.Previous != "" && !validDigest(rev.Previous)) {
-		return "", nil, fmt.Errorf("%w: invalid revision metadata", ErrCorrupt)
+		return nil, fmt.Errorf("%w: invalid revision metadata", ErrCorrupt)
 	}
-	return d, &rev, nil
+	return &rev, nil
 }
 
 func loadError(err error) error {

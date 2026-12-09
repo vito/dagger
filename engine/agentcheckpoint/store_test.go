@@ -83,6 +83,48 @@ func TestRoundTrip(t *testing.T) {
 	}))
 }
 
+func TestImportRevisionWithoutHistory(t *testing.T) {
+	ctx := t.Context()
+	source := newStore(t)
+	parent := commit(t, source, "", "old", putBlob(t, source, "old only"))
+	blob := putBlob(t, source, "current data")
+	id := commit(t, source, parent, string(blob), blob)
+	body, err := os.ReadFile(filepath.Join(source.base, "revisions", id.Encoded()))
+	require.NoError(t, err)
+
+	dest := newStore(t)
+	_, err = dest.ImportRevision(ctx, "label", id, body)
+	require.Error(t, err, "an opaque store cannot attest this receipt")
+	dest = dest.WithVerifier(func(ctx context.Context, manifest []byte, r BlobReader) error {
+		f, err := r.OpenBlob(ctx, digest.Digest(manifest))
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	})
+	_, err = dest.ImportRevision(ctx, "label", id, body)
+	require.Error(t, err, "missing input")
+	_, _, err = dest.Load(ctx, "label")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Equal(t, blob, putBlob(t, dest, "current data"))
+	_, err = dest.ImportRevision(ctx, "other", id, body)
+	require.ErrorIs(t, err, ErrCorrupt)
+	_, err = dest.ImportRevision(ctx, "label", parent, body)
+	require.ErrorIs(t, err, ErrCorrupt)
+	got, err := dest.ImportRevision(ctx, "label", id, body)
+	require.NoError(t, err)
+	require.Equal(t, id, got)
+	assertLoad(t, dest, id, string(blob))
+	_, err = os.Stat(filepath.Join(dest.base, "revisions", parent.Encoded()))
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, err = dest.ImportRevision(ctx, "label", id, body)
+	require.ErrorIs(t, err, ErrConflict)
+	// Ordinary CAS publication continues from the imported head, not its
+	// absent predecessor.
+	next := commit(t, dest, id, string(blob), blob)
+	require.NotEqual(t, id, next)
+}
+
 func TestAmbiguousRename(t *testing.T) {
 	for _, changed := range []bool{false, true} {
 		t.Run(fmt.Sprint(changed), func(t *testing.T) {
