@@ -104,7 +104,17 @@ func (p *checkpointDangObject) snapshotPeerHandles() []string {
 
 func (d *checkpointDangModule) snapshotEdges(visit snapshotEdgeVisitor) error {
 	if d != nil && d.Installed != "" {
-		return d.validateInstalled()
+		if err := d.validateInstalled(); err != nil {
+			return err
+		}
+		if d.Captured != nil {
+			for i := range d.Captured.Sources {
+				if err := visit(&d.Captured.Sources[i].Context, "Directory"); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
 	}
 	if d == nil || d.Manifest.Empty() || d.Program.Empty() {
 		return fmt.Errorf("missing pinned module files")

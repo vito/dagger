@@ -26,13 +26,15 @@ var checkpointDangPins = map[string]checkpointDangPin{
 }
 
 type checkpointDangModule struct {
-	// Installed binds a local automatic checkpoint to an exact module in the
-	// destination's trusted workspace. It never selects source code by ref.
-	Installed string       `json:"installed,omitempty"`
-	Name      string       `json:"name"`
-	Commit    string       `json:"commit"`
-	Manifest  snapshotEdge `json:"manifest"` // verified File values, not source recipes
-	Program   snapshotEdge `json:"program"`
+	// Installed identifies a private automatic checkpoint's tool. Captured
+	// selects its saved source closure; older descriptors instead require an
+	// exact installation in the opening workspace. Neither executes a ref.
+	Installed string                    `json:"installed,omitempty"`
+	Captured  *checkpointCapturedModule `json:"captured,omitempty"`
+	Name      string                    `json:"name"`
+	Commit    string                    `json:"commit"`
+	Manifest  snapshotEdge              `json:"manifest"` // verified File values, not source recipes
+	Program   snapshotEdge              `json:"program"`
 	// Labels used in permission checks and provenance, never evaluated as refs.
 	Clone    string              `json:"clone"`
 	Version  string              `json:"version"`
@@ -115,16 +117,7 @@ func (w *CheckpointSnapshotWriter) describeModule(ctx context.Context, mod dagql
 				return w.pinnedDangModule(ctx, mod)
 			}
 		}
-		d, err := w.installed.describe(ctx, mod)
-		if err != nil {
-			return nil, err
-		}
-		// An agent can install its own modules. Don't authorize a park if
-		// the reconnecting client's selection cannot reconstruct this one.
-		if _, err := w.installed.resolve(ctx, w.srv, w.opening, d); err != nil {
-			return nil, err
-		}
-		return d, nil
+		return w.captureInstalledModule(ctx, mod)
 	}
 	return w.pinnedDangModule(ctx, mod)
 }
@@ -201,6 +194,9 @@ func (data *checkpointDangModule) checkedPin() (checkpointDangPin, error) {
 }
 
 func (r *CheckpointSnapshotReader) pinnedDangModule(ctx context.Context, data *checkpointDangModule) (mod dagql.ObjectResult[*Module], err error) {
+	if data != nil && data.Captured != nil {
+		return r.capturedModule(ctx, data)
+	}
 	if data != nil && data.Installed != "" {
 		return r.installed.resolve(ctx, r.srv, r.opening, data)
 	}

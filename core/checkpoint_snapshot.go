@@ -43,7 +43,11 @@ type CheckpointSnapshotReader struct {
 // arguments or lookup of a source-engine recipe. A fresh frame prevents
 // conflating distinct restores (especially registry-scoped references).
 func checkpointAttach[T dagql.Typed](ctx context.Context, srv *dagql.Server, v T) (out dagql.ObjectResult[T], err error) {
-	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindSynthetic, SyntheticOp: "checkpointState", Type: dagql.NewResultCallType(v.Type()), Args: []*dagql.ResultCallArg{{Name: "instance", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: rand.Text()}}}}
+	return checkpointAttachAs(ctx, srv, v, "checkpointState")
+}
+
+func checkpointAttachAs[T dagql.Typed](ctx context.Context, srv *dagql.Server, v T, op string) (out dagql.ObjectResult[T], err error) {
+	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindSynthetic, SyntheticOp: op, Type: dagql.NewResultCallType(v.Type()), Args: []*dagql.ResultCallArg{{Name: "instance", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: rand.Text()}}}}
 	detached, err := dagql.NewObjectResultForCall(v, srv, frame)
 	if err != nil {
 		return out, err

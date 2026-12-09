@@ -67,6 +67,19 @@ func verifyCheckpointManifest(ctx context.Context, manifest []byte, blobs agentc
 	// operand types before opening any filesystem bundle in that closure.
 	states := make([]snapshotPayload, len(graph.Values)+1)
 	root := uint64(graph.Roots[0].Ordinal)
+	definitions := map[digest.Digest]bool{}
+	verifyModule := func(d *checkpointDangModule) error {
+		if err := d.validate(ctx); err != nil {
+			return err
+		}
+		if p := d.Captured; p != nil && !definitions[p.Definition] {
+			if _, err := readCheckpointBlob(ctx, blobs, p.Definition); err != nil {
+				return fmt.Errorf("checkpoint definition %q: %w", d.Name, err)
+			}
+			definitions[p.Definition] = true
+		}
+		return nil
+	}
 	for i, row := range graph.Values {
 		env := row.Record.Envelope
 		state, peers, err := snapshotStates[env.TypeName](env.ObjectJSON)
@@ -94,11 +107,11 @@ func verifyCheckpointManifest(ctx context.Context, manifest []byte, blobs agentc
 			if _, err := p.checkedField(); err != nil {
 				return err
 			}
-			if err := p.Module.validate(ctx); err != nil {
+			if err := verifyModule(p.Module); err != nil {
 				return err
 			}
 		case *checkpointDangObject:
-			if err := p.Module.validate(ctx); err != nil {
+			if err := verifyModule(p.Module); err != nil {
 				return err
 			}
 			if p.Module.Installed == "" && checkpointDangLayouts[p.Module.Name][p.Type] == nil {

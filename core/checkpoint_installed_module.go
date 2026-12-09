@@ -42,11 +42,14 @@ func (d *checkpointDangModule) validateInstalled() error {
 	if d == nil || !checkpointSegment.MatchString(d.Name) || digest.Digest(d.Installed).Validate() != nil || d.Commit != "" || d.Ref != "" || d.Clone != "" || d.Version != "" || d.Selector != 0 || !d.Manifest.Empty() || !d.Program.Empty() {
 		return errors.New("invalid installed checkpoint module descriptor")
 	}
+	if d.Captured != nil {
+		return d.Captured.validate()
+	}
 	return nil
 }
 
 func (d *checkpointDangModule) validate(ctx context.Context) error {
-	if d != nil && d.Installed != "" {
+	if d != nil && (d.Installed != "" || d.Captured != nil) {
 		if !acceptsInstalledModules(ctx) {
 			return errors.New("installed checkpoint module requires a local destination workspace")
 		}
@@ -97,7 +100,8 @@ func describeInstalledVariant(ctx context.Context, mod dagql.ObjectResult[*Modul
 // cross-cut memo, which survives until the retiring session disconnects.
 type checkpointModuleSet struct {
 	credentialSettings map[string]string
-	modules            *InstalledWorkspaceModules
+	restored           map[string]dagql.ObjectResult[*Module]
+	modules            *InstalledWorkspaceModules // legacy receipt only
 	descriptors        map[*Module]*checkpointDangModule
 }
 
