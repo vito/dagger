@@ -10,6 +10,62 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// A fresh composition can retain a capability before any user turn. Knowing
+// which tool holds it helps diagnose the failed cut, but is not permission to
+// discard that requirement: the very same Secret may have affected messages.
+func TestCheckpointConversationWithCredentialedTool(t *testing.T) {
+	const session = "fixture-source"
+	const handle = dagql.SessionResourceHandle("a-fixture-credential-handle")
+	ctx, _ := newLLMEndpointTestClientCtx(t, &engine.ClientMetadata{ClientID: session, SessionID: session})
+	q, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	cache, err := dagql.EngineCache(ctx)
+	require.NoError(t, err)
+	srv, err := dagql.NewServer(ctx, q)
+	require.NoError(t, err)
+	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	srv.InstallObject(dagql.NewClass[*Secret](srv))
+	holder := &ModuleObject{TypeDef: &ObjectTypeDef{Name: "CredentialedTool"}}
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*ModuleObject]{Typed: holder}))
+	const plaintext = "fixture-sensitive-message"
+	require.NoError(t, cache.BindSessionResource(ctx, session, session, handle, &Secret{PlaintextVal: []byte(plaintext)}))
+	secret := (&persistedFamiliesTestEnv{session: session}).attachWithResourceHandle(t, ctx, cache, srv, "fixtureSecret", &Secret{Handle: handle}, handle).(dagql.ObjectResult[*Secret])
+	holder.Fields = map[string]any{"privateSlot": secret}
+	tool, err := checkpointAttach(ctx, srv, holder)
+	require.NoError(t, err)
+	seed, err := q.NewLLM(ctx, "test-model", "")
+	require.NoError(t, err)
+	seed = seed.WithTools(tool, srv.Schema(), nil)
+	value, err := secret.Self().Plaintext(ctx)
+	require.NoError(t, err)
+	for _, l := range []*LLM{seed, seed.WithSystemPrompt(string(value))} {
+		tip, err := checkpointAttach(ctx, srv, l)
+		require.NoError(t, err)
+		reqs, err := cache.RequiredSessionResources(ctx, tip)
+		require.NoError(t, err)
+		require.Equal(t, []dagql.SessionResourceHandle{handle}, reqs)
+		w := &CheckpointSnapshotWriter{visiting: map[uint64]bool{}}
+		out, err := w.edge(ctx, tip)
+		require.ErrorIs(t, err, errCheckpointSessionResource)
+		require.EqualError(t, err, "checkpoint: LLM needs nonportable session resources: bound tool CredentialedTool retains a Secret")
+		require.True(t, out.Empty())
+	}
+	// Do not classify an invalid agent reference as the ordinary resource
+	// refusal, even when the same row also needs a Secret.
+	const malformed = dagql.SessionResourceHandle("agent-reference:missing-handle:")
+	require.NoError(t, cache.BindSessionResource(ctx, session, session, malformed, true))
+	bad := (&persistedFamiliesTestEnv{session: session}).attachWithResourceHandle(t, ctx, cache, srv, "invalidPeer", &Secret{Handle: malformed}, malformed)
+	mixed := &ModuleObject{TypeDef: holder.TypeDef, Fields: map[string]any{"privateSlot": secret, "other": bad}}
+	mixedTool, err := checkpointAttach(ctx, srv, mixed)
+	require.NoError(t, err)
+	tip, err := checkpointAttach(ctx, srv, seed.WithTools(mixedTool, srv.Schema(), nil))
+	require.NoError(t, err)
+	w := &CheckpointSnapshotWriter{visiting: map[uint64]bool{}}
+	_, err = w.edge(ctx, tip)
+	require.ErrorContains(t, err, "malformed agent resource")
+	require.NotErrorIs(t, err, errCheckpointSessionResource)
+}
+
 func TestCheckpointRecordingOnly(t *testing.T) {
 	t.Setenv("_DAGGER_RECORDING_CHECKPOINT_DIR", t.TempDir())
 	m := &LLM{model: "recording/W10="}

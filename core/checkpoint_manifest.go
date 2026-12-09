@@ -27,6 +27,10 @@ type checkpointImage struct {
 
 const maxCheckpointGraphBytes = 64 << 20
 
+// Marks an ordinary nonportable resource refusal, not a missing or invalid
+// agent reference, unsettled cache entry or other checkpoint failure.
+var errCheckpointSessionResource = errors.New("needs nonportable session resources")
+
 func recordingCheckpointStore(ctx context.Context, q *Query) (*agentcheckpoint.Store, error) {
 	if err := q.RequireMainClient(ctx); err != nil {
 		return nil, err
@@ -255,10 +259,15 @@ func (w *CheckpointSnapshotWriter) edge(ctx context.Context, o dagql.AnyObjectRe
 		return empty, err
 	}
 	var peers []string
+	var nonportable []dagql.SessionResourceHandle
 	for _, req := range reqs {
 		p := strings.SplitN(string(req), ":", 3)
-		if len(p) != 3 || p[0] != "agent-reference" || p[2] == "" {
-			return empty, fmt.Errorf("checkpoint: %s needs nonportable session resources", o.Type().Name())
+		if p[0] != "agent-reference" {
+			nonportable = append(nonportable, req)
+			continue
+		}
+		if len(p) != 3 || p[1] == "" || p[2] == "" || strings.Contains(p[2], ":") {
+			return empty, fmt.Errorf("checkpoint: malformed agent resource on %s", o.Type().Name())
 		}
 		q, err := CurrentQuery(ctx)
 		if err != nil {
@@ -275,6 +284,14 @@ func (w *CheckpointSnapshotWriter) edge(ctx context.Context, o dagql.AnyObjectRe
 			return empty, fmt.Errorf("checkpoint: foreign agent resource on %s", o.Type().Name())
 		}
 		peers = append(peers, p[2])
+	}
+	if len(nonportable) != 0 {
+		if tip, ok := o.(dagql.ObjectResult[*LLM]); ok {
+			if tool := tip.Self().checkpointToolHoldingSecret(nonportable); tool != "" {
+				return empty, fmt.Errorf("checkpoint: LLM %w: bound tool %s retains a Secret", errCheckpointSessionResource, tool)
+			}
+		}
+		return empty, fmt.Errorf("checkpoint: %s %w", o.Type().Name(), errCheckpointSessionResource)
 	}
 	slices.Sort(peers)
 	ctx = context.WithValue(ctx, snapshotPeersKey{}, peers)

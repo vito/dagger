@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 
 	"github.com/dagger/dagger/dagql"
@@ -72,6 +73,33 @@ type checkpointTool struct {
 	Owner, Type string
 	Except      []string
 	Version     int
+}
+
+// Identify an already-loaded module receiver holding the rejected resource.
+// This is evidence for the diagnostic only: the same handle may also have
+// contributed to messages, skills or other state. Never look up a recipe,
+// inspect a capability binding, or print field names, values or handles.
+func (l *LLM) checkpointToolHoldingSecret(rejected []dagql.SessionResourceHandle) string {
+	if l == nil || l.mcp == nil {
+		return ""
+	}
+	l.mcp.mu.Lock()
+	defer l.mcp.mu.Unlock()
+	for _, b := range l.mcp.boundTools {
+		if b.object == nil {
+			continue
+		}
+		mod, ok := dagql.UnwrapAs[*ModuleObject](b.object)
+		if !ok || mod == nil {
+			continue
+		}
+		for _, field := range mod.Fields {
+			if s, ok := field.(dagql.ObjectResult[*Secret]); ok && s.Self() != nil && slices.Contains(rejected, s.Self().Handle) {
+				return b.typeName()
+			}
+		}
+	}
+	return ""
 }
 
 func (w *CheckpointSnapshotWriter) conversation(ctx context.Context, res dagql.ObjectResult[*LLM]) (dagql.AnyObjectResult, error) {
