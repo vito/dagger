@@ -44,7 +44,12 @@ var agentCmd = &cobra.Command{
 If no LLM provider is configured, interactive setup runs automatically.
 Use /setup to connect an AI account, /model to choose a model and optionally
 save it as your default, and /logout to disconnect a saved account.
-Use /help for everyday commands and advanced options.`,
+Use /help for everyday commands and advanced options.
+
+The engine checkpoints at safe turn boundaries. To check progress, filter its
+logs for 'agent checkpoint '. 'receipt committed' confirms a durable save;
+'approved session retired' and 'rejoin installed' confirm a session change.
+Use dagger agent -r to resume.`,
 	Args: cobra.ArbitraryArgs,
 	Annotations: map[string]string{
 		// Drop into the same interactive prompt mode as `dagger shell`, so keep
