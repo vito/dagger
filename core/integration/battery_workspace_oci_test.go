@@ -108,7 +108,10 @@ func (AgentRestoreSuite) TestBatteryWorkspaceOCI(ctx context.Context, t *testctx
 
 	exe, err := os.Executable()
 	require.NoError(t, err)
+	expectedFiles, err := json.Marshal(want)
+	require.NoError(t, err)
 	out, err := q.Container().From(wolfiImage).WithFile("/probe", q.Host().File(exe)).WithMountedCache("/battery", vol).
+		WithEnvVariable("BATTERY_OCI_FILES", string(expectedFiles)).
 		WithEnvVariable("BATTERY_OCI_CLEAN", clean).WithEnvVariable("BATTERY_OCI_SMALL", small).WithEnvVariable("BATTERY_OCI_DIRTY", dirty).
 		WithExec([]string{"/probe", "-test.v", "-test.run=^TestBatteryWorkspaceOCIWire$"}).Stdout(ctx)
 	require.NoError(t, err)
@@ -167,6 +170,11 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 	require.NoError(t, err)
 	opaque, err := agentcheckpoint.Open(syncDir)
 	require.NoError(t, err)
+	var expectedFiles []string
+	require.NoError(t, json.Unmarshal([]byte(os.Getenv("BATTERY_OCI_FILES")), &expectedFiles))
+	encoding := map[string]compression.Compression{
+		oci.MediaTypeImageLayer: compression.None, oci.MediaTypeImageLayerGzip: compression.Gzip, oci.MediaTypeImageLayerZstd: compression.Zstd,
+	}
 	seen := map[digest.Digest]bool{}
 	var previous digest.Digest
 	var base oci.Descriptor
@@ -247,7 +255,8 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 		var changes []string
 		for i, layer := range manifest.Layers {
 			b := readDesc(layer)
-			require.Contains(t, []string{oci.MediaTypeImageLayer, oci.MediaTypeImageLayerGzip, oci.MediaTypeImageLayerZstd}, layer.MediaType)
+			require.Contains(t, encoding, layer.MediaType)
+			require.Equal(t, encoding[layer.MediaType], compression.Detect(b), "tar encoding must match the descriptor")
 			r, err := compression.DecompressStream(bytes.NewReader(b))
 			require.NoError(t, err)
 			raw, err := io.ReadAll(r)
@@ -262,8 +271,17 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 					break
 				}
 				require.NoError(t, err)
-				if name := path.Clean(h.Name); name != "." {
+				name := path.Clean(h.Name)
+				if name != "." {
 					entries = append(entries, name)
+				}
+				switch name {
+				case "base.bin", "probe.test", "heap.pprof.gz":
+					require.Equal(t, byte(tar.TypeReg), h.Typeflag)
+					hash := sha256.New()
+					_, err := io.Copy(hash, tr)
+					require.NoError(t, err)
+					require.Contains(t, expectedFiles, fmt.Sprintf("%s sha256=%x mode=%04o", name, hash.Sum(nil), h.FileInfo().Mode().Perm()))
 				}
 			}
 			if i == 0 {
