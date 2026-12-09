@@ -48,6 +48,7 @@ VERIFY = '''let f = ws.file("out")
 print("head=" + ws.git.head.commit)
 print("modified=" + JSON.encode(ws.git.uncommitted.modifiedPaths))
 print("added=" + JSON.encode(ws.git.uncommitted.addedPaths))
+print("source=" + JSON.encode(ws.file("main.go").contents))
 print("mode=" + toString(f.stat.permissions))
 print("digest=" + f.digest(excludeMetadata: true))
 print(container.withFile("/out", f).withExec(["/out"]).stderr)'''
@@ -72,7 +73,8 @@ def until(probe, timeout=45):
 
 
 def git(*args):
-    return subprocess.check_output(['git', *args], text=True).strip()
+    env = {'PATH': os.environ['PATH'], 'HOME': str(Path.cwd().parent), 'GIT_CONFIG_NOSYSTEM': '1'}
+    return subprocess.check_output(['git', *args], env=env, text=True).strip()
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -93,16 +95,19 @@ class Provider(BaseHTTPRequestHandler):
             else:
                 label = state.label
                 assert label in last_prompt, (label, last_prompt)
-                if state.prior:
-                    assert any(m['role'] == 'assistant' and m.get('content') == state.prior for m in messages), state.prior
+                history = [m.get('content') for m in messages if m['role'] == 'assistant' and isinstance(m.get('content'), str) and m['content'].startswith('VERIFIED-')]
+                assert history == state.markers, (history, state.markers)
                 actions = [EDIT, BUILD, VERIFY] if label == 'build' else [VERIFY]
-                if messages[-1]['role'] == 'tool':
+                assert state.step <= len(actions)
+                if state.step:
+                    assert messages[-1]['role'] == 'tool' and messages[-1]['tool_call_id'] == f'{label}-{state.step-1}', messages[-1]
                     result = messages[-1]['content']
                     print(f'tool result {label}/{state.step}: {result[:800]}', flush=True)
                     assert not result.startswith('error:') and 'error:' not in result[:200], result
                     if state.step == len(actions):
                         assert f'head={state.head}' in result and 'modified=["main.go"]' in result, result
-                        assert 'added=[]' in result and 'mode=493' in result and 'LANTERN-BINARY' in result, result
+                        assert 'source=' + json.dumps('package main\nfunc main() { println("LANTERN-BINARY") }\n') in result, result
+                        assert 'added=[]' in result and 'mode=493' in result and '\nLANTERN-BINARY\n' in result, result
                         digest = re.search(r'digest=(\S+)', result)[1]
                         if state.digest:
                             assert state.digest == digest, (state.digest, digest)
@@ -188,6 +193,7 @@ def session(server, env, pid, label, trace=None):
                 request(CONSOLE + '/key', 'enter')
                 until(lambda: healthy() and 'VERIFIED-' + label in request(CONSOLE + '/screen'), 150)
                 server.prior = 'VERIFIED-' + label
+                server.markers.append(server.prior)
                 if not server.smoke:
                     live_trace = until(lambda: committed_turn(Path(env['HOME']) / 'checkpoints', server.prior), 12)
             sample(label + '-live', pid, True)
@@ -202,7 +208,8 @@ def session(server, env, pid, label, trace=None):
                     p.send_signal(signal.SIGINT)
             except (URLError, ConnectionError):
                 pass  # CLI may have already exited
-            assert p.wait(20) == 0
+            status = p.wait(20)
+            assert status == 0, f'CLI exit code {status}'
         except Exception:
             if p.poll() is None:
                 try:
@@ -237,6 +244,7 @@ def run(home, cycles, smoke):
     git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
     server = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
     server.smoke = smoke
+    server.markers = []
     server.head, server.digest, server.prior = git('rev-parse', 'HEAD'), None, None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     cli_env = {'HOME': home, 'PATH': os.environ['PATH'], 'DAGGER_PROGRESS': 'tty',
@@ -283,6 +291,8 @@ def run(home, cycles, smoke):
 
 
 if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError('run without Python optimization: assertions are acceptance checks')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--cycles', type=int, default=3)
     parser.add_argument('--smoke', action='store_true', help='test the workload only; no restore')
