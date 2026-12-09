@@ -19,14 +19,25 @@ import (
 func (AgentRestoreSuite) TestCheckpointCapturedTool(ctx context.Context, t *testctx.T) {
 	outer := connect(ctx, t)
 	volume := core.NewQuery(outer).CacheVolume("tool-receipt-" + rand.Text())
-	engine := devEngineContainer(outer).WithMountedCache("/receipts", volume).WithEnvVariable("_DAGGER_AGENT_CHECKPOINT_DIR", "/receipts/checkpoints").WithEnvVariable("_DAGGER_RECORDING_CHECKPOINT_DIR", "/recordings")
-	first, tunnel, ep := startArchiveEngine(ctx, t, outer, engine)
+	engine := func() *core.Container {
+		return devEngineContainer(outer).WithMountedCache("/receipts", volume).WithEnvVariable("_DAGGER_AGENT_CHECKPOINT_DIR", "/receipts/checkpoints").WithEnvVariable("_DAGGER_RECORDING_CHECKPOINT_DIR", "/recordings")
+	}
+	first, tunnel, ep := startArchiveEngine(ctx, t, outer, engine())
 	writeModule := func(root, version string) {
+		require.NoError(t, os.WriteFile(filepath.Join(root, "outside.txt"), []byte("asset-"+version), 0644))
 		dir := filepath.Join(root, "tools", "witness")
 		require.NoError(t, os.MkdirAll(dir, 0755))
-		require.NoError(t, os.WriteFile(filepath.Join(root, "dagger.toml"), []byte("[modules.witness]\nsource='tools/witness'\n"), 0644))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "dagger.toml"), []byte("[modules.witness]\nsource='tools/witness'\n[modules.witness.settings]\nregion='custom-region'\n"), 0644))
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "dagger.json"), []byte(`{"name":"witness","sdk":"dang","engineVersion":"v1.0.0-beta.20","dependencies":[{"name":"helper","source":"../helper"}]}`), 0644))
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "main.dang"), []byte(`type Witness { identify: String! { helper.identify } }`), 0644))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "main.dang"), []byte(`type Witness {
+  let region: String! = "code-default"
+  new(region: String! = "code-default") { self.region = region; self }
+  agent(base: LLM!): LLM! @agent { base.withTools(currentNode) }
+  identify(input: File! @defaultPath(path: "/outside.txt")): String! {
+    Dagger.witness.configured + ":" + helper.identify + ":" + input.contents
+  }
+  configured: String! { region }
+}`), 0644))
 		helper := filepath.Join(root, "tools", "helper")
 		require.NoError(t, os.MkdirAll(helper, 0755))
 		require.NoError(t, os.WriteFile(filepath.Join(helper, "dagger.json"), []byte(`{"name":"helper","sdk":"dang","engineVersion":"v1.0.0-beta.20"}`), 0644))
@@ -37,22 +48,17 @@ func (AgentRestoreSuite) TestCheckpointCapturedTool(ctx context.Context, t *test
 	src := isolatedWorkspaceClient(ctx, t, ep, a, nil)
 	q := core.NewQuery(src)
 	ws := q.Host().Directory(a).AsWorkspace()
-	require.NoError(t, ws.ModuleSource("/tools/witness").AsModule().Serve(ctx))
-	var witness struct{ Witness struct{ ID core.ID } }
-	checkpointQuery(ctx, t, src, `{witness{id}}`, nil, &witness)
-	seed := q.LLM().WithWorkspace(ws).WithModel(emptyReplayModel)
-	sid, err := seed.ID(ctx)
+	entries, err := uriExpertiseIDs(ctx, src, ws, "witness/agent")
 	require.NoError(t, err)
-	var bound struct {
-		Node struct{ WithTools struct{ ID core.ID } }
-	}
-	checkpointQuery(ctx, t, src, `query($id:ID!,$w:ID!){node(id:$id){... on LLM {withTools(object:$w){id}}}}`, map[string]any{"id": sid, "w": witness.Witness.ID}, &bound)
-	seed = core.Ref[*core.LLM](q, bound.Node.WithTools.ID)
+	require.Len(t, entries, 1)
+	agent, err := q.LLM().WithWorkspace(ws).WithModel(emptyReplayModel).Spawn(ctx, core.LLMSpawnOpts{Handle: "chief", Name: "chief", Expertise: []*core.Expertise{core.Ref[*core.Expertise](q, entries[0])}})
+	require.NoError(t, err)
+	seed := agent.Snapshot()
 	tools, err := seed.Tools(ctx)
 	require.NoError(t, err)
 	tool := checkpointTool(t, tools, "witness", "identify")
 	expected := checkpointTurn(t, seed, "which implementation", checkpointCall{tool, map[string]any{}})
-	_, err = seed.WithModel(agentContentRecordingModel(ctx, t, src, expected)).Spawn(ctx, core.LLMSpawnOpts{Handle: "chief", Name: "chief"})
+	_, err = agent.Reseed(ctx, seed.WithModel(agentContentRecordingModel(ctx, t, src, expected)))
 	require.NoError(t, err)
 	var start struct{ Started bool }
 	checkpointQuery(ctx, t, src, `{started:__agentCheckpointStart(workspaceBaselines:true)}`, nil, &start)
@@ -67,7 +73,7 @@ func (AgentRestoreSuite) TestCheckpointCapturedTool(ctx context.Context, t *test
 	_, err = first.Stop(ctx, core.ServiceStopOpts{Kill: true})
 	require.NoError(t, err)
 	_, _ = tunnel.Stop(ctx)
-	_, _, ep = startArchiveEngine(ctx, t, outer, engine.WithEnvVariable("DESTINATION", rand.Text()))
+	_, _, ep = startArchiveEngine(ctx, t, outer, engine())
 	for _, variant := range []string{"drift", "empty", "unrelated"} {
 		root := t.TempDir()
 		switch variant {
@@ -94,7 +100,7 @@ func (AgentRestoreSuite) TestCheckpointCapturedTool(ctx context.Context, t *test
 				fmt.Fprint(&result, text)
 			}
 		}
-		require.Contains(t, result.String(), "SAVED-CODE-A")
+		require.Contains(t, result.String(), "custom-region:SAVED-CODE-A:asset-SAVED-CODE-A")
 		require.NotContains(t, result.String(), "DRIFTED-CODE-B")
 		require.NoError(t, c.Close())
 	}

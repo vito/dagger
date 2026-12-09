@@ -40,6 +40,9 @@ type checkpointCapturedSource struct {
 	Git                                                                    *persistedGitModuleSourcePayload `json:"git,omitempty"`
 	Dependencies                                                           []int                            `json:"dependencies,omitempty"`
 	Context                                                                snapshotEdge                     `json:"context"`
+	// A contextual Git default binds to its source workspace, never host B.
+	Workspace  snapshotEdge `json:"workspace,omitzero"`
+	OriginRoot *string      `json:"originRoot,omitempty"`
 }
 
 func checkpointDangSDKIdentity() string {
@@ -126,6 +129,10 @@ func (w *CheckpointSnapshotWriter) captureInstalledModule(ctx context.Context, m
 	if !checkpointSegment.MatchString(m.Name()) || m.GetSource() == nil || !m.ContextSource.Valid || m.ContextSource.Value.Self() != m.GetSource() || len(m.LegacyArgCustomizations) != 0 || m.EntrypointDeps != nil {
 		return nil, fmt.Errorf("unsupported context or customizations for checkpoint module %q", m.Name())
 	}
+	contexts := map[*ModuleSource]bool{}
+	if err := checkCapturedContextDefaults(m, map[*Module]bool{}, contexts); err != nil {
+		return nil, err
+	}
 	p := &checkpointCapturedModule{SDK: checkpointDangSDKIdentity(), LegacyDefaultPath: m.LegacyDefaultPath}
 	cfg, err := checkpointModuleSettings(m, w.installed.credentialSettings[m.Name()])
 	if err != nil {
@@ -133,8 +140,9 @@ func (w *CheckpointSnapshotWriter) captureInstalledModule(ctx context.Context, m
 	}
 	p.Settings = cfg
 	seen := map[*ModuleSource]int{}
-	var add func(*ModuleSource) (int, error)
-	add = func(src *ModuleSource) (int, error) {
+	var add func(dagql.ObjectResult[*ModuleSource]) (int, error)
+	add = func(source dagql.ObjectResult[*ModuleSource]) (int, error) {
+		src := source.Self()
 		if i, ok := seen[src]; ok {
 			if i < 0 {
 				return 0, errors.New("cyclic checkpoint module dependency")
@@ -162,17 +170,48 @@ func (w *CheckpointSnapshotWriter) captureInstalledModule(ctx context.Context, m
 				}
 			}
 			s.Git = &persistedGitModuleSourcePayload{CloneRef: g.CloneRef, ResolvedCloneRef: g.ResolvedCloneRef, Symbolic: g.Symbolic, HTMLRepoURL: g.HTMLRepoURL, HTMLURL: g.HTMLURL, RepoRootPath: g.RepoRootPath, Version: g.Version, VersionQuery: g.VersionQuery, Selector: g.Selector, Commit: g.Commit, Ref: g.Ref}
-		case src.Kind == ModuleSourceKindDir || src.Kind == ModuleSourceKindLocal:
-			// A local source becomes a Directory, never a path in the next client.
+		case src.Kind == ModuleSourceKindDir && src.DirSrc != nil:
+			// A standalone Directory source is the caller's entire directory,
+			// not the filtered SDK context of a workspace installation. Don't
+			// archive unrelated siblings when a nested module was selected.
+			if src.Workspace.Self() == nil && (s.Root != "." || s.Source != ".") {
+				frame, err := source.ResultCall()
+				if err != nil {
+					return 0, err
+				}
+				if frame == nil || frame.SyntheticOp != "checkpointCapturedSource" {
+					return 0, fmt.Errorf("unbounded directory context for module %q", s.Name)
+				}
+			}
+			if src.DirSrc.OriginHostPath != "" || src.DirSrc.OriginGit.Self() != nil {
+				return 0, fmt.Errorf("unsupported directory transport origin on %s", s.Name)
+			}
+			s.OriginRoot = src.DirSrc.OriginRoot
+		case src.Kind == ModuleSourceKindLocal && src.Workspace.Self() != nil:
+			// A workspace-relative source becomes a Directory; its cache
+			// namespace remains local but no absolute host path is retained.
+			s.OriginRoot = new(string)
 		default:
 			return 0, errors.New("unsupported checkpoint module origin")
 		}
 		for _, dep := range src.Dependencies {
-			i, err := add(dep.Self())
+			i, err := add(dep)
 			if err != nil {
 				return 0, fmt.Errorf("dependency of %q: %w", s.Name, err)
 			}
 			s.Dependencies = append(s.Dependencies, i)
+		}
+		if contexts[src] {
+			id, err := src.Workspace.ID()
+			if err != nil {
+				return 0, err
+			}
+			edge, ok := w.seen[id.EngineResultID()]
+			if !ok {
+				return 0, fmt.Errorf("contextual defaults of %s require its captured workspace", s.Name)
+			}
+			s.Workspace = edge
+			delete(contexts, src)
 		}
 		dir := src.ContextDirectory
 		// Git transport metadata can contain credentials and is not Dang source.
@@ -196,8 +235,11 @@ func (w *CheckpointSnapshotWriter) captureInstalledModule(ctx context.Context, m
 		seen[src] = i
 		return i, nil
 	}
-	if _, err := add(m.GetSource()); err != nil {
+	if _, err := add(m.Source.Value); err != nil {
 		return nil, fmt.Errorf("capture %q: %w", m.Name(), err)
+	}
+	if len(contexts) != 0 {
+		return nil, errors.New("missing source workspace for a dependency with contextual defaults")
 	}
 	def, err := checkpointDefinition(ctx, m)
 	if err != nil {
@@ -221,6 +263,63 @@ func (w *CheckpointSnapshotWriter) captureInstalledModule(ctx context.Context, m
 	}
 	w.installed.descriptors[m] = d
 	return d, nil
+}
+
+// Contextual defaults resolve against the *unfiltered* source tree and may
+// carry host or registry authority. Only an already-authorized workspace may
+// supply that tree. Never substitute the filtered SDK directory (or the new
+// client's tree) when a tool is dispatched.
+func checkCapturedContextDefaults(m *Module, seen map[*Module]bool, contexts map[*ModuleSource]bool) error {
+	if m == nil || seen[m] {
+		return nil
+	}
+	seen[m] = true
+	check := func(f *Function) error {
+		for _, arg := range f.Args {
+			a := arg.Self()
+			if a.DefaultPath == "" && a.DefaultAddress == "" {
+				continue
+			}
+			src := m.GetSource()
+			if a.DefaultAddress == "" && src != nil && src.Workspace.Self() != nil && m.ContextSource.Value.Self() == src {
+				contexts[src] = true
+				continue
+			}
+			return fmt.Errorf("cannot capture contextual default for %s.%s(%s)", m.Name(), f.Name, a.Name)
+		}
+		return nil
+	}
+	for _, d := range m.ObjectDefs {
+		o := d.Self().AsObject.Value.Self()
+		if o == nil {
+			return errors.New("incomplete checkpoint object definition")
+		}
+		if o.Constructor.Valid {
+			if err := check(o.Constructor.Value.Self()); err != nil {
+				return err
+			}
+		}
+		for _, f := range o.Functions {
+			if err := check(f.Self()); err != nil {
+				return err
+			}
+		}
+	}
+	for _, d := range m.InterfaceDefs {
+		for _, f := range d.Self().AsInterface.Value.Self().Functions {
+			if err := check(f.Self()); err != nil {
+				return err
+			}
+		}
+	}
+	if m.Deps != nil {
+		for _, dep := range m.Deps.Mods() {
+			if err := checkCapturedContextDefaults(dep.ModuleResult().Self(), seen, contexts); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func checkpointModuleSettings(m *Module, credential string) (map[string]any, error) {
@@ -283,6 +382,9 @@ func (d *checkpointDangModule) captureKey() (string, error) {
 		}
 		bundles = append(bundles, f.State.Bundle)
 		p.Sources[i].Context = snapshotEdge{}
+		if !p.Sources[i].Workspace.Empty() {
+			p.Sources[i].Workspace = snapshotEdge{Row: 1}
+		} // workspace is state, not code identity
 	}
 	b, err := json.Marshal([]any{d.Name, p, bundles})
 	return digest.FromBytes(b).String(), err
@@ -301,6 +403,13 @@ func (r *CheckpointSnapshotReader) capturedModule(ctx context.Context, d *checkp
 	}
 	if key != d.Installed {
 		return out, errors.New("captured module identity mismatch")
+	}
+	// The workspace is a separate receipt-owned state operand. Share a
+	// loaded module only when its state edges also agree within this graph.
+	for _, s := range p.Sources {
+		if !s.Workspace.Empty() {
+			key += fmt.Sprintf(":%d", s.Workspace.Row)
+		}
 	}
 	if m, ok := r.installed.restored[key]; ok {
 		return m, nil
@@ -324,7 +433,19 @@ func (r *CheckpointSnapshotReader) capturedModule(ctx context.Context, d *checkp
 			src.Git = &GitModuleSource{CloneRef: g.CloneRef, ResolvedCloneRef: g.ResolvedCloneRef, Symbolic: g.Symbolic, HTMLRepoURL: g.HTMLRepoURL, HTMLURL: g.HTMLURL, RepoRootPath: g.RepoRootPath, Commit: g.Commit, Ref: g.Ref, Version: g.Version, VersionQuery: g.VersionQuery, Selector: g.Selector, UnfilteredContextDir: dir}
 		} else {
 			src.Kind = ModuleSourceKindDir
-			src.DirSrc = &DirModuleSource{OriginalContextDir: dir, OriginalSourceRootSubpath: s.Root}
+			src.DirSrc = &DirModuleSource{OriginalContextDir: dir, OriginalSourceRootSubpath: s.Root, OriginRoot: s.OriginRoot}
+		}
+		if !s.Workspace.Empty() {
+			ws, err := thawEdge[*Workspace](ctx, r, s.Workspace)
+			if err != nil {
+				return out, err
+			}
+			src.Workspace = ws
+			if src.Git != nil {
+				src.Git.UnfilteredContextDir = ws.Self().rootfs
+			} else {
+				src.DirSrc.OriginalContextDir = ws.Self().rootfs
+			}
 		}
 		for _, i := range s.Dependencies {
 			src.Dependencies = append(src.Dependencies, sources[i])

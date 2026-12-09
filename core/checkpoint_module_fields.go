@@ -109,6 +109,11 @@ func (d *checkpointDangModule) snapshotEdges(visit snapshotEdgeVisitor) error {
 		}
 		if d.Captured != nil {
 			for i := range d.Captured.Sources {
+				if ws := &d.Captured.Sources[i].Workspace; !ws.Empty() {
+					if err := visit(ws, "Workspace"); err != nil {
+						return err
+					}
+				}
 				if err := visit(&d.Captured.Sources[i].Context, "Directory"); err != nil {
 					return err
 				}
