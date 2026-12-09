@@ -78,6 +78,7 @@ type agentParker struct {
 	// connMu serializes parking, rejoining, and work entering the engine.
 	connMu         sync.Mutex
 	parkedRevision string // protected by connMu; retained through failed rejoins
+	resumeFold     func() // protected by connMu; held across a turn-rotated park
 	abortRevision  string // uncertain seal: must confirm abandon before admission
 
 	mu sync.Mutex
@@ -184,8 +185,18 @@ func (p *agentParker) stop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stopped = true
+	p.releaseFold()
 	if p.timer != nil {
 		p.timer.Stop()
+	}
+}
+
+// releaseFold allows pending fold reads to enter on the restored session,
+// or settle at shutdown. Called with connMu held.
+func (p *agentParker) releaseFold() {
+	if p.resumeFold != nil {
+		p.resumeFold()
+		p.resumeFold = nil
 	}
 }
 
@@ -333,6 +344,22 @@ func (p *agentParker) leave() {
 // The checks run without connMu, so that input arriving meanwhile is not held
 // up by them; any work entering since they started calls the park off.
 func (p *agentParker) tryPark(generation uint64, rotation bool) {
+	// Checking and preparing can themselves emit spans the TUI asks to
+	// unfold. Finish earlier fold reads first, then defer new ones before
+	// they can announce demand at the engine gate and invalidate the cut.
+	var resumeFold func()
+	if reads := p.engine.reads; rotation && reads != nil {
+		var err error
+		resumeFold, err = reads.holdFold(p.ctx)
+		if err != nil {
+			return
+		}
+		defer func() {
+			if resumeFold != nil {
+				resumeFold()
+			}
+		}()
+	}
 	p.mu.Lock()
 	if p.stopped || p.parked != "" || p.active > 0 || p.generation != generation {
 		p.mu.Unlock()
@@ -414,6 +441,7 @@ func (p *agentParker) tryPark(generation uint64, rotation bool) {
 	if reads := p.engine.reads; reads != nil {
 		reads.rotationParked.Store(rotation)
 	}
+	p.resumeFold, resumeFold = resumeFold, nil
 	p.parked = sess.SessionID
 	p.turns = 0
 	p.mu.Unlock()
@@ -650,6 +678,7 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 	p.mu.Lock()
 	p.parked = ""
 	p.parkedRevision = ""
+	p.releaseFold()
 	if reads := p.engine.reads; reads != nil {
 		reads.rotationParked.Store(false)
 	}

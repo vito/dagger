@@ -469,6 +469,9 @@ type commandReads struct {
 	// Turn-rotated sessions leave passive display requests pending until the
 	// next input/work reconnects. Ordinary idle sessions keep demand wakeups.
 	rotationParked atomic.Bool
+	// foldSlot serializes background span materialization with turn rotation.
+	// Acquire it before the engine gate, never while holding the connection lock.
+	foldSlot chan struct{}
 	// demandWait bounds how long a session connected for requests is held
 	// open for them to be read.
 	demandWait time.Duration
@@ -487,7 +490,16 @@ const wakeAttempts = 3
 const liveLogsDemandWait = 30 * time.Second
 
 func newCommandReads(eng *commandEngine, fe idtui.Frontend, traceID dagui.TraceID) *commandReads {
-	return &commandReads{eng: eng, fe: fe, traceID: traceID, demandWait: liveLogsDemandWait}
+	return &commandReads{eng: eng, fe: fe, traceID: traceID, demandWait: liveLogsDemandWait, foldSlot: make(chan struct{}, 1)}
+}
+
+func (r *commandReads) holdFold(ctx context.Context) (func(), error) {
+	select {
+	case r.foldSlot <- struct{}{}:
+		return func() { <-r.foldSlot }, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
 }
 
 // noLogsPresence reports whether a session must push its display text: the
@@ -600,6 +612,11 @@ func (q gatedSpanQuerier) SupportsTelemetryFeature(feature string) bool {
 }
 
 func (q gatedSpanQuerier) QuerySpans(ctx context.Context, query clientdb.SpanQuery, consume func(*coltracepb.ExportTraceServiceRequest) error) (int64, error) {
+	resume, err := q.eng.reads.holdFold(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer resume()
 	sess, release, err := q.eng.acquire(ctx)
 	if err != nil {
 		return 0, err
