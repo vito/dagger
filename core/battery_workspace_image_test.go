@@ -1,0 +1,147 @@
+package core
+
+import (
+	"archive/tar"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/engine/agentcheckpoint"
+	bkcache "github.com/dagger/dagger/engine/snapshots"
+	"github.com/dagger/dagger/engine/snapshots/testutil"
+	"github.com/opencontainers/go-digest"
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/stretchr/testify/require"
+)
+
+func TestBatteryWorkspaceImage(t *testing.T) {
+	cas, err := agentcheckpoint.Open(filepath.Join(t.TempDir(), "cas"))
+	require.NoError(t, err)
+	writer := &BatteryWriter{store: cas, required: map[digest.Digest]bool{}}
+	platform := Platform{OS: "linux", Architecture: "amd64"}
+	var image oci.Descriptor
+	const unchanged = "unchanged"
+	populate := func(dir string) {
+		for name, val := range map[string]string{"same-size": "abc", "gone": "rm", "tree/a": "old", unchanged: "unchanged base content"} {
+			p := filepath.Join(dir, name)
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0755))
+			require.NoError(t, os.WriteFile(p, []byte(val), 0644))
+			require.NoError(t, os.Chtimes(p, time.Unix(1, 5), time.Unix(1, 5)))
+		}
+	}
+	t.Run("export selected workspace delta", func(t *testing.T) {
+		store := testutil.NewStore(t)
+		ctx, _, srv := transferCache(t, store, "", "source")
+		srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Changeset]{}))
+		base, _ := store.BuildWith(t, nil, func(dir string) {
+			populate(filepath.Join(dir, "selected"))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "sibling"), []byte("never export this"), 0600))
+		})
+		top, _ := store.BuildWith(t, base, func(dir string) {
+			selected := filepath.Join(dir, "selected")
+			p := filepath.Join(selected, "same-size")
+			require.NoError(t, os.WriteFile(p, []byte("xyz"), 0644))
+			require.NoError(t, os.Chtimes(p, time.Unix(1, 5), time.Unix(1, 5)))
+			require.NoError(t, os.Remove(filepath.Join(selected, "gone")))
+			require.NoError(t, os.RemoveAll(filepath.Join(selected, "tree")))
+			require.NoError(t, os.WriteFile(filepath.Join(selected, "tree"), []byte("now file"), 0755))
+			require.NoError(t, os.Symlink("tree", filepath.Join(selected, "link")))
+		})
+		dir := func(ref bkcache.ImmutableRef) dagql.ObjectResult[*Directory] {
+			d := partTestDirectory(ref, "/selected")
+			d.Platform = platform
+			res, err := batteryAttach(ctx, srv, d)
+			require.NoError(t, err)
+			return res
+		}
+		before, after := dir(base), dir(top)
+		change, err := NewChangeset(ctx, before, after)
+		require.NoError(t, err)
+		ch, err := batteryAttach(ctx, srv, change)
+		require.NoError(t, err)
+		overlay := &WorkspaceSourceOverlay{Changes: ch}
+		_, err = writer.gitWorkspaceImage(ctx, after, before, overlay)
+		require.ErrorContains(t, err, "does not match pinned Git tree")
+		image, err = writer.gitWorkspaceImage(ctx, before, before, overlay)
+		require.NoError(t, err)
+		img, err := verifyFilesystemImage(ctx, cas, image)
+		require.NoError(t, err)
+		require.Len(t, img.chain.Layers, 2)
+		clean, err := writer.gitWorkspaceImage(ctx, before, before, nil)
+		require.NoError(t, err)
+		baseImg, err := verifyFilesystemImage(ctx, cas, clean)
+		require.NoError(t, err)
+		require.Len(t, baseImg.chain.Layers, 1)
+		require.Equal(t, img.chain.Layers[0].Descriptor, baseImg.chain.Layers[0].Descriptor)
+		for i, layer := range img.chain.Layers {
+			b, err := cas.OpenBlob(ctx, layer.Descriptor.Digest)
+			require.NoError(t, err)
+			tr := tar.NewReader(b)
+			var paths []string
+			for {
+				h, err := tr.Next()
+				if err == io.EOF {
+					break
+				}
+				require.NoError(t, err)
+				paths = append(paths, h.Name)
+			}
+			require.NoError(t, b.Close())
+			require.NotContains(t, strings.Join(paths, "/"), "sibling")
+			if i == 1 {
+				require.Contains(t, paths, ".wh.gone")
+				require.NotContains(t, paths, unchanged)
+			}
+		}
+	})
+	t.Run("thaw pending changes against exact base", func(t *testing.T) {
+		store := testutil.NewStore(t)
+		ctx, _, srv := transferCache(t, store, "", "restore")
+		srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Changeset]{}))
+		base, _ := store.BuildWith(t, nil, populate)
+		d := partTestDirectory(base, "/")
+		d.Platform = platform
+		root, err := batteryAttach(ctx, srv, d)
+		require.NoError(t, err)
+		ws := &Workspace{rootfs: root, source: &WorkspaceSourceGitRef{}}
+		r := &BatteryReader{store: cas, srv: srv}
+		require.NoError(t, r.restoreGitWorkspaceImage(ctx, ws, &batteryWorkspace{Image: &image, Overlay: true}))
+		pending, ok := ws.OverlayChanges()
+		require.True(t, ok)
+		require.Same(t, ws.rootfs.Self(), pending.Self().Before.Self())
+		before, ok := pending.Self().Before.Self().Snapshot.Peek()
+		require.True(t, ok)
+		after, ok := pending.Self().After.Self().Snapshot.Peek()
+		require.True(t, ok)
+		contents := func(ref bkcache.ImmutableRef, name, want string) {
+			b, err := os.ReadFile(filepath.Join(testutil.Root(t, ref), name))
+			require.NoError(t, err)
+			require.Equal(t, want, string(b))
+		}
+		contents(before, "gone", "rm")
+		contents(after, "same-size", "xyz")
+		contents(after, "tree", "now file")
+		contents(after, "link", "now file")
+		final := testutil.Root(t, after)
+		require.NoFileExists(t, filepath.Join(final, "gone"))
+		require.NoFileExists(t, filepath.Join(final, "sibling"))
+		info, err := os.Stat(filepath.Join(final, "tree"))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0755), info.Mode().Perm())
+	})
+}
+
+func TestBatteryWorkspaceImageBacking(t *testing.T) {
+	edge := snapshotEdge{Row: 1}
+	img := &oci.Descriptor{MediaType: oci.MediaTypeImageManifest, Digest: digest.FromString("image"), Size: 123}
+	for _, p := range []batteryWorkspace{{Git: edge, Overlay: true}, {Directory: edge, Image: img}, {Git: edge, Image: img, Changes: edge}} {
+		require.Error(t, p.snapshotImages(func(oci.Descriptor, int) error { t.Fatal("invalid backing opened an image"); return nil }))
+	}
+	for _, p := range []batteryWorkspace{{Git: edge}, {Git: edge, Changes: edge}, {Directory: edge, Changes: edge}} {
+		require.NoError(t, p.snapshotImages(func(oci.Descriptor, int) error { t.Fatal("legacy backing opened an image"); return nil }))
+	}
+}

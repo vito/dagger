@@ -12,6 +12,7 @@ import (
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/contenthash"
+	oci "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // There is exactly one base edge. Changes is the workspace's overlay, not
@@ -20,7 +21,13 @@ import (
 type batteryWorkspace struct {
 	Git       snapshotEdge `json:"git,omitzero"`
 	Directory snapshotEdge `json:"directory,omitzero"`
-	Changes   snapshotEdge `json:"changes,omitzero"`
+	Changes   snapshotEdge `json:"changes,omitzero"` // directory bases and legacy Git receipts
+
+	// Image holds the selected Git working tree, not its checkout ancestry.
+	// Overlay distinguishes a pending Changeset from a pristine workspace,
+	// even when no file changed. Git still names the exact pinned history.
+	Image   *oci.Descriptor `json:"image,omitempty"`
+	Overlay bool            `json:"overlay,omitempty"`
 
 	Cwd           string              `json:"cwd"`
 	ConfigFile    string              `json:"configFile,omitempty"`
@@ -31,9 +38,33 @@ type batteryWorkspace struct {
 
 func (*batteryWorkspace) snapshotName() string { return "FrozenWorkspace" }
 
-func (p *batteryWorkspace) snapshotEdges(visit snapshotEdgeVisitor) error {
+func (p *batteryWorkspace) checkBacking() error {
 	if p.Git.Empty() == p.Directory.Empty() {
 		return fmt.Errorf("checkpoint workspace requires exactly one base")
+	}
+	if p.Image != nil && (p.Git.Empty() || !p.Changes.Empty()) || p.Overlay && p.Image == nil {
+		return fmt.Errorf("inconsistent checkpoint workspace image and base")
+	}
+	return nil
+}
+
+func (p *batteryWorkspace) snapshotImages(visit func(oci.Descriptor, int) error) error {
+	if err := p.checkBacking(); err != nil {
+		return err
+	}
+	if p.Image != nil {
+		layers := 1
+		if p.Overlay {
+			layers++
+		}
+		return visit(*p.Image, layers)
+	}
+	return nil
+}
+
+func (p *batteryWorkspace) snapshotEdges(visit snapshotEdgeVisitor) error {
+	if err := p.checkBacking(); err != nil {
+		return err
 	}
 	for _, slot := range []struct {
 		edge *snapshotEdge
@@ -145,6 +176,10 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 		return nil, err
 	}
 	var err error
+	overlay, hasOverlay := ws.Source().(*WorkspaceSourceOverlay)
+	if hasOverlay && (len(overlay.TouchedPaths) != 0 || len(overlay.SeededPaths) != 0 || overlay.Changes.Self() == nil) {
+		return nil, fmt.Errorf("incomplete or host-backed checkpoint workspace overlay")
+	}
 	switch base := ws.BaseSource().(type) {
 	case *WorkspaceSourceGitRef:
 		// The source stores a Result, but the projection needs its class.
@@ -160,6 +195,15 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint workspace Git base: %w", err)
 		}
+		pinned, err := pinnedWorkspaceTree(ctx, w.srv, ref)
+		if err != nil {
+			return nil, err
+		}
+		image, err := w.gitWorkspaceImage(ctx, pinned, ws.rootfs, overlay)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint workspace image: %w", err)
+		}
+		p.Image, p.Overlay = &image, hasOverlay
 	case *WorkspaceSourceDirectory:
 		if err := checkBatteryWorkspaceDir(ctx, base.Root); err != nil {
 			return nil, err
@@ -171,14 +215,11 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 	default:
 		return nil, fmt.Errorf("unsupported checkpoint workspace base %T", base)
 	}
-	if o, ok := ws.Source().(*WorkspaceSourceOverlay); ok {
-		if len(o.TouchedPaths) != 0 || len(o.SeededPaths) != 0 || o.Changes.Self() == nil {
-			return nil, fmt.Errorf("incomplete or host-backed checkpoint workspace overlay")
-		}
-		if err := checkBatteryWorkspaceChanges(ctx, o.Changes); err != nil {
+	if hasOverlay && p.Image == nil {
+		if err := checkBatteryWorkspaceChanges(ctx, overlay.Changes); err != nil {
 			return nil, err
 		}
-		p.Changes, err = w.edge(ctx, o.Changes)
+		p.Changes, err = w.edge(ctx, overlay.Changes)
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint workspace changes: %w", err)
 		}
@@ -190,8 +231,8 @@ func (r *BatteryReader) workspace(ctx context.Context, p *batteryWorkspace) (out
 	if err := p.validatePaths(); err != nil {
 		return out, err
 	}
-	if p.Git.Empty() == p.Directory.Empty() {
-		return out, fmt.Errorf("checkpoint workspace requires exactly one base")
+	if err := p.checkBacking(); err != nil {
+		return out, err
 	}
 	ws := &Workspace{Cwd: p.Cwd, ConfigFile: p.ConfigFile, LockFile: p.LockFile, selectedEnv: p.SelectedEnv, moduleClients: cloneSnapshotModuleClients(p.ModuleClients)}
 	if !p.Git.Empty() {
@@ -201,8 +242,14 @@ func (r *BatteryReader) workspace(ctx context.Context, p *batteryWorkspace) (out
 		}
 		ws.source = NewWorkspaceSourceGitRef(ref.Result)
 		ws.Address = "git-ref://" + ref.Self().Ref.SHA
-		if err := r.srv.Select(ctx, ref, &ws.rootfs, dagql.Selector{Field: "tree", Args: []dagql.NamedInput{{Name: "discardGitDir", Value: dagql.Boolean(true)}}}); err != nil {
-			return out, fmt.Errorf("restore workspace Git tree: %w", err)
+		ws.rootfs, err = pinnedWorkspaceTree(ctx, r.srv, ref)
+		if err != nil {
+			return out, err
+		}
+		if p.Image != nil {
+			if err := r.restoreGitWorkspaceImage(ctx, ws, p); err != nil {
+				return out, err
+			}
 		}
 	} else {
 		dir, err := thawEdge[*Directory](ctx, r, p.Directory)
