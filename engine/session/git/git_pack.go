@@ -69,9 +69,11 @@ func (s GitAttachable) CheckoutState(ctx context.Context, req *CheckoutStateRequ
 		return newCheckoutStateErrorResponse(UNKNOWN, err.Error()), nil
 	}
 
-	return &CheckoutStateResponse{
-		Result: &CheckoutStateResponse_StateDigest{StateDigest: state.digest()},
-	}, nil
+	res := &CheckoutStateResponse{Result: &CheckoutStateResponse_StateDigest{StateDigest: state.digest()}}
+	if req.IncludeOpeningBase {
+		res.HeadSha, res.Remotes, res.UpstreamRemote = state.headSHA, state.remotes, state.upstreamRemote
+	}
+	return res, nil
 }
 
 // PackCheckout packs a local checkout's repository into a git bundle of HEAD

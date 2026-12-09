@@ -153,6 +153,14 @@ func (s *workspaceSchema) checkpointClientLocal(
 		return inst, fmt.Errorf("workspace snapshot engine client: %w", err)
 	}
 
+	if core.IsOpeningBaseProbe(ctx) {
+		state, err := bk.GitOpeningBase(clientCtx, ws.HostPath())
+		if err != nil {
+			return inst, fmt.Errorf("read opening checkout HEAD: %w", err)
+		}
+		return s.openingGitBase(clientCtx, srv, ws, state)
+	}
+
 	// Zero limits use the capture service defaults (16 MiB per untracked file,
 	// 64 MiB total, 4096 files). Untracked paths are approved interactively.
 	policy := &gitsession.CaptureGitPolicy{MaxTotalBytes: 256 << 20}
@@ -172,9 +180,6 @@ func (s *workspaceSchema) checkpointClientLocal(
 		var approvalErr *engineutil.GitCaptureApprovalError
 		if !errors.As(err, &approvalErr) {
 			break
-		}
-		if core.IsCleanOpeningCapture(ctx) {
-			return inst, errors.New("opening checkout needs approval; refusing noninteractive checkpoint capture")
 		}
 		if policy.DropUntracked {
 			return inst, fmt.Errorf("client did not honor dropping untracked files; upgrade the dagger CLI")
@@ -198,12 +203,6 @@ func (s *workspaceSchema) checkpointClientLocal(
 		return inst, fmt.Errorf("client included untracked files despite Drop; upgrade the dagger CLI")
 	}
 
-	if core.IsCleanOpeningCapture(ctx) {
-		remote, err := gitutil.ParseURL(metadata.RemoteUrl)
-		if err != nil || remote.Scheme != gitutil.HTTPSProtocol || remote.User != nil || metadata.WorktreeSha != "" || len(bundle) != 0 || metadata.BaseSha != metadata.HeadSha {
-			return inst, errors.New("local checkpoint requires a clean public HTTPS checkout")
-		}
-	}
 	clientCtx, err = withCapturedCheckoutSSHAuth(clientCtx, bk, caller, metadata.RemoteUrl)
 	if err != nil {
 		return inst, fmt.Errorf("prepare workspace snapshot SSH authentication: %w", err)
@@ -224,6 +223,67 @@ func (s *workspaceSchema) checkpointClientLocal(
 	registerCheckpointHostHistory(clientCtx, query, ws, inst.Self(), metadata, len(bundle) != 0)
 
 	return inst, nil
+}
+
+// openingGitBase reconstructs *only* the pristine HEAD that a local opening
+// descriptor compares. Never capture the worktree here: it is neither the
+// agent's saved overlay nor proof that an immutable commit has changed.
+func (s *workspaceSchema) openingGitBase(ctx context.Context, srv *dagql.Server, ws *core.Workspace, state *gitsession.CheckoutStateResponse) (inst dagql.ObjectResult[*core.Workspace], _ error) {
+	remote, err := openingGitRemote(state)
+	if err != nil {
+		return inst, err
+	}
+	if err := core.CheckOpeningBaseIdentity(ctx, state.HeadSha, remote.Url); err != nil {
+		return inst, err
+	}
+	// Select the same immutable repository and ref that an ordinary public
+	// capture resolved, bypassing Query.git's visibility/credential discovery.
+	// All selectors come from this checkout, including its choice of remote.
+	var repo dagql.ObjectResult[*core.GitRepository]
+	if err := srv.Select(ctx, srv.Root(), &repo, dagql.Selector{Field: "__gitRepository", Args: []dagql.NamedInput{
+		{Name: "url", Value: dagql.String(remote.Url)}, {Name: "keepGitDir", Value: dagql.Opt(dagql.Boolean(true))},
+	}}); err != nil {
+		return inst, err
+	}
+	repo, err = s.checkpointCapturedGitRemotes(ctx, srv, repo, &gitsession.CaptureGitMetadata{
+		HasRemoteMetadata: true, Remotes: state.Remotes, UpstreamRemote: state.UpstreamRemote,
+	})
+	if err != nil {
+		return inst, err
+	}
+	if err := srv.Select(ctx, repo, &inst, dagql.Selector{Field: "ref", Args: []dagql.NamedInput{
+		{Name: "name", Value: dagql.String(state.HeadSha)},
+	}}, dagql.Selector{Field: "asWorkspace", Args: []dagql.NamedInput{{Name: "cwd", Value: dagql.String(ws.Cwd)}}}); err != nil {
+		return inst, err
+	}
+	env, _ := selectedWorkspaceEnv(ctx, ws)
+	return checkpointWorkspaceMetadataComposition(ctx, srv, inst, ws, env)
+}
+
+// Select the checkout's upstream, or origin for a detached/untracked branch.
+// Never try URLs from a receipt or consult a remote to find a matching SHA.
+func openingGitRemote(state *gitsession.CheckoutStateResponse) (*gitsession.CheckoutRemote, error) {
+	if len(state.GetHeadSha()) != 40 || !core.IsFullGitSHA(state.GetHeadSha()) {
+		return nil, errors.New("opening checkout HEAD unavailable; a committed SHA-1 checkout and current CLI are required")
+	}
+	name := state.UpstreamRemote
+	if name == "" {
+		name = "origin"
+		if len(state.Remotes) == 1 {
+			name = state.Remotes[0].GetName()
+		}
+	}
+	for _, r := range state.Remotes {
+		if r == nil || r.Name != name || name == "" {
+			continue
+		}
+		u, err := gitutil.ParseURL(r.Url)
+		if err != nil || u.Scheme != gitutil.HTTPSProtocol || u.Host == "" || u.User != nil || strings.ContainsAny(r.Url, "?#") {
+			return nil, errors.New("opening checkout requires an unauthenticated HTTPS fetch remote")
+		}
+		return r, nil
+	}
+	return nil, errors.New("opening checkout has no configured upstream or unambiguous fetch remote")
 }
 
 // withCapturedCheckoutSSHAuth prepares SSH authentication for reconstructing

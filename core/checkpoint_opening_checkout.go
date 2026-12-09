@@ -12,7 +12,7 @@ import (
 	"github.com/opencontainers/go-digest"
 )
 
-// Local receipts can depend on the opening client's matching, clean checkout.
+// Local receipts can depend on the opening client's matching immutable HEAD.
 // No string in this descriptor is a path, URL, result ID or executable recipe.
 // In particular a gitlink never authorizes fetching its repository on restore.
 type checkpointCheckoutMatch struct {
@@ -21,14 +21,27 @@ type checkpointCheckoutMatch struct {
 	State  digest.Digest `json:"state"`
 }
 
-type cleanOpeningCaptureKey struct{}
+type openingBaseKey struct{}
 
-// IsCleanOpeningCapture reports whether a snapshot is probing the opening
-// checkout for a local checkpoint. This probe must never prompt for files or
-// rebind private Git authentication.
-func IsCleanOpeningCapture(ctx context.Context) bool {
-	ok, _ := ctx.Value(cleanOpeningCaptureKey{}).(bool)
+// IsOpeningBaseProbe distinguishes checking a committed checkout base from
+// importing a working tree. The former must not prompt or discover credentials.
+func IsOpeningBaseProbe(ctx context.Context) bool {
+	_, ok := ctx.Value(openingBaseKey{}).(checkpointCheckoutMatch)
 	return ok
+}
+
+// CheckOpeningBaseIdentity compares an independently selected destination
+// before materializing its Git tree. Neither SHA nor origin in the receipt
+// is an input to Git resolution.
+func CheckOpeningBaseIdentity(ctx context.Context, sha, remote string) error {
+	want, _ := ctx.Value(openingBaseKey{}).(checkpointCheckoutMatch)
+	if want.SHA != "" && want.SHA != sha {
+		return errors.New("opening checkout HEAD does not match checkpoint")
+	}
+	if want.Origin != "" && digest.FromString(workspace.NormalizeGitRemote(remote)) != want.Origin {
+		return errors.New("opening checkout remote does not match checkpoint")
+	}
+	return nil
 }
 
 type checkpointOpeningCheckout struct {
@@ -97,7 +110,7 @@ func (o *checkpointOpeningCheckout) resolve(ctx context.Context, srv *dagql.Serv
 	if err := want.validate(); err != nil {
 		return v, err
 	}
-	if _, err := o.snapshot(ctx, srv); err != nil {
+	if _, err := o.snapshot(context.WithValue(ctx, openingBaseKey{}, want), srv); err != nil {
 		return v, err
 	}
 	if o.match != want {
@@ -120,8 +133,10 @@ func (o *checkpointOpeningCheckout) snapshot(ctx context.Context, srv *dagql.Ser
 		}
 		// The live workspace's user-config key names origin, not necessarily
 		// the remote its branch tracks. Compare the actual captured remote.
-		probeCtx := context.WithValue(ctx, cleanOpeningCaptureKey{}, true)
-		if err := srv.Select(probeCtx, live, &v, dagql.Selector{Field: "withUserConfig"}, dagql.Selector{Field: "snapshot"}); err != nil {
+		if !IsOpeningBaseProbe(ctx) {
+			ctx = context.WithValue(ctx, openingBaseKey{}, checkpointCheckoutMatch{})
+		}
+		if err := srv.Select(ctx, live, &v, dagql.Selector{Field: "withUserConfig"}, dagql.Selector{Field: "snapshot"}); err != nil {
 			return v, fmt.Errorf("snapshot opening checkout: %w", err)
 		}
 		match, err := checkoutMatch(ctx, v.Self())

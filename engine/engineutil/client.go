@@ -543,39 +543,49 @@ var ErrGitUncommittedUnsupported = errors.New("client cannot pack git worktrees"
 //
 // A checkout that is not a git repository reports gitutil.ErrGitNoRepo.
 func (c *Client) GitCheckoutState(ctx context.Context, checkoutPath string) (string, error) {
+	res, err := c.gitCheckoutState(ctx, checkoutPath, false)
+	return res.GetStateDigest(), err
+}
+
+// GitOpeningBase asks for local HEAD and routing, never a capture or a pack.
+func (c *Client) GitOpeningBase(ctx context.Context, checkoutPath string) (*git.CheckoutStateResponse, error) {
+	return c.gitCheckoutState(ctx, checkoutPath, true)
+}
+
+func (c *Client) gitCheckoutState(ctx context.Context, checkoutPath string, opening bool) (*git.CheckoutStateResponse, error) {
 	md, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	caller, err := c.GetHostServiceCaller(ctx, md.ClientID)
 	if err != nil {
-		return "", fmt.Errorf("failed to get client caller for %q: %w", md.ClientID, err)
+		return nil, fmt.Errorf("failed to get client caller for %q: %w", md.ClientID, err)
 	}
 	if !caller.Supports(checkoutStateMethod) {
-		return "", ErrGitPackUnsupported
+		return nil, ErrGitPackUnsupported
 	}
 
 	response, err := git.NewGitClient(caller.Conn()).CheckoutState(ctx, &git.CheckoutStateRequest{
-		CheckoutPath: checkoutPath,
+		CheckoutPath: checkoutPath, IncludeOpeningBase: opening,
 	})
 	if err != nil {
-		return "", fmt.Errorf("failed to query git checkout state: %w", err)
+		return nil, fmt.Errorf("failed to query git checkout state: %w", err)
 	}
 
 	switch result := response.Result.(type) {
 	case *git.CheckoutStateResponse_StateDigest:
-		return result.StateDigest, nil
+		return response, nil
 	case *git.CheckoutStateResponse_Error:
 		switch result.Error.Type {
 		case git.NOT_A_REPO:
-			return "", fmt.Errorf("%s: %w", result.Error.Message, gitutil.ErrGitNoRepo)
+			return nil, fmt.Errorf("%s: %w", result.Error.Message, gitutil.ErrGitNoRepo)
 		case git.NOT_FOUND:
-			return "", fmt.Errorf("%s: %w", result.Error.Message, ErrGitPackUnsupported)
+			return nil, fmt.Errorf("%s: %w", result.Error.Message, ErrGitPackUnsupported)
 		default:
-			return "", errors.New(result.Error.Message)
+			return nil, errors.New(result.Error.Message)
 		}
 	default:
-		return "", fmt.Errorf("unexpected response type")
+		return nil, fmt.Errorf("unexpected response type")
 	}
 }
 

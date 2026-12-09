@@ -95,6 +95,7 @@ message GitConfigEntry {
 // (PackCheckout) when its refs actually move.
 message CheckoutStateRequest {
   string checkout_path = 1;
+  bool include_opening_base = 2;
 }
 
 message CheckoutStateResponse {
@@ -102,6 +103,11 @@ message CheckoutStateResponse {
     string state_digest = 1;
     ErrorInfo error = 2;
   }
+  // Immutable base identity for a local agent checkpoint. Read with the
+  // checkout's own Git, without scanning the worktree or contacting remotes.
+  string head_sha = 3;
+  repeated CheckoutRemote remotes = 4;
+  string upstream_remote = 5;
 }
 
 // PackCheckoutRequest asks the client to pack a local checkout's repository

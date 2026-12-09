@@ -142,6 +142,44 @@ func TestCheckoutStateDigestStableAndChanges(t *testing.T) {
 	require.NotEqual(t, afterTag, afterDetach, "detaching HEAD must change the digest")
 }
 
+// An opening probe after Ctrl+S or a host edit must return committed HEAD,
+// not a capture of the new worktree or a fresh advertisement from a remote.
+func TestCheckoutStateOpeningBase(t *testing.T) {
+	skipIfNoGit(t)
+	repo, home := initRepo(t, "main")
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file") // no network, even by accident
+	commitFile(t, repo, home, "tracked", "initial", "base")
+	gitCmd(t, home, repo, "remote", "add", "origin", "https://example.invalid/project")
+	probe := func() *CheckoutStateResponse {
+		res, err := (GitAttachable{}).CheckoutState(t.Context(), &CheckoutStateRequest{CheckoutPath: repo, IncludeOpeningBase: true})
+		require.NoError(t, err)
+		require.Nil(t, res.GetError())
+		return res
+	}
+	base := probe()
+	require.Equal(t, gitCmd(t, home, repo, "rev-parse", "HEAD"), base.HeadSha)
+	require.Equal(t, "https://example.invalid/project", base.Remotes[0].Url)
+
+	// A generated tracked file, a file exported by the agent and an unrelated
+	// untracked file are all outside the immutable base. Preserve all three.
+	for path, content := range map[string]string{"tracked": "regenerated", "agent": "saved", "unrelated": "local"} {
+		require.NoError(t, os.WriteFile(filepath.Join(repo, path), []byte(content), 0600))
+	}
+	gitCmd(t, home, repo, "add", "agent")
+	require.Equal(t, base, probe())
+	for path, content := range map[string]string{"tracked": "regenerated", "agent": "saved", "unrelated": "local"} {
+		got, err := os.ReadFile(filepath.Join(repo, path))
+		require.NoError(t, err)
+		require.Equal(t, content, string(got))
+	}
+	gitCmd(t, home, repo, "commit", "-m", "host moved HEAD")
+	require.NotEqual(t, base.HeadSha, probe().HeadSha)
+	gitCmd(t, home, repo, "remote", "set-url", "origin", "https://example.invalid/other")
+	require.NotEqual(t, base.Remotes, probe().Remotes)
+}
+
 func TestCheckoutStateWorktree(t *testing.T) {
 	skipIfNoGit(t)
 
