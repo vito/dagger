@@ -42,9 +42,14 @@ source = %q
 
 func batteryConnect(ctx context.Context, t *testctx.T, endpoint string, sink *agentTraceSink) *dagger.Client {
 	t.Helper()
-	// Use the from-source CLI in a new subprocess, with no trace, config or
-	// checkout from the test runner. Do not silently reuse its nested session.
-	cfg := engineconn.Config{RunnerHost: endpoint, Workdir: t.TempDir(), SkipWorkspaceModules: true}
+	return isolatedWorkspaceClient(ctx, t, endpoint, t.TempDir(), sink)
+}
+
+func isolatedWorkspaceClient(ctx context.Context, t *testctx.T, endpoint, workdir string, sink *agentTraceSink) *dagger.Client {
+	t.Helper()
+	// Use the from-source CLI in a new subprocess with no credentials or
+	// inherited nested session. Only the explicit checkout is in scope.
+	cfg := engineconn.Config{RunnerHost: endpoint, Workdir: workdir, SkipWorkspaceModules: true}
 	for _, e := range os.Environ() {
 		k, _, _ := strings.Cut(e, "=")
 		if k != "PATH" && k != "_EXPERIMENTAL_DAGGER_CLI_BIN" && k != "TMPDIR" {
