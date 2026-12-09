@@ -69,14 +69,79 @@ func (s GitAttachable) CheckoutState(ctx context.Context, req *CheckoutStateRequ
 		return newCheckoutStateErrorResponse(UNKNOWN, err.Error()), nil
 	}
 
-	res := &CheckoutStateResponse{Result: &CheckoutStateResponse_StateDigest{StateDigest: state.digest()}}
-	if req.IncludeOpeningBase {
-		res.HeadSha, res.Remotes, res.UpstreamRemote = state.headSHA, state.remotes, state.upstreamRemote
+	readState := func(state checkoutState) (*CheckoutStateResponse, error) {
+		if req.IncludeOpeningBase {
+			return state.openingBase(ctx, req.CheckoutPath)
+		}
+		return &CheckoutStateResponse{Result: &CheckoutStateResponse_StateDigest{StateDigest: state.digest()}}, nil
 	}
+	first, err := readState(state)
+	if err != nil {
+		return newCheckoutStateErrorResponse(UNKNOWN, "cannot inspect opening checkout routing"), nil
+	}
+	if !req.IncludeOpeningBase && len(req.VerifyPaths) == 0 {
+		return first, nil
+	}
+	var pathsMatch bool
 	if len(req.VerifyPaths) != 0 {
-		res.PathsMatchHead, err = checkpointInputsClean(ctx, req.CheckoutPath, state.headSHA, req.VerifyPaths)
+		pathsMatch, err = checkpointInputsClean(ctx, req.CheckoutPath, state.headSHA, req.VerifyPaths)
 		if err != nil {
 			return newCheckoutStateErrorResponse(UNKNOWN, "cannot verify checkpoint module inputs"), nil
+		}
+	}
+	// The attachable lock excludes our own writers, not host Git commands.
+	// Detect a concurrent switch of HEAD, tracking refs, or routing.
+	again, err := collectCheckoutState(ctx, req.CheckoutPath)
+	if err == nil {
+		last, err := readState(again)
+		if err == nil && first.Equal(last) {
+			last.PathsMatchHead = pathsMatch
+			return last, nil
+		}
+	}
+	return newCheckoutStateErrorResponse(UNKNOWN, "opening checkout changed during inspection; retry"), nil
+}
+
+// openingBase selects the configured public base without consulting any
+// advertisement. Local remote-tracking refs may be stale; the engine must
+// compare the full selected base and refuse a mismatch, never try another URL.
+func (state checkoutState) openingBase(ctx context.Context, checkout string) (*CheckoutStateResponse, error) {
+	res := &CheckoutStateResponse{
+		Result:  &CheckoutStateResponse_StateDigest{StateDigest: state.digest()},
+		HeadSha: state.headSHA, Remotes: state.remotes, UpstreamRemote: state.upstreamRemote,
+	}
+	if len(state.remotes) == 0 || state.headSHA == "" {
+		return res, nil
+	}
+	preferred := state.remotes[0].Name
+	if len(state.remotes) > 1 {
+		// The branch may track origin but publish its commits to a fork.
+		// Prefer positive local evidence of a remote carrying this HEAD.
+		ordered := orderedCaptureRemotes(ctx, checkout)
+		if len(ordered) == 0 {
+			return res, nil
+		}
+		preferred = ordered[0]
+		out, err := runHostGitBytes(ctx, checkout, captureLocalOnlyEnv, nil, "for-each-ref", "--format=%(refname)", "--points-at="+state.headSHA, "refs/remotes/")
+		if err != nil {
+			return nil, err
+		}
+		names := "\n" + string(out)
+		for _, name := range ordered {
+			if strings.Contains(names, "\nrefs/remotes/"+name+"/") {
+				preferred = name
+				break
+			}
+		}
+	}
+	for _, r := range res.Remotes {
+		if r.Name == preferred {
+			// Capture records the selected push route after sanitizing it.
+			// Other routes keep checkoutRemoteMetadata's stricter omission.
+			var err error
+			r.PushUrl, err = capturePushURL(ctx, checkout, r.Name, r.Url)
+			res.OpeningRemote = r.Name
+			return res, err
 		}
 	}
 	return res, nil

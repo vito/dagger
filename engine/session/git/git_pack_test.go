@@ -210,6 +210,21 @@ func TestCheckoutStateOpeningBase(t *testing.T) {
 	require.NotEqual(t, base.HeadSha, probe().HeadSha)
 	gitCmd(t, home, repo, "remote", "set-url", "origin", "https://example.invalid/other")
 	require.NotEqual(t, base.Remotes, probe().Remotes)
+
+	// While tracking origin the branch may publish its HEAD only to a fork.
+	// Use the locally observed ref and sanitize the selected push route just
+	// as capture does; never query the remote or copy userinfo into metadata.
+	gitCmd(t, home, repo, "remote", "add", "fork", "https://example.invalid/fork")
+	gitCmd(t, home, repo, "update-ref", "refs/remotes/fork/main", "HEAD")
+	gitCmd(t, home, repo, "update-ref", "refs/remotes/origin/main", base.HeadSha)
+	gitCmd(t, home, repo, "branch", "--set-upstream-to=origin/main")
+	gitCmd(t, home, repo, "config", "remote.fork.pushurl", "https://username:fake@example.invalid/push")
+	routed := probe()
+	require.Equal(t, "origin", routed.UpstreamRemote)
+	require.Equal(t, "fork", routed.OpeningRemote)
+	require.NotContains(t, routed.String(), "username")
+	require.NotContains(t, routed.String(), "fake")
+	require.Equal(t, "https://example.invalid/push", routed.Remotes[0].PushUrl)
 }
 
 func TestCheckoutStateWorktree(t *testing.T) {

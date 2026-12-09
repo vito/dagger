@@ -257,22 +257,20 @@ func (s *workspaceSchema) openingGitBase(ctx context.Context, srv *dagql.Server,
 		return inst, err
 	}
 	env, _ := selectedWorkspaceEnv(ctx, ws)
-	return checkpointWorkspaceMetadataComposition(ctx, srv, inst, ws, env)
+	// Use the config/lock paths detected in HEAD. A fresh client may have
+	// discovered different paths after a tracked lockfile was added/removed.
+	metadata := ws.Clone()
+	metadata.ConfigFile, metadata.LockFile = inst.Self().ConfigFile, inst.Self().LockFile
+	return checkpointWorkspaceMetadataComposition(ctx, srv, inst, metadata, env)
 }
 
-// Select the checkout's upstream, or origin for a detached/untracked branch.
-// Never try URLs from a receipt or consult a remote to find a matching SHA.
+// Validate the independently selected local fetch route. Never try URLs from
+// a receipt or consult a remote to find a matching SHA.
 func openingGitRemote(state *gitsession.CheckoutStateResponse) (*gitsession.CheckoutRemote, error) {
 	if len(state.GetHeadSha()) != 40 || !core.IsFullGitSHA(state.GetHeadSha()) {
 		return nil, errors.New("opening checkout HEAD unavailable; a committed SHA-1 checkout and current CLI are required")
 	}
-	name := state.UpstreamRemote
-	if name == "" {
-		name = "origin"
-		if len(state.Remotes) == 1 {
-			name = state.Remotes[0].GetName()
-		}
-	}
+	name := state.OpeningRemote
 	for _, r := range state.Remotes {
 		if r == nil || r.Name != name || name == "" {
 			continue

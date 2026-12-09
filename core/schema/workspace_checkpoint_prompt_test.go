@@ -12,18 +12,18 @@ func TestOpeningGitRemote(t *testing.T) {
 	const sha = "0123456789abcdef0123456789abcdef01234567"
 	origin := &gitsession.CheckoutRemote{Name: "origin", Url: "https://example.org/upstream", PushUrl: "git@example.org:upstream"}
 	fork := &gitsession.CheckoutRemote{Name: "fork", Url: "https://example.org/fork"}
-	s := &gitsession.CheckoutStateResponse{HeadSha: sha, Remotes: []*gitsession.CheckoutRemote{origin, fork}, UpstreamRemote: "fork"}
+	s := &gitsession.CheckoutStateResponse{HeadSha: sha, Remotes: []*gitsession.CheckoutRemote{origin, fork}, OpeningRemote: "fork"}
 	r, err := openingGitRemote(s)
 	require.NoError(t, err)
 	require.Same(t, fork, r)
-	s.UpstreamRemote = ""
+	s.OpeningRemote = "origin"
 	r, err = openingGitRemote(s)
 	require.NoError(t, err)
 	require.Same(t, origin, r)
-	s.UpstreamRemote = "missing"
+	s.OpeningRemote = "missing"
 	_, err = openingGitRemote(s)
 	require.ErrorContains(t, err, "no configured upstream")
-	s.UpstreamRemote = "origin"
+	s.OpeningRemote = "origin"
 	for _, bad := range []string{"", "ssh://git@example.org/repo", "https://user:secret@example.org/repo", "https://example.org/repo?token=secret"} {
 		origin.Url = bad
 		_, err = openingGitRemote(s)

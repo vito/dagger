@@ -113,6 +113,7 @@ message CheckoutStateResponse {
   string upstream_remote = 5;
   // Explicit acknowledgement: an older client ignores verify_paths.
   bool paths_match_head = 6;
+  string opening_remote = 7; // preferred fetch remote for HEAD, selected entirely locally
 }
 
 // PackCheckoutRequest asks the client to pack a local checkout's repository
