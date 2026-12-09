@@ -156,6 +156,10 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 // snap is a private parentless snapshot whose whole contents have already
 // been checked against spec. Borrow it for export, never publish a live row.
 func (w *BatteryWriter) freezeSnapshot(ctx context.Context, snap bkcache.ImmutableRef, platform Platform, spec batteryFilesystem) (dagql.AnyObjectResult, error) {
+	return w.freezeSnapshotProjection(ctx, snap, platform, spec, batteryProjectionKey{})
+}
+
+func (w *BatteryWriter) freezeSnapshotProjection(ctx context.Context, snap bkcache.ImmutableRef, platform Platform, spec batteryFilesystem, key batteryProjectionKey) (dagql.AnyObjectResult, error) {
 	d := &Directory{Platform: platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
 	d.SetPath("/")
 	d.SetSnapshot(snap)
@@ -191,6 +195,9 @@ func (w *BatteryWriter) freezeSnapshot(ctx context.Context, snap bkcache.Immutab
 		return nil, err
 	}
 	w.required[spec.Bundle] = true
+	if layers := bundle.Outputs[0].Chain.Layers; len(layers) == 1 {
+		w.next.record(key, batteryProjection{bundle: spec.Bundle, layer: layers[0].Descriptor.Digest})
+	}
 	return freezePayload(ctx, w, &spec)
 }
 

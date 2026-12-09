@@ -15,12 +15,13 @@ import (
 // Frozen values live in a private serialization schema. Live tools and
 // restored conversation values belong to srv, not to that schema.
 type BatteryWriter struct {
-	store       *agentcheckpoint.Store
-	required    map[digest.Digest]bool
-	srv, frozen *dagql.Server
-	graphCache  *dagql.Cache
-	seen        map[uint64]snapshotEdge
-	visiting    map[uint64]bool
+	store          *agentcheckpoint.Store
+	required       map[digest.Digest]bool
+	srv, frozen    *dagql.Server
+	graphCache     *dagql.Cache
+	seen           map[uint64]snapshotEdge
+	visiting       map[uint64]bool
+	previous, next batteryProjections
 }
 type BatteryReader struct {
 	store agentcheckpoint.BlobReader

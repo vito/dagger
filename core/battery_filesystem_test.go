@@ -109,7 +109,7 @@ func TestBatteryGitExportLifetime(t *testing.T) {
 	checkpointDir := filepath.Join(t.TempDir(), "checkpoints")
 	store, err := agentcheckpoint.Open(checkpointDir)
 	require.NoError(t, err)
-	w := &BatteryWriter{srv: srv, frozen: frozen, graphCache: graph, store: store, required: map[digest.Digest]bool{}}
+	w := &BatteryWriter{srv: srv, frozen: frozen, graphCache: graph, store: store, required: map[digest.Digest]bool{}, next: batteryProjections{}}
 	borrowed, err := source.Manager.GetBySnapshotID(ctx, base.SnapshotID())
 	require.NoError(t, err)
 	selected := attachTransferObject(t, ctx, cache, srv, "save", "selected", partTestDirectory(borrowed, "/selected"))
@@ -160,6 +160,32 @@ func TestBatteryGitExportLifetime(t *testing.T) {
 			require.ErrorIs(t, err, errdefs.ErrNotFound)
 		}
 		require.Equal(t, before, batteryExportSessionRows(t, cache, "save"))
+		if !fail {
+			// The producer snapshot and lease have been collected. The
+			// exact live input still projects without creating another pack.
+			key := projectionKey(obj, "git-pack")
+			p := w.next[key]
+			require.NotEmpty(t, p.bundle)
+			require.NotEmpty(t, p.layer)
+			parts := []digest.Digest{p.bundle, p.layer}
+			rev, err := store.Commit(ctx, "pack", "", nil, parts)
+			require.NoError(t, err)
+			ars := NewAgentRuntimes()
+			ars.rememberProjections("pack", rev, w)
+			rev, _, err = store.Load(ctx, "pack")
+			require.NoError(t, err)
+			reuse := &BatteryWriter{frozen: frozen, graphCache: graph, store: store, previous: ars.previousProjections("pack", rev), next: batteryProjections{}, required: map[digest.Digest]bool{}}
+			tracker.committed = nil
+			_, err = reuse.gitRef(ctx, obj)
+			require.NoError(t, err)
+			require.Empty(t, tracker.committed)
+			require.Equal(t, p, reuse.next[key])
+			require.Equal(t, map[digest.Digest]bool{p.bundle: true, p.layer: true}, reuse.required)
+			// Bytes removed after the previous load cannot pass publication.
+			require.NoError(t, os.Remove(filepath.Join(checkpointDir, "blobs", p.layer.Encoded())))
+			_, err = store.Commit(ctx, "pack", rev, nil, parts)
+			require.ErrorIs(t, err, agentcheckpoint.ErrCorrupt)
+		}
 	}
 }
 

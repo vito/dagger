@@ -374,6 +374,8 @@ type AgentRuntimes struct {
 	closeMu     sync.Mutex
 	closing     bool
 	incarnation string
+	// Writer-only projection hints for the previous successful battery save.
+	batteryMemo batterySaveMemo // guarded by mu
 	// controlTorn records, under closeMu, why teardown closed the publishers
 	// without a fixed cut. No later expectation witness can be trusted.
 	controlTorn error

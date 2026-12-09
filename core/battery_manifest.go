@@ -80,7 +80,11 @@ func SaveBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	w := &BatteryWriter{graphCache: graph, srv: srv, frozen: s, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
+	ars, err := q.Agents(ctx)
+	if err != nil {
+		return "", err
+	}
+	w := &BatteryWriter{previous: ars.previousProjections(name, prev), next: batteryProjections{}, graphCache: graph, srv: srv, frozen: s, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
 	p, err := CaptureBatteryAgents(ctx, func(l dagql.ObjectResult[*LLM]) (snapshotEdge, error) { return w.edge(ctx, l) })
 	if err != nil {
 		return "", err
@@ -110,6 +114,9 @@ func SaveBattery(ctx context.Context, q *Query, name string) (string, error) {
 		return "", err
 	}
 	rev, err := store.Commit(ctx, name, prev, manifest, slices.Sorted(maps.Keys(w.required)))
+	if err == nil {
+		ars.rememberProjections(name, rev, w)
+	}
 	return rev.String(), err
 }
 func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
