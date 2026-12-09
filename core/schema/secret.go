@@ -110,7 +110,13 @@ func (s *secretSchema) secret(
 			return dagql.ObjectResult[*core.Secret]{}, fmt.Errorf("read secret %q: %w", args.URI, err)
 		}
 		concreteVal = &core.Secret{URIVal: args.URI, PlaintextVal: plaintext, PlaintextHeld: true}
-		handle = core.SecretHandleFromPlaintext(parent.Self().SecretSalt(), plaintext)
+		if core.IsRestoredBindingLoad(ctx) {
+			// A fresh grant lends exactly these held bytes. A content handle
+			// could alias an ordinary URI binding and run that provider again.
+			handle = dagql.SessionResourceHandle(digest.FromString("restored-secret:" + cryptorand.Text()))
+		} else {
+			handle = core.SecretHandleFromPlaintext(parent.Self().SecretSalt(), plaintext)
+		}
 	case args.CacheKey.Valid:
 		concreteVal = &core.Secret{URIVal: args.URI, SourceClientID: clientMetadata.ClientID}
 		handle = core.SecretHandleFromCacheKey(string(args.CacheKey.Value))
