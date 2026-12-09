@@ -43,8 +43,9 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 	var selected string
 	spec := batteryFilesystem{Kind: src.Type().Name()}
 	var platform Platform
-	switch v := src.Unwrap().(type) {
-	case *Directory:
+	switch d := src.(type) {
+	case dagql.ObjectResult[*Directory]:
+		v := d.Self()
 		if len(v.Services) > 0 {
 			return nil, fmt.Errorf("battery: service-bound Directory")
 		}
@@ -68,7 +69,8 @@ func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResul
 		if spec.Name == ".." {
 			return nil, fmt.Errorf("battery: invalid directory basename")
 		}
-	case *File:
+	case dagql.ObjectResult[*File]:
+		v := d.Self()
 		if len(v.Services) > 0 {
 			return nil, fmt.Errorf("battery: service-bound File")
 		}

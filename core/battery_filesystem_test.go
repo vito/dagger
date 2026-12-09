@@ -184,7 +184,20 @@ func TestBatteryStandaloneDirectory(t *testing.T) {
 	frozenSrv, err := frozenSchema(actx, q)
 	require.NoError(t, err)
 	w := BatteryWriter{srv: as, frozen: frozenSrv, store: s, required: map[digest.Digest]bool{}}
-	raw, err := w.filesystem(actx, obj)
+	// A present nullable result (for example Check.report) can resolve by
+	// handle to an ObjectResult whose inner value is itself a Directory
+	// result. Capture its typed Self, not the first wrapper's Unwrap.
+	nullable := dagql.NonNull(obj)
+	call := &dagql.ResultCall{Kind: dagql.ResultCallKindField, Field: "report", Type: dagql.NewResultCallType(nullable.Type())}
+	wrapped, err := a.GetOrInitCall(actx, "a", as, &dagql.CallRequest{ResultCall: call}, func(context.Context) (dagql.AnyResult, error) {
+		return dagql.NewResultForCall(nullable, call)
+	})
+	require.NoError(t, err)
+	id, err := wrapped.ID()
+	require.NoError(t, err)
+	loaded, err := as.Load(actx, id)
+	require.NoError(t, err)
+	raw, err := w.filesystem(actx, loaded)
 	require.NoError(t, err)
 	r := BatteryReader{srv: bs, store: s}
 	encoded, ok := dagql.UnwrapAs[*frozen[*batteryFilesystem]](raw)
