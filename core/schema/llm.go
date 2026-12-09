@@ -24,7 +24,13 @@ var _ SchemaResolvers = &llmSchema{}
 func (s llmSchema) Install(srv *dagql.Server) {
 	installAgentCheckpointDiscovery(srv)
 	dagql.Fields[*core.Query]{
-		dagql.Func("__agentCheckpointStart", func(ctx context.Context, q *core.Query, _ struct{}) (bool, error) {
+		dagql.Func("__agentCheckpointStart", func(ctx context.Context, q *core.Query, args struct {
+			WorkspaceBaselines bool `default:"false"`
+		}) (bool, error) {
+			// Older clients advance their baseline only locally.
+			if !args.WorkspaceBaselines {
+				return false, nil
+			}
 			return core.StartAgentCheckpoint(ctx, q)
 		}).DoNotCache("starts private local checkpointing").Reevaluate(),
 		dagql.Func("__agentCheckpointFlush", func(ctx context.Context, q *core.Query, _ struct{}) (string, error) {

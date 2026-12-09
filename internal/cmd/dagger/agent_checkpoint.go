@@ -28,14 +28,9 @@ func missingCheckpointField(err error, field string) bool {
 
 func startAgentCheckpoints(ctx context.Context, dag *dagger.Client) (bool, error) {
 	var res struct{ Enabled bool }
-	err := dag.Do(ctx, &dagger.Request{Query: `{enabled:__agentCheckpointStart}`}, &dagger.Response{Data: &res})
+	err := dag.Do(ctx, &dagger.Request{Query: `{enabled:__agentCheckpointStart(workspaceBaselines:true)}`}, &dagger.Response{Data: &res})
 	if missingCheckpointField(err, "__agentCheckpointStart") {
 		return false, nil
-	}
-	if err == nil && res.Enabled {
-		// Never promise a saveable checkpoint from a pre-baseline writer. Validate
-		// the protocol without reading any workspaces (including dormant workers).
-		err = dag.Do(ctx, &dagger.Request{Query: `{__agentCheckpointAgents @skip(if:true) {__agentWorkspaceBaseline {id}}}`}, &dagger.Response{})
 	}
 	return res.Enabled, err
 }
