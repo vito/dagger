@@ -15,6 +15,8 @@ type batteryModel struct{ model, provider string }
 // The selectors come from the destination, never the checkpoint. Empty
 // selectors request the destination's configured default; without this
 // explicit opt-in a reader or writer supports keyless recordings only.
+// History is preserved verbatim: a destination consuming provider-specific
+// content (e.g. signed thinking blocks) must support that content.
 func WithBatteryModel(ctx context.Context, model, provider string) context.Context {
 	return context.WithValue(ctx, batteryModelKey{}, batteryModel{model, provider})
 }
@@ -79,13 +81,23 @@ func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult
 	}
 	d := batteryConversation{Owner: l.OwnerAgentHandle, NoDefaultPrompt: l.disableDefaultSystemPrompt, MaxSteps: l.maxSteps, Messages: l.Messages}
 	_, local := ctx.Value(batteryModelKey{}).(batteryModel)
-	if !local || l.batteryRecordingOnly || new(LLMRouter).isRecording(l.model) {
+	if local {
+		// A default may be a recording, and a live provider may serve a
+		// model named recording-*. Classify the route, not the selector.
+		route, err := l.Route(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if _, recording := route.Client.(*RecordedResponseProvider); recording {
+			d.Model, d.Effort = route.Model, l.reasoningEffort
+		} else {
+			d.Live = true
+		}
+	} else {
 		if _, err := batteryRecordingEndpoint(l.model, l.provider, l.reasoningEffort); err != nil {
 			return nil, err
 		}
-		d.Model, d.Provider, d.Effort = l.model, l.provider, l.reasoningEffort
-	} else {
-		d.Live = true
+		d.Model, d.Effort = l.model, l.reasoningEffort
 	}
 	var err error
 	if m.workspace.Self() != nil {
@@ -146,6 +158,19 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 		// Endpoint (including credential lookup and tunnel construction)
 		// remains lazy until the restored agent actually needs inference.
 		l.model, l.provider = dst.model, dst.provider
+		if l.model == "" {
+			q, err := CurrentQuery(ctx)
+			if err != nil {
+				return out, err
+			}
+			l.model, l.provider, err = q.DefaultLLMRoute(ctx, l.provider)
+			if err != nil {
+				return out, err
+			}
+			if l.model == "" {
+				return out, fmt.Errorf("battery: no destination model configured")
+			}
+		}
 		route, err := l.Route(ctx)
 		if err != nil {
 			return out, fmt.Errorf("battery: destination model: %w", err)

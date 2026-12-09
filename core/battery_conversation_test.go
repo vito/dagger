@@ -40,7 +40,7 @@ func TestBatteryLiveConversation(t *testing.T) {
 		return ctx, env, q, srv
 	}
 	src, _, q, srv := newSession("source-session")
-	llm, err := q.NewLLM(src, "source-model", "source-provider")
+	llm, err := q.NewLLM(src, "recording-source-model", "openai")
 	require.NoError(t, err)
 	llm.Messages = llmTestHistory()
 	llm.reasoningEffort = "source-effort"
@@ -64,7 +64,23 @@ func TestBatteryLiveConversation(t *testing.T) {
 	require.NoError(t, decodeSnapshotJSON(wire, &snapshot))
 	require.True(t, snapshot.State.Live)
 
+	// A recording selected via the configured default must stay offline,
+	// even though its selector is empty rather than prefixed by recording/.
+	smd, err := engine.ClientMetadataFromContext(src)
+	require.NoError(t, err)
+	smd.LLMConfig.DefaultModel = "recording/W10="
+	defaultModel, err := batteryAttach(src, srv, llm.WithModel("", ""))
+	require.NoError(t, err)
+	row, err = w.conversation(WithBatteryModel(src, "", ""), defaultModel)
+	require.NoError(t, err)
+	recording := row.Unwrap().(*frozen[*batteryConversation]).State
+	require.False(t, recording.Live)
+	require.Equal(t, smd.LLMConfig.DefaultModel, recording.Model)
+
 	dst, env, _, srv := newSession("destination-session")
+	dmd, err := engine.ClientMetadataFromContext(dst)
+	require.NoError(t, err)
+	dmd.LLMConfig.DefaultModel = "claude" // alias must infer Anthropic before pinning
 	const uri = "env://ANTHROPIC_AUTH_TOKEN"
 	env.set(uri, "destination-token")
 	env.anthropic.BaseURL = "http://127.0.0.1:1"
@@ -74,7 +90,7 @@ func TestBatteryLiveConversation(t *testing.T) {
 	for _, model := range []string{"", "explicit-model"} {
 		provider, want := "anthropic", model
 		if model == "" {
-			provider, want = "", env.anthropic.Model
+			provider, want = "", modelDefaultAnthropic
 		}
 		reads := env.readCount(uri)
 		restored, err := r.conversation(WithBatteryModel(dst, model, provider), snapshot.State)
@@ -91,6 +107,16 @@ func TestBatteryLiveConversation(t *testing.T) {
 		require.Equal(t, "destination-token", ep.AuthToken)
 		require.Equal(t, env.anthropic.BaseURL, ep.BaseURL)
 	}
+	dmd.LLMConfig.DefaultProvider = "local"
+	dmd.LLMConfig.DefaultModel = "llama"
+	dmd.LLMConfig.Providers["local"] = &engine.LLMProviderConfig{Model: "llama", BaseURL: "http://127.0.0.1:1", APICompat: "openai"}
+	restored, err := r.conversation(WithBatteryModel(dst, "", ""), snapshot.State)
+	require.NoError(t, err)
+	route, err := restored.Self().Route(dst)
+	require.NoError(t, err)
+	require.Equal(t, Local, route.Provider)
+	require.Equal(t, "llama", route.Model)
+
 	bad := *snapshot.State
 	bad.Model = "unexpected-model"
 	_, err = r.conversation(WithBatteryModel(dst, "", ""), &bad)
