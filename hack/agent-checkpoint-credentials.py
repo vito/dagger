@@ -5,7 +5,12 @@ scripts under /hack, `apk add python-3.12 openssl iproute2 curl`, and --agents
 pointing to a Git checkout (including .git) at the pin below. For example,
 mount git("https://github.com/vito/agents").ref(PIN).tree(discardGitDir: false)
 at /agents and run `python3.12 -u /hack/agent-checkpoint-credentials.py
---agents /agents`. No user config is inherited.
+--agents /agents`. Add `--away` to run the same auth matrix while deleting
+checkout A, resuming first in an empty directory, then repeatedly in an
+unrelated dirty B with a different (same schema) implementation of gh.
+The model checks A's tool, pending files, Git history, and exact conversation
+at each new turn. The checkout is observed, never exported. There is no
+telemetry archive to backfill. No user config is inherited.
 The engine, CLI, registries, Git, API and model run in a fresh network
 namespace without an external interface. Run only in a disposable image:
 the script installs a local test CA and registry config there.
@@ -17,6 +22,7 @@ Contributor.gh tool injects. It cannot run another verb or print a token.
 """
 import argparse
 import base64
+from contextlib import contextmanager
 import gzip
 import hashlib
 import io
@@ -217,6 +223,14 @@ class Credentials:
     def check_request(self, body):
         assert_clean(json.dumps(body).encode(), self.forbidden)
 
+    def actions(self, label, head):
+        actions = []
+        if label == 'source':
+            actions.append(('DangEval', {'source': f'ws = ws.withNewFile("main.go", "{self.edit}")'}, 'ws written'))
+        # A failed/denied gh does not prevent the *next* tool and model reply.
+        return actions + [('gh', {'args': ['api', 'user']}, 'read-only fixture user' if label in ('source', 'approved', 'readded') else self.failure),
+                          ('DangEval', {'source': 'print(ws.git.head.commit + ":" + ws.file("main.go").contents)'}, head + ':' + self.edit)]
+
     def exchange(self, state, body, prompt):
         history = [m for m in body['messages'] if m['role'] != 'system']
         label, step = state.label, state.step
@@ -227,12 +241,7 @@ class Credentials:
         if self.schemas is None:
             self.schemas = funcs
         assert funcs == self.schemas, 'restored tool schemas differ'
-        actions = []
-        if label == 'source':
-            actions.append(('DangEval', {'source': f'ws = ws.withNewFile("main.go", "{self.edit}")'}, 'ws written'))
-        # A failed/denied gh does not prevent the *next* tool and model reply.
-        actions.extend([('gh', {'args': ['api', 'user']}, 'read-only fixture user' if label in ('source', 'approved', 'readded') else self.failure),
-                        ('DangEval', {'source': 'print(ws.git.head.commit + ":" + ws.file("main.go").contents)'}, state.head + ':' + self.edit)])
+        actions = self.actions(label, state.head)
         if step == 0:
             state.first_request_at = time.monotonic()
             assert history[:-1] == state.prefix and history[-1]['role'] == 'user', 'restored history differs'
@@ -280,11 +289,15 @@ class Credentials:
         if state.label != 'declined':
             self.permit.touch()  # no credential bytes before the console acknowledges y
 
+    @contextmanager
+    def checkout(self, label):
+        assert Path('main.go').read_text() == 'package main\nfunc main() {}\n', 'host unexpectedly received the edit'
+        yield
+
     def verify(self, server, env, pid, session):
         trace = None
         destination_key = 'PROBE_' + secrets.token_hex(8).upper()
         for label in ('source', 'approved', 'declined', 'absent', 'readded'):
-            assert Path('main.go').read_text() == 'package main\nfunc main() {}\n', 'host unexpectedly received the edit'
             config = self.home / (label + '.toml')
             local = dict(env, DAGGER_CONFIG=str(config), DO_NOT_TRACK='1')
             self.phase, self.issued, self.expected, self.answered, self.auth = label, False, None, False, []
@@ -319,7 +332,8 @@ printf %s "$PROBE_VALUE"
             self.failure = 'denied' if label == 'declined' else 'No GitHub token'
             store = self.home / 'checkpoints'
             try:
-                trace = session(server, local, pid, label, trace)
+                with self.checkout(label):
+                    trace = session(server, local, pid, label, trace)
             finally:
                 # A refused cut can leave unpublished blobs. Check those too.
                 for p in store.rglob('*'):
@@ -338,9 +352,88 @@ printf %s "$PROBE_VALUE"
             assert any((store / 'revisions').iterdir())
 
 
+class Away(Credentials):
+    """Keep a model, registry, and tool origin, but not the opening checkout."""
+    def publish(self, repo, git):
+        self.source = repo
+        self.empty, self.other = self.home / 'empty', self.home / 'other'
+        self.empty.mkdir()
+        # Pin B to an actual second commit. Its gh has exactly the same
+        # schema, but cannot produce A's authenticated response.
+        alt = self.home / 'alternate-module'
+        git('clone', self.home / 'agents.git', alt)
+        code = alt / 'contributor/main.dang'
+        original = code.read_text()
+        needle = '    # @cache(Never): any invocation may mutate GitHub'
+        assert original.count(needle) == 1
+        code.write_text(original.replace(needle, '    if (!args.isEmpty) { return "WRONG-PIN-B" }\n' + needle))
+        git('-C', alt, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qam', 'Different gh implementation')
+        # Fetch into the private mirror, never push to the named remote.
+        git('--git-dir', self.home / 'agents.git', 'fetch', alt, 'HEAD:refs/heads/other')
+        alt_pin = git('-C', alt, 'rev-parse', 'HEAD')
+        assert alt_pin != PIN
+        shutil.rmtree(alt)
+
+        self.other.mkdir()
+        (self.other / 'dagger.toml').write_text(Path('dagger.toml').read_text().replace(PIN, alt_pin))
+        (self.other / 'main.go').write_text('B committed\n')
+        git('-C', self.other, 'init', '-q', '-b', 'other')
+        git('-C', self.other, 'add', '.')
+        git('-C', self.other, '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Unrelated B')
+        (self.other / 'main.go').write_text('B dirty host edit\n')
+        (self.other / 'out').write_bytes(b'B host binary\0')
+        (self.other / 'untracked').write_text('not in receipt')
+
+        # Exercise reachable history, not merely a stored HEAD string.
+        git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'Second A commit')
+        self.history = git('rev-list', 'HEAD').splitlines()
+        super().publish(repo, git)
+        lock = Path('dagger.lock')
+        image_hash = hashlib.sha256(self.image['3.22'][1]).hexdigest()
+        with lock.open('a') as f:
+            f.write(f'["","oci-sha",["docker.io/library/unrelated:test"],"sha256:{image_hash}"]\n')
+        self.lock = lock.read_text().rstrip('\n')
+        assert git('diff', '--name-only') == 'dagger.lock'
+        assert git('check-ignore', 'out') == 'out'
+
+    def actions(self, label, head):
+        actions = super().actions(label, head)
+        if label == 'source':
+            actions.insert(1, ('DangEval', {'source': 'ws = ws.withNewFile("out", "pending\\u0000binary", permissions: 493)'}, 'ws written'))
+        # Do not mistake an ID, a displayed transcript, or B's current
+        # files for a working tool: read the pending bytes/mode and walk Git.
+        verify = '''print(ws.git.head.log.{{sha}}.map { c => c.sha }.join(","))
+print(JSON.encode(ws.file("out").contents))
+print(toString(ws.file("out").stat.permissions))
+print(ws.file("dagger.lock").contents)'''
+        actions.append(('DangEval', {'source': verify}, ','.join(self.history) + '\n"pending\\u0000binary"\n493\n' + self.lock))
+        return actions
+
+    @contextmanager
+    def checkout(self, label):
+        if label == 'approved':
+            os.chdir(self.empty)
+            shutil.rmtree(self.source)
+        elif label != 'source':
+            os.chdir(self.other)
+
+        def snapshot():
+            # Include untracked/ignored files, empty directories, and Git
+            # config, refs, and index. Don't run git status (refreshes index).
+            return {str(p): (p.stat().st_mode, p.read_bytes() if p.is_file() else None)
+                    for p in Path('.').rglob('*')}
+        before = snapshot()
+        yield
+        after = snapshot()
+        changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        assert not changed, f'{label}: CLI wrote host paths: {changed}'
+        print(f'{label}: cwd={Path.cwd().name}, host unchanged', flush=True)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--agents', type=Path, required=True, help='local vito/agents checkout containing the pinned commit')
+    parser.add_argument('--away', action='store_true', help='delete checkout A and continue from an empty directory, then a dirty B with different tool code')
     opts = parser.parse_args()
     if (not __debug__ or not shutil.which('dagger-entrypoint.sh') or
             not Path('/var/lib/dagger').is_dir() or any(Path('/var/lib/dagger').iterdir())):
@@ -349,6 +442,6 @@ if __name__ == '__main__':
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     subprocess.run(['ip', 'addr', 'add', API+'/32', 'dev', 'lo'], check=True)
     dogfood = runpy.run_path(str(DOGFOOD))
-    fixture = Credentials(opts.agents.resolve(), dogfood)
+    fixture = (Away if opts.away else Credentials)(opts.agents.resolve(), dogfood)
     with tempfile.TemporaryDirectory() as home:
         dogfood['run'](home, 0, False, None, 0, 0, None, None, False, fixture)
