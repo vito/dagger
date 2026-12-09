@@ -26,8 +26,9 @@ func coreField(srv *dagql.Server, typ, field string) bool {
 
 // Observe the exact schema, address and result used by the default resolver,
 // not a second resolution after the module or workspace may have changed.
-// A main module can shadow Query.secret, and the cache can return an alias
-// for the same bytes. On either ambiguity leave the ordinary input alone.
+// A main module can shadow Query.secret. Don't inspect the handle's current
+// resource binding to reconstruct its origin: two independent input slots
+// may legitimately resolve to the same Secret ID.
 func (ud *UserDefault) configuredSecretProof(ctx context.Context, srv *dagql.Server, addr *Address, result dagql.AnyObjectResult) string {
 	if !coreField(srv, "Address", "secret") || !coreField(srv, "Query", "secret") || addr == nil || addr.Value != ud.UserInput {
 		return ""
@@ -51,17 +52,13 @@ func (ud *UserDefault) configuredSecretProof(ctx context.Context, srv *dagql.Ser
 	if err != nil || sealed.InertAttachables {
 		return ""
 	}
-	bound, err := resolveSessionSecret(ctx, secret.Self())
-	if err != nil || bound == nil || bound.SourceClientID != md.ClientID || bound.URIVal != addr.Value || bound.PlaintextHeld {
-		return ""
-	}
-	return ud.installedSecretSlot(ctx)
+	return ud.constructorSecretSlot(ctx)
 }
 
 // The address must be the single direct workspace setting, not an artifact
 // recipe, .env expansion, fallback or cacheKey alias. No locator, locator
 // hash, token, resource handle or approval contributes to the stamp.
-func (ud *UserDefault) installedSecretSlot(ctx context.Context) string {
+func (ud *UserDefault) constructorSecretSlot(ctx context.Context) string {
 	m := ud.Function.mod.Self()
 	src := m.GetSource()
 	if src == nil || src.Kind != ModuleSourceKindGit || src.Git == nil || !IsFullGitSHA(src.Git.Commit) || src.SDK == nil || src.SDK.Source != "dang" || src.SDK.Debug || src.Entrypoint != nil || !m.Definition.Valid || !m.ContextSource.Valid || m.ContextSource.Value.Self() != src {
@@ -93,14 +90,10 @@ func (ud *UserDefault) installedSecretSlot(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	deps, err := q.Server.CurrentServedDeps(ctx)
-	if err != nil || deps == nil {
-		return ""
-	}
-	installed, ok := deps.Lookup(m.Name())
-	if !ok || installed.ModuleResult().Self() != m {
-		return ""
-	}
+	// fn.mod is the installation whose constructor is executing. Tools of
+	// a value workspace need not also be served as fields on its owner's
+	// CLI schema. This labels the call, not a destination grant: a restore
+	// must match its independently selected installation before asking.
 	ws, err := q.Server.CurrentWorkspace(ctx)
 	if err != nil || WorkspaceOrigin(ws) == "" {
 		return ""
@@ -115,6 +108,6 @@ func (ud *UserDefault) installedSecretSlot(ctx context.Context) string {
 		return ""
 	}
 	g := src.Git
-	data, _ := json.Marshal([]any{"constructor-secret/v1", WorkspaceOrigin(ws), ws.ConfigFile, ws.Cwd, ws.SelectedEnv(), m.Name(), arg.Name, src.ModuleOriginalName, src.SourceRootSubpath, src.SourceSubpath, src.EngineVersion, src.DangVersion, g.CloneRef, g.Symbolic, g.Commit, g.Ref, g.Version, g.Selector, implementation, definition})
+	data, _ := json.Marshal([]any{"constructor-secret/v2", WorkspaceOrigin(ws), ws.ConfigFile, ws.Cwd, ws.SelectedEnv(), m.Name(), arg.Name, src.ModuleOriginalName, src.SourceRootSubpath, src.SourceSubpath, src.EngineVersion, src.DangVersion, g.CloneRef, g.Symbolic, g.Commit, g.Ref, g.Version, g.Selector, implementation, definition})
 	return digest.FromBytes(data).String()
 }

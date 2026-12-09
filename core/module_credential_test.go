@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/dagger/dagger/dagql"
@@ -39,13 +40,15 @@ func TestConfiguredConstructorSecret(t *testing.T) {
 	dagql.Fields[*Query]{dagql.Func("address", func(_ context.Context, _ *Query, a struct{ Value string }) (*Address, error) {
 		return &Address{Value: a.Value}, nil
 	})}.Install(f.dag)
-	sourceReads := 0
-	dagql.Fields[*Query]{dagql.Func("secret", func(ctx context.Context, _ *Query, a struct{ URI string }) (*Secret, error) {
-		sourceReads++
+	var sourceReads atomic.Int32
+	dagql.Fields[*Query]{dagql.NodeFunc("secret", func(ctx context.Context, _ dagql.ObjectResult[*Query], a struct{ URI string }) (dagql.ObjectResult[*Secret], error) {
+		sourceReads.Add(1)
 		md, err := engine.ClientMetadataFromContext(ctx)
 		require.NoError(t, err)
 		require.NoError(t, f.cache.BindSessionResource(ctx, md.SessionID, md.ClientID, "fixture", &Secret{SourceClientID: md.ClientID, URIVal: a.URI}))
-		return &Secret{Handle: "fixture"}, nil
+		s, err := dagql.NewObjectResultForCurrentCall(ctx, f.dag, &Secret{Handle: "fixture"})
+		require.NoError(t, err)
+		return s.WithContentDigest(ctx, digest.FromString("identical bytes"))
 	})}.Install(f.dag)
 	dagql.Fields[*Address]{dagql.NodeFunc("secret", func(ctx context.Context, a dagql.ObjectResult[*Address], _ struct{}) (s dagql.ObjectResult[*Secret], err error) {
 		err = f.dag.Select(ctx, f.dag.Root(), &s, dagql.Selector{Field: "secret", Args: []dagql.NamedInput{{Name: "uri", Value: dagql.String(a.Self().Value)}}})
@@ -75,34 +78,43 @@ func TestConfiguredConstructorSecret(t *testing.T) {
 	src.ContextDirectory = newTypeDefDetachedResult(t, f.dag, "fixture-source-tree", &Directory{})
 	m.ContextSource = m.Source
 	m.Definition = dagql.NonNull(newTypeDefDetachedResult(t, f.dag, "fixture-definition", &Module{}))
-	m.WorkspaceConfig = map[string]any{"token": "env://A"}
+	m.WorkspaceConfig = map[string]any{"token": "env://A", "otherToken": "env://B"}
 	obj, ok := m.MainObject()
 	require.True(t, ok)
 	typ := newTypeDefDetachedResult(t, f.dag, "secret-arg-type", (&TypeDef{}).WithObjectTypeDef(newTypeDefDetachedResult(t, f.dag, "secret-type", NewObjectTypeDef("Secret", "", nil))))
 	arg := NewFunctionArg("token", typ, "", nil, "", "", nil, nil)
 	ctor := obj.Constructor.Value.Self()
 	ctor.Args = dagql.ObjectResultArray[*FunctionArg]{newTypeDefDetachedResult(t, f.dag, "token-arg", arg)}
-	owner.served = NewSchemaBuilder(f.root, []Mod{NewUserMod(module)}).ClientOwned()
+	ctor.Args = append(ctor.Args, newTypeDefDetachedResult(t, f.dag, "other-arg", NewFunctionArg("otherToken", typ, "", nil, "", "", nil, nil)))
+	// Like the real agent CLI: the workspace installed this constructor,
+	// but it isn't a module served on the host client's root schema.
+	owner.served = NewSchemaBuilder(f.root, nil).ClientOwned()
 	owner.served.lazilyLoadedServer = f.dag
 	fn := &ModuleFunction{mod: module, metadata: ctor, objDef: obj}
-	call := func(ctx context.Context, args map[string]dagql.Input, explicit []*dagql.ResultCallArg) ([]*dagql.ResultCallArg, digest.Digest) {
+	call := func(ctx context.Context, args map[string]dagql.Input, explicit []*dagql.ResultCallArg) ([]*dagql.ResultCallArg, map[string]digest.Digest) {
 		req := &dagql.CallRequest{ResultCall: &dagql.ResultCall{Args: explicit}}
 		require.NoError(t, fn.DynamicInputsForCall(ctx, nil, args, "", req))
+		stamps := map[string]digest.Digest{}
 		for _, a := range req.ImplicitInputs {
-			if a.Name == configuredSecretInput+"token" {
-				return req.Args, digest.Digest(a.Value.StringValue)
+			if slot, ok := strings.CutPrefix(a.Name, configuredSecretInput); ok {
+				stamps[slot] = digest.Digest(a.Value.StringValue)
 			}
 		}
-		return req.Args, ""
+		return req.Args, stamps
 	}
 	args := map[string]dagql.Input{}
 	provided, proof := call(ctx, args, nil)
-	require.NoError(t, proof.Validate())
-	require.Equal(t, 1, sourceReads)
+	require.Len(t, proof, 2)
+	require.NoError(t, proof["token"].Validate())
+	require.NoError(t, proof["otherToken"].Validate())
+	require.NotEqual(t, proof["token"], proof["otherToken"])
+	_, repeat := call(ctx, map[string]dagql.Input{}, nil)
+	require.Equal(t, proof, repeat)
+	require.EqualValues(t, 2, sourceReads.Load())
 	_, stamp := call(ctx, args, provided)
 	require.Empty(t, stamp)
-	require.Equal(t, 1, sourceReads)
-	routed := withScope(ctx, "unrelated")
+	require.EqualValues(t, 2, sourceReads.Load())
+	routed := engine.ContextWithClientMetadata(withScope(ctx, "unrelated"), &engine.ClientMetadata{SessionID: "A", ClientID: "A"})
 	_, stamp = call(routed, map[string]dagql.Input{}, nil)
 	require.Empty(t, stamp)
 	// An effective schema with module provenance cannot attest to the builtin.
