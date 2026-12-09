@@ -15,8 +15,8 @@ import (
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/pkg/archive"
+	continuityfs "github.com/containerd/continuity/fs"
 	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/engine/contenthash"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/fsdiff"
 	fscopy "github.com/dagger/dagger/internal/fsutil/copy"
@@ -37,13 +37,27 @@ type workspaceImageTree struct {
 	platform Platform
 }
 
-func workspaceImageSelection(dir dagql.ObjectResult[*Directory]) (t workspaceImageTree, err error) {
+func workspaceImageSelection(ctx context.Context, dir dagql.ObjectResult[*Directory]) (t workspaceImageTree, err error) {
 	d := dir.Self()
 	if d == nil || d.Dir == nil || d.Snapshot == nil || len(d.Services) != 0 || d.HasPendingLazyComputation() {
 		return t, errors.New("battery: missing, pending or service-bound workspace image directory")
 	}
 	snap, ok := d.Snapshot.Peek()
 	selected, pathOK := d.Dir.Peek()
+	if !ok && pathOK && selected != "" {
+		// Only this exact lazy operation reopens a local snapshot ID. Never
+		// evaluate a producer (including when its output is missing).
+		d.outputMu.RLock()
+		restore, _ := d.Lazy.(*DirectoryRestoreLazy)
+		stored := d.stored != nil && d.stored.SnapshotID != ""
+		d.outputMu.RUnlock()
+		if restore != nil && stored {
+			if err := restore.Evaluate(ctx, d); err != nil {
+				return t, err
+			}
+			snap, ok = d.Snapshot.Peek()
+		}
+	}
 	if !ok || !pathOK || selected == "" {
 		return t, errors.New("battery: workspace image directory not materialized")
 	}
@@ -72,25 +86,26 @@ func (t workspaceImageTree) withRoot(ctx context.Context, fn func(string) error)
 	}, mountRefAsReadOnly)
 }
 
-// Matching content, not a reconstructed call ID: a previously restored
-// workspace carries an imported base. The checksum includes path names,
-// contents, links, owners and modes, not checkout-time timestamps.
+// A reopened Git pack has a local checkout, even if the saved tree was
+// remote. Compare the two selected trees without following links; allow only
+// the known 0022/0000 checkout umask difference, never replace image modes.
 func (t workspaceImageTree) checkGitBase(ctx context.Context, git workspaceImageTree) error {
 	if t.snap != nil && git.snap != nil && t.snap.SnapshotID() == git.snap.SnapshotID() && t.path == git.path {
 		return nil
 	}
-	a, err := contenthash.Checksum(ctx, t.snap, t.path, contenthash.ChecksumOpts{})
-	if err != nil {
-		return err
-	}
-	b, err := contenthash.Checksum(ctx, git.snap, git.path, contenthash.ChecksumOpts{})
-	if err != nil {
-		return err
-	}
-	if a != b {
-		return errors.New("battery: workspace image base does not match pinned Git tree")
-	}
-	return nil
+	return t.withRoot(ctx, func(root string) error {
+		return git.withRoot(ctx, func(pinned string) error {
+			return fsdiff.WalkChanges(ctx, pinned, root, fsdiff.CompareGitTree, func(k continuityfs.ChangeKind, p string, _ os.FileInfo, err error) error {
+				if err != nil {
+					return err
+				}
+				if k != continuityfs.ChangeKindUnmodified {
+					return fmt.Errorf("battery: workspace image base does not match pinned Git tree at %q", p)
+				}
+				return nil
+			})
+		})
+	})
 }
 
 // The selected directory's name and mtime belong to the live Directory view.
@@ -154,11 +169,11 @@ func (w *BatteryWriter) gitWorkspaceImage(ctx context.Context, pinned, before da
 	if err := cache.Evaluate(ctx, pinned); err != nil {
 		return desc, err
 	}
-	git, err := workspaceImageSelection(pinned)
+	git, err := workspaceImageSelection(ctx, pinned)
 	if err != nil {
 		return desc, err
 	}
-	base, err := workspaceImageSelection(before)
+	base, err := workspaceImageSelection(ctx, before)
 	if err != nil {
 		return desc, err
 	}
@@ -185,7 +200,7 @@ func (w *BatteryWriter) gitWorkspaceImage(ctx context.Context, pinned, before da
 		if overlay == nil {
 			return nil
 		}
-		top, err := workspaceImageSelection(after)
+		top, err := workspaceImageSelection(ctx, after)
 		if err != nil {
 			return err
 		}
@@ -334,11 +349,11 @@ func (r *BatteryReader) restoreGitWorkspaceImage(ctx context.Context, ws *Worksp
 	if err := cache.Evaluate(ctx, ws.rootfs); err != nil {
 		return err
 	}
-	git, err := workspaceImageSelection(ws.rootfs)
+	git, err := workspaceImageSelection(ctx, ws.rootfs)
 	if err != nil {
 		return err
 	}
-	base, err := workspaceImageSelection(before)
+	base, err := workspaceImageSelection(ctx, before)
 	if err != nil {
 		return err
 	}

@@ -27,6 +27,8 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 	var views []workspaceImageView
 	const unchanged = "unchanged"
 	populate := func(dir string) {
+		require.NoError(t, os.MkdirAll(dir, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "tool"), []byte("executable"), 0755))
 		for name, val := range map[string]string{"same-size": "abc", "gone": "rm", "tree/a": "old", "touch-dir/a": "keep", "links/a": "same", "links/b": "same", unchanged: "unchanged base content"} {
 			p := filepath.Join(dir, name)
 			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0755))
@@ -106,7 +108,14 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		store := testutil.NewStore(t)
 		ctx, _, srv := transferCache(t, store, "", "restore")
 		srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Changeset]{}))
-		base, _ := store.BuildWith(t, nil, populate)
+		// A remote source was checked out with 0022; the same pack
+		// reopens locally under 0000. Use explicit modes to make the
+		// regression independent of the test process's own umask.
+		base, _ := store.BuildWith(t, nil, func(dir string) {
+			populate(dir)
+			require.NoError(t, os.Chmod(filepath.Join(dir, "gone"), 0666))
+			require.NoError(t, os.Chmod(filepath.Join(dir, "tool"), 0777))
+		})
 		d := partTestDirectory(base, "/")
 		d.Platform = platform
 		root, err := batteryAttach(ctx, srv, d)
@@ -127,6 +136,15 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 			require.Equal(t, want, string(b))
 		}
 		contents(before, "gone", "rm")
+		for name, want := range map[string]os.FileMode{"gone": 0644, "tool": 0755} {
+			info, err := os.Stat(filepath.Join(testutil.Root(t, before), "selected", name))
+			require.NoError(t, err)
+			require.Equal(t, want, info.Mode().Perm())
+		}
+		pendingSource := ws.source.(*WorkspaceSourceOverlay)
+		resaved, err := writer.gitWorkspaceImage(ctx, root, pending.Self().Before, pendingSource, new([]workspaceImageView))
+		require.NoError(t, err)
+		require.NotEmpty(t, resaved.Digest)
 		contents(after, "same-size", "xyz")
 		contents(after, "tree", "now file")
 		contents(after, "link", "now file")
@@ -151,6 +169,57 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, os.FileMode(0755), info.Mode().Perm())
 	})
+}
+
+func TestBatteryWorkspaceImageRejectsBaseDrift(t *testing.T) {
+	store := testutil.NewStore(t)
+	base, _ := store.Build(t, nil, "file", "aaa")
+	orig := workspaceImageTree{snap: base, path: "/"}
+	for _, tc := range []struct {
+		name string
+		edit func(string) error
+	}{
+		{"executable", func(p string) error { return os.Chmod(filepath.Join(p, "file"), 0755) }},
+		{"permission", func(p string) error { return os.Chmod(filepath.Join(p, "file"), 0600) }},
+		{"content", func(p string) error { return os.WriteFile(filepath.Join(p, "file"), []byte("bbb"), 0640) }},
+		{"extra empty directory", func(p string) error { return os.Mkdir(filepath.Join(p, "extra"), 0755) }},
+		{"symlink replacing file", func(p string) error {
+			f := filepath.Join(p, "file")
+			if err := os.Remove(f); err != nil {
+				return err
+			}
+			return os.Symlink("elsewhere", f)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed, _ := store.BuildWith(t, base, func(root string) { require.NoError(t, tc.edit(root)) })
+			require.ErrorContains(t, orig.checkGitBase(t.Context(), workspaceImageTree{snap: changed, path: "/"}), "does not match pinned Git tree")
+		})
+	}
+}
+
+func TestBatteryWorkspaceImageOpensOnlyStoredSnapshot(t *testing.T) {
+	store := testutil.NewStore(t)
+	ctx, _, srv := transferCache(t, store, "", "stored")
+	snap, _ := store.Build(t, nil, "selected/file", "body")
+	d := partTestDirectory(nil, "/selected")
+	d.Snapshot = new(LazyAccessor[bkcache.ImmutableRef, *Directory])
+	d.stored = &storedSnapshot{SnapshotID: snap.SnapshotID()}
+	d.storedDiagnostics = newStoredSnapshotDiagnostics()
+	d.Lazy = &DirectoryRestoreLazy{LazyState: NewLazyState()}
+	obj, err := batteryAttach(ctx, srv, d)
+	require.NoError(t, err)
+	got, err := workspaceImageSelection(ctx, obj)
+	require.NoError(t, err)
+	require.Equal(t, "/selected", got.path)
+	require.Equal(t, snap.SnapshotID(), got.snap.SnapshotID())
+	pending := partTestDirectory(nil, "/")
+	pending.Lazy = &DirectoryGitTreeLazy{LazyState: NewLazyState()}
+	result, err := dagql.NewObjectResultForCall(pending, srv, volumeTestCall("pending", pending))
+	require.NoError(t, err)
+	_, err = workspaceImageSelection(ctx, result)
+	require.ErrorContains(t, err, "pending")
+	require.False(t, pending.Lazy.IsEvaluated())
 }
 
 func TestBatteryWorkspaceImageBacking(t *testing.T) {

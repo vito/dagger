@@ -19,4 +19,7 @@ const (
 	// CompareArchive preserves directory mtimes and rewrites multiply-linked
 	// files, even on a content/metadata match, to encode their link groups.
 	CompareArchive
+	// CompareGitTree compares checkout entries by what a pinned Git tree
+	// represents: type, file content, owner-execute bit and symlink target.
+	CompareGitTree
 )

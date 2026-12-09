@@ -19,6 +19,26 @@ func samePathInfo(
 	p1, p2 string,
 	comparison Comparison,
 ) (bool, error) {
+	if comparison == CompareGitTree {
+		s1, ok1 := f1.Sys().(*syscall.Stat_t)
+		s2, ok2 := f2.Sys().(*syscall.Stat_t)
+		if !ok1 || !ok2 || s1.Uid != s2.Uid || s1.Gid != s2.Gid || !sameGitCheckoutMode(f1.Mode(), f2.Mode()) {
+			return false, nil
+		}
+		switch {
+		case f1.IsDir():
+			return true, nil // children are compared individually
+		case f1.Mode()&os.ModeSymlink != 0:
+			return compareSymlinkTarget(p1, p2)
+		case f1.Mode().IsRegular():
+			if f1.Size() != f2.Size() || (f1.Mode()^f2.Mode())&0100 != 0 {
+				return false, nil
+			}
+			return compareFileContent(p1, p2)
+		default:
+			return false, fmt.Errorf("cannot compare a special file as a Git entry: %s", p1)
+		}
+	}
 	if comparison == CompareArchive {
 		if f1.IsDir() && !f1.ModTime().Equal(f2.ModTime()) || isLinked(f1) || isLinked(f2) {
 			return false, nil
@@ -91,6 +111,28 @@ func samePathInfo(
 		return compareFileContent(p1, p2)
 	default:
 		return false, fmt.Errorf("unknown diff comparison mode %d", comparison)
+	}
+}
+
+// The remote checkout runs with umask 0022, local pack checkouts with
+// 0000. A different bit, including an executable or set-id bit, isn't an
+// alternative checkout representation of the same path.
+func sameGitCheckoutMode(a, b os.FileMode) bool {
+	if a == b {
+		return true
+	}
+	if a > b {
+		a, b = b, a
+	}
+	switch a {
+	case 0644:
+		return b == 0666
+	case 0755:
+		return b == 0777
+	case os.ModeDir | 0755:
+		return b == os.ModeDir|0777
+	default:
+		return false
 	}
 }
 
