@@ -33,6 +33,36 @@ type shellWorkdir struct {
 	Module string
 }
 
+// useCheckpointShell switches the shell to core definitions in the new
+// session without discovering a module. Keep actual host directories (also
+// the previous one for `cd -`); remote contexts and removed directories
+// cannot be carried over. Never interpret a module ref as a local path.
+func (h *shellCallHandler) useCheckpointShell(def *moduleDef) error {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	localOr := func(w, fallback shellWorkdir) shellWorkdir {
+		if src, ok := w.Context.(localSourceContext); ok {
+			if info, err := os.Stat(src.ModRef(w.Path)); err == nil && info.IsDir() {
+				w.Module = ""
+				return w
+			}
+		}
+		return fallback
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.noModule, h.moduleURL = true, moduleURLDefault
+	h.initwd = localOr(h.initwd, shellWorkdir{Context: localSourceContext{Root: cwd}, Path: "/"})
+	h.wd = localOr(h.wd, h.initwd)
+	h.oldwd = localOr(h.oldwd, h.initwd)
+	h.state.invalidateModuleStates()
+	h.modDefs.Clear()
+	h.modDefs.Store("", def)
+	return nil
+}
+
 // ChangeDir changes the current working directory
 func (h *shellCallHandler) ChangeDir(ctx context.Context, path string) error {
 	if h.Debug() {
@@ -57,17 +87,18 @@ func (h *shellCallHandler) ChangeDir(ctx context.Context, path string) error {
 		return nil
 	}
 
-	var subpath string
-
-	def, cfg, err := h.maybeLoadModule(ctx, path, initModuleOpts{main: true})
-	if err != nil {
-		return err
-	}
-	if cfg != nil {
-		subpath = cfg.Subpath
-	} else {
-		// if there's no module, pass original path to newWorkdir
-		subpath = path
+	subpath := path
+	var def *moduleDef
+	if !h.noModule {
+		var cfg *configuredModule
+		var err error
+		def, cfg, err = h.maybeLoadModule(ctx, path, initModuleOpts{main: true})
+		if err != nil {
+			return err
+		}
+		if cfg != nil {
+			subpath = cfg.Subpath
+		}
 	}
 
 	wd, err := h.newWorkdir(ctx, def, subpath)

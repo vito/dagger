@@ -160,6 +160,10 @@ var errSessionClosed = errors.New("engine session closed")
 // Connect connects a session unless one is open, returning its client. ctx
 // bounds the connection; the session itself belongs to the command.
 func (e *commandEngine) Connect(ctx context.Context) (*client.Client, error) {
+	return e.connect(ctx, false)
+}
+
+func (e *commandEngine) connect(ctx context.Context, checkpoint bool) (*client.Client, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.fixed != nil {
@@ -186,7 +190,11 @@ func (e *commandEngine) Connect(ctx context.Context) (*client.Client, error) {
 	if e.reads != nil {
 		opts.noLogsPresence = e.reads.noLogsPresence()
 	}
-	sess, err := open(sessCtx, e.params, opts)
+	params := e.params
+	if checkpoint {
+		params = checkpointClientParams(params)
+	}
+	sess, err := open(sessCtx, params, opts)
 	if !stop() && err == nil {
 		// The asker gave up just as the session came up, ending the
 		// session's context with it: the session is of no use.
@@ -683,6 +691,17 @@ func canReconnectEngine() bool {
 	return !client.NestedSession() && os.Getenv("DAGGER_SESSION_CLIENT_ID") == ""
 }
 
+// Only the checkpoint supplies modules on a restore. Apply this after
+// engineClientParams, which honors --mod and DAGGER_MODULE for ordinary runs.
+func checkpointClientParams(p client.Params) client.Params {
+	p.Module = ""
+	p.ExtraModules = nil
+	p.LoadWorkspaceModules = false
+	p.SkipWorkspaceModules = true
+	p.WorkspaceModuleScope = ""
+	return p
+}
+
 // withReconnectableEngine is withEngine for a command that may close its
 // engine session while it runs and connect another later (see
 // commandEngine). Unless reconnectable is set and this process can
@@ -690,12 +709,15 @@ func canReconnectEngine() bool {
 func withReconnectableEngine(
 	ctx context.Context,
 	params client.Params,
-	reconnectable bool,
+	reconnectable, restoring bool,
 	fn func(context.Context, *commandEngine) error,
 ) error {
 	params, err := engineClientParams(params)
 	if err != nil {
 		return err
+	}
+	if restoring {
+		params = checkpointClientParams(params)
 	}
 	if open := takeOpenSession(ctx); open != nil {
 		return open.run(ctx, "", params, func(ctx context.Context, sess *client.Client) error {

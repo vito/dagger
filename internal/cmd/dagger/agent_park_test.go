@@ -1,15 +1,91 @@
 package daggercmd
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"dagger.io/dagger"
 
+	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/agentcontrol"
+	"github.com/dagger/dagger/engine/client"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCheckpointConnectionIgnoresCheckoutModules(t *testing.T) {
+	const otherModule = "github.com/example/B@main"
+	t.Setenv("DAGGER_MODULE", otherModule)
+	params, err := engineClientParams(client.Params{
+		ExtraModules:         []engine.ExtraModule{{Ref: "./B"}},
+		LoadWorkspaceModules: true, WorkspaceModuleScope: "B",
+		LLMConfig: &engine.LLMConfig{},
+	})
+	require.NoError(t, err)
+	require.Equal(t, otherModule, params.Module, "ordinary session honors DAGGER_MODULE")
+	// Inspect the parameters actually handed to the fresh session opener,
+	// including when the previous session had an explicit main module.
+	e := &commandEngine{ctx: t.Context(), params: params, open: func(_ context.Context, p client.Params, _ engineSessionOpts) (*engineSession, error) {
+		require.Empty(t, p.Module)
+		require.Empty(t, p.ExtraModules)
+		require.Empty(t, p.WorkspaceModuleScope)
+		require.True(t, p.SkipWorkspaceModules)
+		require.False(t, p.LoadWorkspaceModules)
+		require.Same(t, params.LLMConfig, p.LLMConfig)
+		return &engineSession{}, nil
+	}}
+	_, err = e.connect(t.Context(), true)
+	require.NoError(t, err)
+	e.endSess(nil)
+
+	// Shell startup must introspect only core and start at cwd, even if
+	// DAGGER_MODULE isn't a local directory. The stub rejects every load,
+	// discovery or module serve request.
+	dag := checkpointTestClient(t, func(q dagger.Request) (int, string) {
+		require.Equal(t, loadTypeDefsQuery, q.Query)
+		return 200, `{"data":{"typeDefs":[{"name":"Query","kind":"OBJECT_KIND","asObject":{"name":"Query"}}]}}`
+	})
+	h := newInteractivePromptHandler(dag, interactivePromptModeOpts{restore: traceRestore{traceID: "trace"}})
+	require.NoError(t, h.loadInitialDefs(t.Context(), true))
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	require.Equal(t, cwd, h.Pwd())
+}
+
+func TestCheckpointShellRetainsOnlyLocalPaths(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a", "b"} {
+		require.NoError(t, os.Mkdir(filepath.Join(dir, name), 0700))
+	}
+	src := localSourceContext{Root: dir}
+	local := func(path string) shellWorkdir { return shellWorkdir{Context: src, Path: path, Module: "old"} }
+	h := &shellCallHandler{moduleURL: "https://example.com/B", initwd: local("/"), wd: local("/b"), oldwd: local("/a"), state: NewStateStore(nil)}
+	h.modDefs.Store("old", &moduleDef{})
+	key := h.state.Store(ShellState{ModDigest: "old"})
+	coreKey := h.state.Store(ShellState{Calls: []FunctionCall{{Name: "version"}}})
+	def := &moduleDef{}
+	require.NoError(t, h.useCheckpointShell(def))
+	require.True(t, h.noModule)
+	require.Nil(t, h.loadModDef("old"))
+	require.Equal(t, filepath.Join(dir, "b"), h.Pwd())
+	require.NoError(t, h.ChangeDir(t.Context(), "-"))
+	require.Equal(t, filepath.Join(dir, "a"), h.Pwd())
+	require.Same(t, def, h.GetDef(nil))
+	_, err := h.state.Load(key)
+	require.ErrorContains(t, err, "previous engine session")
+	_, err = h.state.Load(coreKey)
+	require.NoError(t, err)
+	// Removed and remote workdirs fall back to the initial local one,
+	// not a dangling oldwd whose Context panics on the next cd -.
+	h.wd, h.oldwd = local("/removed"), shellWorkdir{Context: gitSourceContext{Root: "https://example.com/repo"}}
+	require.NoError(t, h.useCheckpointShell(def))
+	require.Equal(t, dir, h.Pwd())
+	require.NoError(t, h.ChangeDir(t.Context(), "-"))
+	require.Equal(t, dir, h.Pwd())
+}
 
 func TestRetireSessionWhilePromptRemainsOpen(t *testing.T) {
 	prompt := t.Context()

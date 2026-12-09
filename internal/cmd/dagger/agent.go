@@ -105,7 +105,7 @@ Use dagger agent -r to resume.`,
 		rotateTurns := agentRotateTurns(os.Getenv("_DAGGER_AGENT_ROTATE_TURNS"))
 		reconnectable := (agentIdleDisconnect > 0 || rotateTurns > 0) && (!listArchives || pickArchive) && !agentListMode
 		err = withReconnectableEngine(
-			cmd.Context(), params, reconnectable,
+			cmd.Context(), params, reconnectable, traceID != "" || listArchives,
 			func(ctx context.Context, eng *commandEngine) error {
 				engineClient := eng.Client()
 				source := archive.NewClient(eng.archiveConn())

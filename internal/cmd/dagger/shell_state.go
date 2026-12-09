@@ -98,6 +98,19 @@ func (s *ShellStateStore) Get(key string) (ShellState, bool) {
 	return st, exists
 }
 
+// A variable can outlive the module definitions its pipeline names. Reject
+// that token at Load rather than evaluating it against another module (or
+// looking up an absent digest in GetDef). Core-only pipelines still work.
+func (s *ShellStateStore) invalidateModuleStates() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key, st := range s.data {
+		if st.ModDigest != "" {
+			s.data[key] = ShellState{Key: key, Error: errors.New("this shell value belongs to a module from the previous engine session; create it again")}
+		}
+	}
+}
+
 // Delete removes a state instance by key.
 //
 // The state won't be deleted if in use by a variable.

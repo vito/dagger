@@ -1507,6 +1507,7 @@ func newInteractivePromptHandler(dag *dagger.Client, opts interactivePromptModeO
 		// Shell conveniences may use the destination checkout, but its module
 		// must not be loaded or composed into a traced agent graph.
 		handler.noModule = true
+		handler.moduleURL = moduleURLDefault // the shell starts at cwd, not a -m ref
 	}
 	return handler
 }

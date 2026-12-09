@@ -655,7 +655,7 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 	// The rejoin holds connMu: its own reads must not wait for it.
 	rctx = withEngineHeld(rctx)
 
-	sess, err := p.engine.Connect(rctx)
+	sess, err := p.engine.connect(rctx, p.checkpoints)
 	if err != nil {
 		return fmt.Errorf("reconnect to the engine: %w", err)
 	}
@@ -704,24 +704,27 @@ func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagge
 	// might contain different code now, even within the same CLI process.
 	h.dag = dag
 	h.lastResult = nil
-	wd, oldwd := h.wd, h.oldwd
-	h.modDefs.Clear()
 	if checkpoints {
-		h.noModule = true
-		h.wd, h.oldwd = shellWorkdir{}, shellWorkdir{}
-		if err := h.loadInitialDefs(ctx, false); err != nil {
+		def, err := initializeCore(ctx, dag)
+		if err != nil {
 			return err
 		}
-	} else if err := h.loadInitialDefs(ctx, true); err != nil {
-		slog.Warn("could not load the module again; continuing with the core API", "error", err)
+		if err := h.useCheckpointShell(def); err != nil {
+			return err
+		}
+	} else {
+		wd, oldwd := h.wd, h.oldwd
 		h.modDefs.Clear()
-		if err := h.loadInitialDefs(ctx, false); err != nil {
-			return err
+		if err := h.loadInitialDefs(ctx, true); err != nil {
+			slog.Warn("could not load the module again; continuing with the core API", "error", err)
+			h.modDefs.Clear()
+			if err := h.loadInitialDefs(ctx, false); err != nil {
+				return err
+			}
 		}
-	}
-	if !checkpoints && h.initwd.Module == wd.Module {
-		// Same module in the legacy rejoin: stay where the shell was.
-		h.wd, h.oldwd = wd, oldwd
+		if h.initwd.Module == wd.Module {
+			h.wd, h.oldwd = wd, oldwd
+		}
 	}
 
 	s, err := newRestoringLLMSession(baseCtx, dag, h, h.frontend)
