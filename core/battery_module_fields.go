@@ -103,6 +103,9 @@ func (p *batteryDangObject) snapshotPeerHandles() []string {
 }
 
 func (d *batteryDangModule) snapshotEdges(visit snapshotEdgeVisitor) error {
+	if d != nil && d.Installed != "" {
+		return d.validateInstalled()
+	}
 	if d == nil || d.Manifest.Empty() || d.Program.Empty() {
 		return fmt.Errorf("missing pinned module files")
 	}

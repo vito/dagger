@@ -26,10 +26,13 @@ var batteryDangPins = map[string]batteryDangPin{
 }
 
 type batteryDangModule struct {
-	Name     string       `json:"name"`
-	Commit   string       `json:"commit"`
-	Manifest snapshotEdge `json:"manifest"` // verified File values, not source recipes
-	Program  snapshotEdge `json:"program"`
+	// Installed binds a local automatic checkpoint to an exact module in the
+	// destination's trusted workspace. It never selects source code by ref.
+	Installed string       `json:"installed,omitempty"`
+	Name      string       `json:"name"`
+	Commit    string       `json:"commit"`
+	Manifest  snapshotEdge `json:"manifest"` // verified File values, not source recipes
+	Program   snapshotEdge `json:"program"`
 	// Labels used in permission checks and provenance, never evaluated as refs.
 	Clone    string              `json:"clone"`
 	Version  string              `json:"version"`
@@ -94,6 +97,21 @@ func batteryCheckDangFile(b []byte, want string) error {
 		return fmt.Errorf("pinned Dang file content mismatch (expected SHA256 %s)", want)
 	}
 	return nil
+}
+
+func (w *BatteryWriter) describeModule(ctx context.Context, mod dagql.ObjectResult[*Module]) (*batteryDangModule, error) {
+	if acceptsInstalledModules(ctx) {
+		// Preserve the self-contained representation when the exact pin fits.
+		if m := mod.Self(); m != nil {
+			if p, known := batteryDangPins[m.Name()]; known && m.GetSource() != nil && m.GetSource().Git != nil && m.GetSource().Git.Commit == p.commit {
+				if d, err := w.pinnedDangModule(ctx, mod); err == nil {
+					return d, nil
+				}
+			}
+		}
+		return describeInstalledModule(ctx, mod)
+	}
+	return w.pinnedDangModule(ctx, mod)
 }
 
 func (w *BatteryWriter) pinnedDangModule(ctx context.Context, mod dagql.ObjectResult[*Module]) (*batteryDangModule, error) {
@@ -168,6 +186,9 @@ func (data *batteryDangModule) checkedPin() (batteryDangPin, error) {
 }
 
 func (r *BatteryReader) pinnedDangModule(ctx context.Context, data *batteryDangModule) (mod dagql.ObjectResult[*Module], err error) {
+	if data != nil && data.Installed != "" {
+		return r.installedModule(ctx, data)
+	}
 	p, err := data.checkedPin()
 	if err != nil {
 		return mod, err
@@ -229,11 +250,23 @@ func (w *BatteryWriter) moduleObject(ctx context.Context, obj dagql.AnyObjectRes
 	if v.ArtifactView != nil || v.CollectionBase != nil {
 		return nil, fmt.Errorf("unsupported collection or artifact view for tool %s", v.TypeDef.Name)
 	}
-	m, err := w.pinnedDangModule(ctx, v.Module)
+	m, err := w.describeModule(ctx, v.Module)
 	if err != nil {
 		return nil, err
 	}
-	fields, err := batteryDangFields(ctx, m.Name, v.TypeDef.Name, v.Fields, w.encodeDangRef)
+	encode := w.encodeDangRef
+	if m.Installed != "" {
+		encode = func(ctx context.Context, typ string, val any) (any, error) {
+			// A same-named private field is not authority to look up a raw ID.
+			// Generic bindings can project only a dependency already attached
+			// to the actual receiver and checked by the normal edge policy.
+			if _, ok := val.(dagql.AnyObjectResult); !ok {
+				return nil, fmt.Errorf("unattached %s in checkpoint module state", typ)
+			}
+			return w.encodeDangRef(ctx, typ, val)
+		}
+	}
+	fields, err := m.fields(ctx, v.TypeDef.Name, v.Fields, encode)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +285,7 @@ func (r *BatteryReader) moduleObject(ctx context.Context, payload *batteryDangOb
 	if err != nil {
 		return nil, err
 	}
-	fields, err := batteryDangFields(ctx, payload.Module.Name, payload.Type, stored, r.decodeDangRef)
+	fields, err := payload.Module.fields(ctx, payload.Type, stored, r.decodeDangRef)
 	if err != nil {
 		return nil, err
 	}

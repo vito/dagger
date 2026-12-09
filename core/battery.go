@@ -28,7 +28,8 @@ type BatteryWriter struct {
 // A reader belongs to one LoadScoped result; none of its decoded rows or
 // verified input facts may be carried over to another receipt.
 type BatteryReader struct {
-	router    *LLMRouter // destination metadata snapshot for this restore only
+	installed *InstalledWorkspaceModules // destination composition, scoped to this restore
+	router    *LLMRouter                 // destination metadata snapshot for this restore only
 	store     agentcheckpoint.BlobReader
 	imageTars filesystemTarSizes
 	srv       *dagql.Server

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/dagger/dagger/core/artifact"
 	"github.com/dagger/dagger/dagql"
@@ -78,7 +79,7 @@ func describeBatteryExpertise(e *Expertise) (*batteryExpertise, error) {
 		return nil, fmt.Errorf("unsupported expertise provenance")
 	}
 	uri := "dag://" + r.Name + "/" + n.Name
-	if _, ok := batteryRole(mod.Name(), uri); !ok {
+	if !checkpointSegment.MatchString(r.Name) || !checkpointSegment.MatchString(n.Name) {
 		return nil, fmt.Errorf("unsupported expertise role %q", uri)
 	}
 	for _, node := range []*ModTreeNode{r, n} {
@@ -121,7 +122,7 @@ func (w *BatteryWriter) expertise(ctx context.Context, obj dagql.ObjectResult[*E
 		return nil, err
 	}
 	a := e.Artifact
-	p.Module, err = w.pinnedDangModule(ctx, a.Node.OriginalModule)
+	p.Module, err = w.describeModule(ctx, a.Node.OriginalModule)
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +146,13 @@ func (w *BatteryWriter) expertise(ctx context.Context, obj dagql.ObjectResult[*E
 func (p *batteryExpertise) checkedField() (string, error) {
 	if p == nil || p.Module == nil || p.Identity == "" || (!p.Workspace.Empty() && !p.ContextWorkspace.Empty()) {
 		return "", fmt.Errorf("invalid expertise descriptor")
+	}
+	if p.Module.Installed != "" {
+		field, ok := strings.CutPrefix(p.URI, "dag://"+p.Module.Name+"/")
+		if !ok || !checkpointSegment.MatchString(field) {
+			return "", fmt.Errorf("invalid installed module role %q", p.URI)
+		}
+		return field, nil
 	}
 	field, ok := batteryRole(p.Module.Name, p.URI)
 	if !ok {
@@ -184,7 +192,11 @@ func (r *BatteryReader) expertise(ctx context.Context, p *batteryExpertise) (dag
 			return zero, fmt.Errorf("expertise receiver provenance mismatch")
 		}
 		src := o.Module.Self().GetSource()
-		if src == nil || !p.Module.matchesOrigin(src.Git) {
+		if p.Module.Installed != "" {
+			if o.Module.Self() != mod.Self() {
+				return zero, fmt.Errorf("expertise receiver is from another installed module")
+			}
+		} else if src == nil || !p.Module.matchesOrigin(src.Git) {
 			return zero, fmt.Errorf("expertise receiver pin mismatch")
 		}
 		mod, receiver = o.Module, v
@@ -228,6 +240,9 @@ func batteryExpertiseFromRoot(ctx context.Context, root *ModTreeNode, field, ide
 		return nil, fmt.Errorf("pinned role %q not found", field)
 	}
 	n = projectArtifactNode(n)
+	if n.ObjectType() == nil {
+		return nil, fmt.Errorf("checkpoint role %q does not return an object", field)
+	}
 	a := &Artifact{ModuleName: root.Name, Path: n.CLIPath(), Node: n, TypeName: n.ObjectType().Name, Directives: n.Directives}
 	if typeDimension != "" {
 		a.DimensionNames = map[string]string{"type:" + a.TypeName: typeDimension}

@@ -94,7 +94,7 @@ func restoreAgentCheckpoint(ctx context.Context, q *Query, tid string, revision 
 	if _, bound := ctx.Value(batteryModelKey{}).(batteryModel); !bound {
 		ctx = WithBatteryModel(ctx, "", "")
 	}
-	return loadBattery(ctx, q, store, name, revision, true)
+	return loadBattery(withInstalledCheckpointModules(ctx), q, store, name, revision, true)
 }
 
 func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
@@ -137,6 +137,7 @@ func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
 			}
 		}()
 		ctx = WithBatteryModel(ctx, "", "")
+		ctx = withInstalledCheckpointModules(ctx)
 		rev, err := saveBattery(ctx, q, store, name, prev)
 		if errors.Is(err, agentcheckpoint.ErrCorrupt) && !errors.Is(err, agentcheckpoint.ErrCorruptHead) {
 			// Deduplication can hit a damaged input before Commit checks the
