@@ -148,16 +148,22 @@ func (AgentRestoreSuite) TestBatteryWorkspaceOCI(ctx context.Context, t *testctx
 	}
 	err = target.Do(ctx, &dagger.Request{Query: `{__agentReference(handle:"probe"){id}}`}, &dagger.Response{})
 	require.ErrorContains(t, err, "has no runtime entry in this session")
+	// Failed preflights must not prevent retrying a complete receipt in
+	// this same session. This warm load is not the cold restore below.
+	load := func(client *dagger.Client) *core.Agent {
+		var loaded struct{ Revision string }
+		batteryQuery(ctx, t, client, `{revision:__batteryLoad(name:"workspace-oci")}`, nil, &loaded)
+		require.Equal(t, repeat, loaded.Revision)
+		return batteryLookup(ctx, t, client, "probe")
+	}
+	require.Equal(t, head, batteryHead(ctx, t, load(target)))
 	_, err = bad.Stop(ctx, core.ServiceStopOpts{Kill: true})
 	require.NoError(t, err)
 	_, _ = bt.Stop(ctx)
 	_ = target.Close()
 	_, _, ep = startArchiveEngine(ctx, t, outer, offline(dest))
 	target = batteryConnect(ctx, t, ep, nil)
-	var loaded struct{ Revision string }
-	batteryQuery(ctx, t, target, `{revision:__batteryLoad(name:"workspace-oci")}`, nil, &loaded)
-	require.Equal(t, repeat, loaded.Revision)
-	a = batteryLookup(ctx, t, target, "probe")
+	a = load(target)
 	ws := a.Snapshot().Workspace()
 	require.Equal(t, head, batteryHead(ctx, t, a))
 	changes := ws.Git().Uncommitted()
@@ -228,8 +234,9 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 			require.Equal(t, d, digest.FromBytes(b))
 			return b
 		}
-		// Measure actual PutBlob payload on an incremental replica. Receipt
-		// envelope bytes are logged separately; neither is local save I/O.
+		// Measure actual PutBlob payload on a replica which skips known
+		// digests, not HTTP traffic or local save I/O. Log receipt bytes
+		// separately from the blob bodies.
 		newBodies := map[digest.Digest]int64{}
 		var transferred int64
 		for _, d := range rev.Required {
