@@ -27,11 +27,29 @@ func TestCheckpointHistoryRendersWithoutTelemetry(t *testing.T) {
 	fe.ranShell = true
 	fe.FrontendOpts.Verbosity = dagui.ShowCompletedVerbosity
 	fe.setWindowSizeLocked(windowSize{Width: 80, Height: 20})
-	fe.showCheckpointHistory([]CheckpointTranscript{{"chief", "Chief", "user", "remember this"}, {"chief", "Chief", "assistant", "yes, remembered"}})
+	fe.showCheckpointHistory([]CheckpointTranscript{{Agent: "chief", Name: "Chief", Role: "user", Text: "remember this"}, {Agent: "chief", Name: "Chief", Role: "assistant", Text: "yes, remembered"}, {Agent: "worker", Name: "Worker", Role: "user", Text: "worker-only turn"}})
+	fe.pendingFocusAgent = "chief"
 	fe.recalculateViewLocked()
 	live := ansi.Strip(strings.Join(fe.tui.Frame(), "\n"))
+	require.NotContains(t, live, "worker-only turn")
 	require.Contains(t, live, "remember this")
 	require.Contains(t, live, "yes, remembered")
+	fe.pendingFocusAgent = "worker"
+	fe.recalculateViewLocked()
+	live = ansi.Strip(strings.Join(fe.tui.Frame(), "\n"))
+	require.Contains(t, live, "worker-only turn")
+	require.NotContains(t, live, "remember this")
+	// Simulate a log-cache sweep while the chief's tab is hidden. There
+	// are no backing engine spans to fetch when we show it again.
+	for _, node := range fe.checkpointConversation["chief"] {
+		id := node.Span.ID
+		delete(fe.requestedLogs, id)
+		fe.dropLogTerminal(id)
+	}
+	fe.pendingFocusAgent = "chief"
+	fe.recalculateViewLocked()
+	require.Contains(t, ansi.Strip(strings.Join(fe.tui.Frame(), "\n")), "remember this")
+	fe.pendingFocusAgent = ""
 	fe.shell = nil
 	var buf bytes.Buffer
 	require.NoError(t, fe.FinalRender(&buf))

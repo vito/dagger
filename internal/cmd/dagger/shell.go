@@ -230,6 +230,9 @@ type shellCallHandler struct {
 	cancel func()
 	// exitRequested is set when the user leaves with exit or /exit.
 	exitRequested atomic.Bool
+	// /exit --force deliberately skipped the cut; never claim a final
+	// checkpoint is resumable just because an older cut or archive exists.
+	exitWithoutCheckpoint atomic.Bool
 	// Before tearing down an agent prompt, make a final durable cut. An
 	// unsupported or busy cut leaves the shell and its engine session live.
 	flushBeforeExit func(context.Context) error
@@ -925,6 +928,7 @@ func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptI
 				return err
 			}
 		}
+		h.exitWithoutCheckpoint.Store(line == "/exit --force")
 		h.exitRequested.Store(true)
 		h.cancel()
 		return nil

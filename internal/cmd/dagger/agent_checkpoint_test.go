@@ -50,7 +50,7 @@ func TestResumeAgentTracePrefersCheckpointWithoutReplay(t *testing.T) {
 				require.Equal(t, map[string]any{"trace": req.traceID}, q.Variables)
 				return 200, `{"data":{"revision":"latest"}}`
 			case strings.Contains(q.Query, "messages"):
-				return 200, `{"data":{"agents":[{"handle":"c","name":"chief","snapshot":{"messages":[{"role":"USER","content":[{"kind":"TEXT","text":"remember"}]},{"role":"ASSISTANT","content":[{"kind":"THINKING","text":"private"},{"kind":"TEXT","text":"done"}]}]}}]}}`
+				return 200, `{"data":{"agents":[{"handle":"c","name":"chief","snapshot":{"messages":[{"role":"USER","origin":{"kind":"AGENT","agentName":"worker","ref":"#2","replyTo":"#1"},"content":[{"kind":"TEXT","text":"remember"}]},{"role":"USER","content":[{"kind":"TOOL_RESULT","errored":true,"content":[{"kind":"TEXT","text":"missing"},{"kind":"IMAGE","mimeType":"image/png"}]}]},{"role":"ASSISTANT","content":[{"kind":"THINKING","text":"private"},{"kind":"TEXT","text":"done"}]}]}}]}}`
 			case strings.Contains(q.Query, "__agentCheckpointAgents"):
 				return 200, `{"data":{"agents":[{"handle":"w","name":"assistant","id":"new-worker","parent":{"handle":"c"}},{"handle":"c","name":"chief","id":"new-chief"}]}}`
 			default:
@@ -63,7 +63,8 @@ func TestResumeAgentTracePrefersCheckpointWithoutReplay(t *testing.T) {
 		cleanup, err := resumeAgentTrace(t.Context(), dag, fe, dst, req)
 		require.NoError(t, err)
 		require.Equal(t, []idtui.CheckpointTranscript{
-			{Agent: "c", Name: "chief", Role: "user", Text: "remember"},
+			{Agent: "c", Name: "chief", Role: "user", Text: "remember", OriginKind: "AGENT", OriginAgentName: "worker", OriginRef: "#2", OriginReplyTo: "#1"},
+			{Agent: "c", Name: "chief", Role: "tool", Text: "Tool error: missing\n[image: image/png]"},
 			{Agent: "c", Name: "chief", Role: "assistant", Text: "done"},
 		}, fe.messages)
 		cleanup()
@@ -127,6 +128,7 @@ func TestCheckpointExitRefusalKeepsPromptOpen(t *testing.T) {
 			require.NoError(t, h.HandlePrompt(t.Context(), idtui.PromptInput{Text: "/exit --force"}))
 			require.Equal(t, 1, flushed)
 			require.True(t, canceled)
+			require.True(t, h.exitWithoutCheckpoint.Load(), "force exit must suppress the resume hint")
 		} else {
 			require.NoError(t, h.CheckpointExitGuard()(t.Context()), "Ctrl+D retries the same guard")
 			require.Equal(t, 2, flushed)

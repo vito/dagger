@@ -248,6 +248,9 @@ type frontendPretty struct {
 	promotedConversationAgent string
 	promotedConversation      []*dagui.MessageNode
 	promotedConversationHost  *dagui.Span
+	// Read-only checkpoint prefix, indexed by the handle of the restored
+	// runtime. These rows predate that runtime's first live loop span.
+	checkpointConversation map[string][]*dagui.MessageNode
 
 	// logProvider lazily fetches a span's logs on demand (e.g. on expand, or
 	// when a failure is surfaced). The bool is whether to roll up descendant
@@ -6538,7 +6541,7 @@ func (fe *frontendPretty) promoteConversationLocked() {
 	// this session says something the host's subtree holds no message and the
 	// restored scrollback would stay hidden behind the setup rows.
 	scope, nodes := fe.conversationToPromote()
-	if len(nodes) == 0 {
+	if len(nodes) == 0 && (scope == "" || fe.checkpointConversation == nil) {
 		return
 	}
 	// Withdraw the previous scope before wiring the new one: promotion only
@@ -6749,10 +6752,27 @@ func (fe *frontendPretty) conversationToPromote() (string, []*dagui.MessageNode)
 	whole := func() (string, []*dagui.MessageNode) {
 		return "", fe.db.SurfacedConversation()
 	}
+	focused := fe.focusedAgentID()
+	if fe.checkpointConversation != nil {
+		if focused == "" && fe.shell == nil {
+			focused = fe.promotedConversationAgent // the last visible tab at exit
+		}
+		if focused != "" {
+			history := fe.checkpointConversation[focused]
+			for _, a := range fe.db.Agents() {
+				if a.ID == focused {
+					if live := fe.db.SurfacedConversationForAgent(a); len(live) != 0 {
+						return focused, slices.Concat(history, live)
+					}
+					break
+				}
+			}
+			return focused, history
+		}
+	}
 	if fe.agentRoster == nil || !fe.agentRoster.Switchable() {
 		return whole()
 	}
-	focused := fe.focusedAgentID()
 	if focused == "" {
 		return whole()
 	}

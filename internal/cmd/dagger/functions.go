@@ -1626,7 +1626,7 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 	if opts.exited != nil {
 		opts.exited(exitedDeliberately(ctx, handler))
 	}
-	if opts.exitedResumable != nil {
+	if opts.exitedResumable != nil && err == nil && !handler.exitWithoutCheckpoint.Load() {
 		if s, _ := handler.llmMaybe(); s != nil && s.Resumable() && traceID.IsValid() {
 			opts.exitedResumable(traceID.String())
 		}

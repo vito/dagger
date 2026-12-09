@@ -145,12 +145,19 @@ func displayCheckpointHistory(ctx context.Context, dag *dagger.Client, fe archiv
 			Snapshot     struct {
 				Messages []struct {
 					Role    string
-					Content []struct{ Kind, Text, ToolName string }
+					Origin  *struct{ Kind, AgentName, Ref, ReplyTo string }
+					Content []struct {
+						Kind, Text, ToolName string
+						Errored              bool
+						Content              []struct{ Kind, Text, MIMEType string }
+					}
 				}
 			}
 		}
 	}
-	if err := dag.Do(ctx, &dagger.Request{Query: `{agents:__agentCheckpointAgents {handle name snapshot {messages {role content {kind text toolName}}}}}`}, &dagger.Response{Data: &res}); err != nil {
+	if err := dag.Do(ctx, &dagger.Request{Query: `{agents:__agentCheckpointAgents {handle name snapshot {messages {
+		role origin {kind agentName ref replyTo} content {kind text toolName errored content {kind text mimeType}}
+	}}}}`}, &dagger.Response{Data: &res}); err != nil {
 		return err
 	}
 	var transcripts []idtui.CheckpointTranscript
@@ -167,7 +174,25 @@ func displayCheckpointHistory(ctx context.Context, dag *dagger.Client, fe archiv
 				case "TOOL_CALL":
 					text = "Tool call: " + b.ToolName
 				case "TOOL_RESULT":
-					text = "Tool result: " + text
+					var parts []string
+					if text != "" {
+						parts = append(parts, text)
+					}
+					// Structured tool results carry their content after any
+					// top-level text. Never fetch the media payload itself.
+					for _, child := range b.Content {
+						switch child.Kind {
+						case "TEXT":
+							parts = append(parts, child.Text)
+						case "IMAGE", "AUDIO", "DOCUMENT":
+							parts = append(parts, fmt.Sprintf("[%s: %s]", strings.ToLower(child.Kind), child.MIMEType))
+						}
+					}
+					prefix := "Tool result: "
+					if b.Errored {
+						prefix = "Tool error: "
+					}
+					text = prefix + strings.Join(parts, "\n")
 					role = "tool"
 				case "IMAGE", "AUDIO", "DOCUMENT":
 					text = "[" + strings.ToLower(b.Kind) + "]"
@@ -175,7 +200,11 @@ func displayCheckpointHistory(ctx context.Context, dag *dagger.Client, fe archiv
 					continue // omit private reasoning and opaque provider data
 				}
 				if text != "" {
-					transcripts = append(transcripts, idtui.CheckpointTranscript{Agent: a.Handle, Name: a.Name, Role: role, Text: text})
+					row := idtui.CheckpointTranscript{Agent: a.Handle, Name: a.Name, Role: role, Text: text}
+					if o := m.Origin; o != nil {
+						row.OriginKind, row.OriginAgentName, row.OriginRef, row.OriginReplyTo = o.Kind, o.AgentName, o.Ref, o.ReplyTo
+					}
+					transcripts = append(transcripts, row)
 				}
 			}
 		}
