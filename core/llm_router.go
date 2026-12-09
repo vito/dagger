@@ -479,9 +479,6 @@ func (r *LLMRouter) Route(model, provider string) (*LLMEndpoint, error) {
 		var defaultProvider LLMProvider
 		model, defaultProvider = r.DefaultRoute()
 		provider = string(defaultProvider)
-	case LLMProvider(provider) == Local:
-		// An explicit local provider takes literal model IDs, even when the
-		// server calls a model by a Dagger alias (e.g. llama).
 	default:
 		model = resolveModelAlias(model)
 	}

@@ -76,6 +76,9 @@ func TestBatteryLiveConversation(t *testing.T) {
 	recording := row.Unwrap().(*frozen[*batteryConversation]).State
 	require.False(t, recording.Live)
 	require.Equal(t, smd.LLMConfig.DefaultModel, recording.Model)
+	smd.LLMConfig.DefaultModel = "claude"
+	_, err = w.conversation(WithBatteryModel(src, "", ""), defaultModel)
+	require.ErrorContains(t, err, "pin source model and provider")
 
 	dst, env, _, srv := newSession("destination-session")
 	dmd, err := engine.ClientMetadataFromContext(dst)
@@ -108,15 +111,15 @@ func TestBatteryLiveConversation(t *testing.T) {
 		require.Equal(t, env.anthropic.BaseURL, ep.BaseURL)
 	}
 	dmd.LLMConfig.DefaultProvider = "local"
-	dmd.LLMConfig.DefaultModel = "llama"
-	dmd.LLMConfig.Providers["local"] = &engine.LLMProviderConfig{Model: "llama", BaseURL: "http://127.0.0.1:1", APICompat: "openai"}
+	dmd.LLMConfig.DefaultModel = "local-test-model"
+	dmd.LLMConfig.Providers["local"] = &engine.LLMProviderConfig{Model: "local-test-model", BaseURL: "http://127.0.0.1:1", APICompat: "openai"}
 	restored, err := r.conversation(WithBatteryModel(dst, "", ""), snapshot.State)
 	require.NoError(t, err)
 	dmd.LLMConfig.Providers["local"].Model = "new-default"
 	route, err := restored.Self().Route(dst)
 	require.NoError(t, err)
 	require.Equal(t, Local, route.Provider)
-	require.Equal(t, "llama", route.Model)
+	require.Equal(t, "local-test-model", route.Model)
 
 	// A destination recording has no provider string. A later change to
 	// the local backend must not start sending that recording's history.

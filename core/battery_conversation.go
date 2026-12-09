@@ -81,18 +81,19 @@ func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult
 	}
 	d := batteryConversation{Owner: l.OwnerAgentHandle, NoDefaultPrompt: l.disableDefaultSystemPrompt, MaxSteps: l.maxSteps, Messages: l.Messages}
 	_, local := ctx.Value(batteryModelKey{}).(batteryModel)
-	if local && l.provider != "" && !l.batteryRecordingOnly {
-		// Explicit providers bypass recording dispatch. Do not depend on a
-		// now-unavailable source configuration just to discard that route.
-		d.Live = true
-	} else if local {
-		// A default may be a recording, and a live provider may serve a
-		// model named recording-*. Classify the route, not the selector.
-		route, err := l.Route(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if _, recording := route.Client.(*RecordedResponseProvider); recording {
+	if local && !l.batteryRecordingOnly {
+		// Never upgrade an ambiguous recording selector to live based on
+		// the capturing client's current configuration. If an empty or
+		// recording-shaped selector now resolves to a live backend, the
+		// caller must pin its model/provider before opting into live capture.
+		if l.provider == "" && (l.model == "" || new(LLMRouter).isRecording(l.model)) {
+			route, err := l.Route(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if _, recording := route.Client.(*RecordedResponseProvider); !recording {
+				return nil, fmt.Errorf("battery: pin source model and provider before capturing an ambiguous route")
+			}
 			d.Model, d.Effort = route.Model, l.reasoningEffort
 		} else {
 			d.Live = true
@@ -181,13 +182,11 @@ func (r *BatteryReader) conversation(ctx context.Context, d *batteryConversation
 		}
 		// Keep the selector for aliases/prefixes; a resolved model ID is
 		// not another selector (e.g. openai-codex/gpt resolves to gpt).
-		// Explicit local routes take literal model IDs instead. Recordings
-		// have no provider name: pin them to the offline path explicitly.
 		l.provider = string(route.Provider)
 		if _, recording := route.Client.(*RecordedResponseProvider); recording {
+			// Choosing a recording destination opts this restored tip into
+			// recording-only mode, just like loading an offline receipt.
 			l.model, l.batteryRecordingOnly = route.Model, true
-		} else if route.Provider == Local {
-			l.model = route.Model
 		}
 	} else {
 		if _, err := batteryRecordingEndpoint(d.Model, d.Provider, d.Effort); err != nil {
