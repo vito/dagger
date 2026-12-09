@@ -208,8 +208,12 @@ class Provider(BaseHTTPRequestHandler):
             if isinstance(last_prompt, list):
                 last_prompt = ''.join(part.get('text', '') for part in last_prompt)
             calls = []
+            if state.credentials:
+                state.credentials.check_request(body)
             if 'Create a concise title' in last_prompt:
                 text = 'Checkpoint Dogfood'
+            elif state.credentials:
+                text, calls = state.credentials.exchange(state, body, last_prompt)
             else:
                 label = state.label
                 if state.step == 0:
@@ -434,6 +438,8 @@ def session(server, env, pid, label, trace=None, export=False):
                 raise RuntimeError(f'{args} exited early: {p.returncode}')
             if server.failure:
                 raise RuntimeError(server.failure)
+            if server.credentials:
+                server.credentials.approval(server)
             return True
         try:
             until(lambda: healthy() and request(CONSOLE + '/toolset'))
@@ -485,7 +491,7 @@ def session(server, env, pid, label, trace=None, export=False):
         return m[1]
 
 
-def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir, local_archive):
+def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir, local_archive, credentials=None):
     repo = Path(home) / 'checkout'
     repo.mkdir()
     os.chdir(repo)
@@ -493,10 +499,15 @@ def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir, local_ar
     Path('.gitignore').write_text('/out\n')
     Path('main.go').write_text('package main\nfunc main() {}\n')
     search = SearchWorkload(corpus, turns) if corpus else None
+    if credentials:
+        credentials.install(Path(home), git)
     git('init', '-q', '-b', 'main')
     git('add', '.')
     git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
     server = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+    server.credentials = credentials
+    if credentials:
+        credentials.publish(repo, git)
     server.search, server.profile_dir, server.cli_pid = search, profile_dir, None
     if profile_dir:
         profile_dir.mkdir(parents=True, exist_ok=True)
@@ -535,6 +546,10 @@ def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir, local_ar
                     pass  # An unrelated short-lived process exited during the scan.
             pid, = engines
             sample('baseline', pid, False, server)
+            if credentials:
+                credentials.verify(server, cli_env, pid, session)
+                print('PASS', flush=True)
+                return
             if arm:
                 cli_env['_DAGGER_AGENT_ROTATE_TURNS'] = str(interval) if arm == 'rotate' else '0'
                 print(json.dumps(dict(arm=arm, turns=turns, interval=interval)), flush=True)

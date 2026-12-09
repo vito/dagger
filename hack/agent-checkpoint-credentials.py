@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Offline test of `dagger agent -r` with an unmodified installed Contributor.
+Use agent-checkpoint-dogfood.py's disposable dev engine recipe with both
+scripts under /hack, `apk add python-3.12 openssl iproute2 curl`, and --agents
+pointing to a Git checkout (including .git) at the pin below. For example,
+mount git("https://github.com/vito/agents").ref(PIN).tree(discardGitDir: false)
+at /agents and run `python3.12 -u /hack/agent-checkpoint-credentials.py
+--agents /agents`. No user config is inherited.
+The engine, CLI, registries, Git, API and model run in a fresh network
+namespace without an external interface. Run only in a disposable image:
+the script installs a local test CA and registry config there.
+
+To avoid installing packages or contacting GitHub, the registry serves a
+tiny fixture for alpine:3.22. Its `gh` stand-in allows the extension setup
+and one `gh api user` GET, authenticated with the env var that the actual
+Contributor.gh tool injects. It cannot run another verb or print a token.
+"""
+import argparse
+import base64
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import runpy
+import secrets
+import shutil
+import ssl
+import subprocess
+import tarfile
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import URLError
+from urllib.parse import urlsplit
+
+DOGFOOD = Path(__file__).with_name('agent-checkpoint-dogfood.py').resolve()
+# github.com/vito/dang at 93ab1e4's lockfile, not an experimental module.
+PIN = 'bdd7239241c9a9e3864f5dca970e67548ee2950c'
+API = '192.0.2.1'  # local to the private namespace, reachable from workers
+
+
+def archive(files, compressed=False):
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode='w:gz' if compressed else 'w') as t:
+        for path, contents in files.items():
+            ent = tarfile.TarInfo(path.lstrip('/'))
+            ent.mode = 0o755
+            ent.size = len(contents)
+            t.addfile(ent, io.BytesIO(contents))
+    return out.getvalue()
+
+
+def toolbox_fixture(endpoint):
+    """A single-layer read-only OCI mirror for Contributor's toolbox."""
+    arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}[platform.machine()]
+    gh = f'''#!/bin/sh
+set -eu
+case "$*" in
+  'extension install github/gh-stack --pin v0.2.1') exit 0;;
+  'api user') [ "$GH_REPO" = fixture/project ] && exec /bin/curl -fsS --header "Authorization: Bearer $GH_TOKEN" {endpoint}/user;;
+  *) exit 2;;
+esac
+'''.encode()
+    # Real shell/coreutils and only their loader dependencies. Match the
+    # pinned bootstrap commands exactly; unexpected installs fail closed.
+    busybox = Path(shutil.which('busybox'))
+    files = {'bin/busybox': busybox.read_bytes(), 'bin/sh': busybox.read_bytes()}
+    curl = Path(shutil.which('curl'))
+    files['bin/curl'] = curl.read_bytes()
+    for exe in (busybox, curl):
+        for lib in re.findall(r'/[^\s()]+', subprocess.check_output(['ldd', exe], text=True)):
+            files[lib] = Path(lib).read_bytes()
+    for name in ('uname', 'tar', 'install', 'rm', 'tr', 'mkdir', 'cp'):
+        files['bin/' + name] = f'#!/bin/sh\nexec /bin/busybox {name} "$@"\n'.encode()
+    files.update({
+        'bin/apk': b'#!/bin/sh\n[ "$*" = "add --no-cache git jq" ]\n',
+        'bin/git': b'#!/bin/sh\n[ "$*" = "config --global --add safe.directory *" ]\n',
+        'bin/wget': f'#!/bin/sh\n[ "$*" = "-qO /tmp/gh.tgz https://github.com/cli/cli/releases/download/v2.101.0/gh_2.101.0_linux_{arch}.tar.gz" ] || exit 2\nexec /bin/cp /offline/gh.tgz /tmp/gh.tgz\n'.encode(),
+        'offline/gh.tgz': archive({f'gh_2.101.0_linux_{arch}/bin/gh': gh}, True),
+        'tmp/.keep': b'', 'usr/local/bin/.keep': b'',
+    })
+    entries = {}
+    def put(kind, payload):
+        data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+        dgst = 'sha256:' + hashlib.sha256(data).hexdigest()
+        mime = 'application/vnd.oci.image.' + kind
+        entries[dgst] = (mime, data)
+        return dict(mediaType=mime, size=len(data), digest=dgst)
+    layer = put('layer.v1.tar', archive(files))
+    config = put('config.v1+json', dict(os='linux', architecture=arch,
+                 config=dict(Env=['PATH=/usr/local/bin:/bin']), rootfs=dict(type='layers', diff_ids=[layer['digest']])))
+    manifest = put('manifest.v1+json', dict(schemaVersion=2, mediaType='application/vnd.oci.image.manifest.v1+json', config=config, layers=[layer]))
+    entries['3.22'] = entries[manifest['digest']]
+    return entries
+
+
+class Service(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def serve(self):
+        f = self.server.fixture
+        path = urlsplit(self.path).path
+        headers = {}
+        if path == '/user' and self.command == 'GET':
+            authorized = f.phase == 'source' or f.answered and f.phase in ('approved', 'readded')
+            ok = (authorized and f.issued and f.expected is not None and
+                  self.headers.get('Authorization') == 'Bearer ' + f.expected)
+            f.auth.append(ok)
+            if not ok:
+                self.send_error(403)
+                return
+            mime, data = 'text/plain', b'read-only fixture user'
+        elif path == '/v2/':
+            mime, data = 'application/json', b'{}'
+        elif match := re.fullmatch(r'/v2/library/alpine/(?:manifests|blobs)/([^/]+)', path):
+            if match[1] not in f.image:
+                self.send_error(404)
+                return
+            mime, data = f.image[match[1]]
+            headers['Docker-Content-Digest'] = 'sha256:' + hashlib.sha256(data).hexdigest()
+        else:
+            match = re.fullmatch(r'/(work|vito/agents)(?:\.git)?/(info/refs|git-upload-pack)', path)
+            if not match or (self.command == 'GET') != (match[2] == 'info/refs'):
+                self.send_error(404)
+                return
+            advertise = self.command == 'GET'
+            cmd = ['git', 'upload-pack', '--stateless-rpc'] + (['--advertise-refs'] if advertise else [])
+            repo = f.home / ('work.git' if match[1] == 'work' else 'agents.git')
+            data = subprocess.check_output(cmd + [repo], input=self.rfile.read(int(self.headers.get('Content-Length', 0))))
+            if advertise:
+                data = b'001e# service=git-upload-pack\n0000' + data
+            mime = 'application/x-git-upload-pack-' + ('advertisement' if advertise else 'result')
+        self.send_response(200)
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        if self.command != 'HEAD':
+            self.wfile.write(data)
+
+    do_GET = do_HEAD = do_POST = serve
+
+
+def assert_clean(data, forbidden):
+    assert not any(marker in data for marker in forbidden), 'credential material or source locator in receipt/model exchange'
+    assert not re.search(rb'argon2:[A-Za-z0-9+/]{43}', data), 'session secret handle in receipt/model exchange'
+    if data.startswith(b'\x1f\x8b'):
+        assert_clean(gzip.decompress(data), forbidden)
+    for atom in re.findall(rb'[A-Za-z0-9+/]{12,}={0,2}', data):
+        try:
+            raw = base64.b64decode(atom, validate=True)
+        except ValueError:
+            continue
+        assert b'\x0a\x06Secret' not in raw, 'base64 DagQL Secret ID in receipt/model exchange'
+        # Includes revision manifests and any byte fields nested in payloads.
+        assert_clean(raw, forbidden)
+
+
+class Credentials:
+    def __init__(self, agents, dogfood):
+        self.agents, self.dogfood = agents, dogfood
+
+    def install(self, home, git):
+        self.home, self.forbidden, self.schemas = home, [], None
+        self.edit = 'edit-' + secrets.token_hex(10)
+        cert, key = home / 'local.crt', home / 'local.key'
+        subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                        '-subj', '/CN=checkpoint-local', '-addext', 'subjectAltName=IP:127.0.0.1,DNS:github.com',
+                        '-keyout', key, '-out', cert], check=True, stderr=subprocess.DEVNULL)
+        with Path('/usr/local/share/ca-certificates/checkpoint-fixture.crt').open('xb') as f:
+            f.write(cert.read_bytes())
+        subprocess.run(['update-ca-certificates'], check=True)
+        hosts = home / 'hosts'
+        hosts.write_text('127.0.0.1 localhost github.com\n')
+        subprocess.run(['mount', '--bind', hosts, '/etc/hosts'], check=True)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        for addr in [('127.0.0.1', 443), ('0.0.0.0', 5080)]:
+            server = ThreadingHTTPServer(addr, Service)
+            if addr[1] == 443:
+                server.socket = tls.wrap_socket(server.socket, server_side=True)
+            server.fixture = self
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.image = toolbox_fixture(f'http://{API}:5080')
+        Path('/etc/dagger/engine.json').write_text(json.dumps({'registries': {
+            'docker.io': {'mirrors': ['127.0.0.1:5080']}, '127.0.0.1:5080': {'http': True}}}))
+        git('clone', '--bare', self.agents, home / 'agents.git')
+        # The input may be a detached, shallow checkout. Advertise its actual
+        # commit, including under HEAD, for Git's remote visibility query.
+        assert git('--git-dir', home / 'agents.git', 'rev-parse', PIN+'^{commit}') == PIN
+        git('--git-dir', home / 'agents.git', 'update-ref', 'refs/heads/main', PIN)
+        git('--git-dir', home / 'agents.git', 'symbolic-ref', 'HEAD', 'refs/heads/main')
+        Path('dagger.toml').write_text(f'[modules.contributor]\nsource = "https://github.com/vito/agents#{PIN}:contributor"\n[modules.contributor.settings]\nremote = "fixture/project"\n')
+
+    def publish(self, repo, git):
+        git('clone', '--bare', repo, self.home / 'work.git')
+        git('remote', 'add', 'origin', 'https://127.0.0.1/work.git')
+        git('fetch', 'origin')
+        git('branch', '--set-upstream-to=origin/main', 'main')
+
+    def check_request(self, body):
+        assert_clean(json.dumps(body).encode(), self.forbidden)
+
+    def exchange(self, state, body, prompt):
+        history = [m for m in body['messages'] if m['role'] != 'system']
+        label, step = state.label, state.step
+        assert label in prompt
+        funcs = {t['function']['name']: t['function'] for t in body['tools']}
+        assert 'gh' in funcs and 'pushBranch' in funcs, f'Contributor toolset missing: {sorted(funcs)}'
+        assert set(funcs['gh']['parameters']['properties']) == {'args'}
+        if self.schemas is None:
+            self.schemas = funcs
+        assert funcs == self.schemas, 'restored tool schemas differ'
+        actions = []
+        if label == 'source':
+            actions.append(('DangEval', {'source': f'ws = ws.withNewFile("main.go", "{self.edit}")'}, 'ws written'))
+        # A failed/denied gh does not prevent the *next* tool and model reply.
+        actions.extend([('gh', {'args': ['api', 'user']}, 'read-only fixture user' if label in ('source', 'approved', 'readded') else self.failure),
+                        ('DangEval', {'source': 'print(ws.git.head.commit + ":" + ws.file("main.go").contents)'}, state.head + ':' + self.edit)])
+        if step == 0:
+            state.first_request_at = time.monotonic()
+            assert history[:-1] == state.prefix and history[-1]['role'] == 'user', 'restored history differs'
+        else:
+            assert history[:-2] == self.before and history[-2]['role'] == 'assistant'
+            call, = history[-2]['tool_calls']
+            name, args, expected = actions[step-1]
+            assert call['id'] == history[-1]['tool_call_id'] == f'{label}-{step-1}'
+            assert history[-1]['role'] == 'tool' and call['function']['name'] == name
+            assert json.loads(call['function']['arguments']) == args
+            actual = history[-1]['content']
+            assert re.search(re.escape(expected), actual, re.I), f'{name}: {actual[:1000]}'
+        if step == len(actions):
+            text = 'VERIFIED-' + label
+            state.prefix = history + [{'role': 'assistant', 'content': text}]
+            state.final_reply_at = time.monotonic()
+            return text, []
+        self.before = history
+        name, args, _ = actions[step]
+        if name == 'gh':
+            self.issued = True
+        state.step += 1
+        return None, [{'id': f'{label}-{step}', 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(args)}}]
+
+    def approval(self, state):
+        if state.label not in ('approved', 'readded', 'declined') or self.answered:
+            return
+        request, console = self.dogfood['request'], self.dogfood['CONSOLE']
+        try:
+            screen = request(console + '/screen')
+        except URLError:
+            return
+        if f'Run "{self.key}" on your machine to read a secret?' not in screen:
+            return
+        assert not self.reads.exists(), 'destination provider executed before approval'
+        if 'y  Allow once' not in screen:
+            request(console + '/key', 'alt+a')
+            return
+        assert 'Always allow' not in screen
+        request(console + '/key', 'n' if state.label == 'declined' else 'y')
+        self.answered = True
+        if state.label != 'declined':
+            self.permit.touch()  # no credential bytes before the console acknowledges y
+
+    def verify(self, server, env, pid, session):
+        trace = None
+        destination_key = 'PROBE_' + secrets.token_hex(8).upper()
+        for label in ('source', 'approved', 'declined', 'absent', 'readded'):
+            assert Path('main.go').read_text() == 'package main\nfunc main() {}\n', 'host unexpectedly received the edit'
+            config = self.home / (label + '.toml')
+            local = dict(env, DAGGER_CONFIG=str(config), DO_NOT_TRACK='1')
+            self.phase, self.issued, self.expected, self.answered, self.auth = label, False, None, False, []
+            if label != 'absent':
+                self.key = ('PROBE_' + secrets.token_hex(8).upper()) if label == 'source' else destination_key
+                token = 'fake-' + secrets.token_hex(24)
+                self.reads, self.permit = self.home / (label + '.reads'), self.home / (label + '.permit')
+                # Observable cmd:// provider: record *every attempt*, never
+                # its value, even if no subsequent request reaches the API.
+                command = self.home / self.key
+                command.write_text('''#!/bin/sh
+set -eu
+echo attempt >> "$PROBE_READS"
+# The /key HTTP timeout is 15s. A slow render can delay acknowledgement.
+i=0
+while [ ! -f "$PROBE_PERMIT" ]; do
+    i=$((i+1)); [ "$i" -lt 250 ] || exit 1
+    sleep 0.1
+done
+printf %s "$PROBE_VALUE"
+''')
+                command.chmod(0o700)
+                local.update(PATH=str(self.home) + ':' + env['PATH'], PROBE_VALUE=token,
+                             PROBE_READS=str(self.reads), PROBE_PERMIT=str(self.permit))
+                if label == 'source':
+                    self.permit.touch()  # source owner configured the original constructor
+                self.expected = token if label != 'declined' else None
+                self.forbidden.extend([self.key.encode(), token.encode()])
+                config.write_text(f'[workspaces."127.0.0.1/work".modules.contributor.settings]\ngithubToken = "cmd://{self.key}"\n')
+            else:
+                config.write_text('')
+            self.failure = 'denied' if label == 'declined' else 'No GitHub token'
+            trace = session(server, local, pid, label, trace)
+            assert self.auth == ([True] if self.expected else []), 'missing, replayed or unexpected authenticated read'
+            assert self.answered == (label in ('approved', 'readded', 'declined'))
+            if label in ('approved', 'readded'):
+                assert self.reads.read_text() == 'attempt\n', 'approval must hold one provider read'
+            if label == 'declined':
+                assert not self.reads.exists(), 'denial must never invoke the host command'
+            config.unlink()
+            if label != 'absent':
+                # The old executable must not be on PATH in a fresh session.
+                command.unlink()
+            store = self.home / 'checkpoints'
+            assert any((store / 'revisions').iterdir())
+            for p in store.rglob('*'):
+                if p.is_file():
+                    assert_clean(p.read_bytes(), self.forbidden)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--agents', type=Path, required=True, help='local vito/agents checkout containing the pinned commit')
+    opts = parser.parse_args()
+    if (not __debug__ or not shutil.which('dagger-entrypoint.sh') or
+            not Path('/var/lib/dagger').is_dir() or any(Path('/var/lib/dagger').iterdir())):
+        raise RuntimeError('requires assertions and a fresh disposable engine image')
+    os.unshare(os.CLONE_NEWNET)
+    subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
+    subprocess.run(['ip', 'addr', 'add', API+'/32', 'dev', 'lo'], check=True)
+    dogfood = runpy.run_path(str(DOGFOOD))
+    fixture = Credentials(opts.agents.resolve(), dogfood)
+    with tempfile.TemporaryDirectory() as home:
+        dogfood['run'](home, 0, False, None, 0, 0, None, None, False, fixture)
