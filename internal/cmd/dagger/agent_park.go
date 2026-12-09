@@ -356,11 +356,15 @@ func checkRotationRoster(ctx context.Context, dag *dagger.Client) error {
 		Agents  []struct {
 			State    string
 			Snapshot route
+			Baseline *struct{ Kind string }
 		}
 	}
 	err := dag.Do(ctx, &dagger.Request{Query: `{
 		default: llm { model provider reasoningEffort }
-		agents: __agentCheckpointAgents { state snapshot { model provider reasoningEffort } }
+		agents: __agentCheckpointAgents {
+			state snapshot { model provider reasoningEffort }
+			baseline: __agentWorkspaceBaseline { kind: __typename }
+		}
 	}`}, &dagger.Response{Data: &res})
 	if err != nil {
 		return fmt.Errorf("could not verify rotation roster: %w", err)
@@ -371,6 +375,9 @@ func checkRotationRoster(ctx context.Context, dag *dagger.Client) error {
 	for _, a := range res.Agents {
 		if a.State != "IDLE" {
 			return errors.New("not every agent is idle")
+		}
+		if a.Baseline == nil || a.Baseline.Kind != "Workspace" {
+			return errors.New("agent has no authoritative workspace save baseline")
 		}
 		if a.Snapshot != res.Default {
 			return errors.New("agent uses a nondefault model, provider or reasoning effort")
@@ -458,9 +465,25 @@ func (p *agentParker) unparkable(ctx context.Context, sessionID string, rotation
 		if busy {
 			return fmt.Sprintf("conversation %s has a turn in flight", a.name), agentParkRecheck
 		}
-		if len(a.tunnels) > 0 {
+		unlock, err := a.lockConversation(ctx)
+		if err != nil {
+			return "could not check conversation tunnels", agentParkRecheck
+		}
+		hasTunnels := len(a.tunnels) > 0
+		unlock()
+		if hasTunnels {
 			// Tunnels are services of this session.
 			return fmt.Sprintf("conversation %s has tunnels", a.name), agentParkRecheck
+		}
+		if rotation {
+			// Dirty is safe only across a fresh cut that carries the actual
+			// Ctrl+S baseline separately from the edited tip. Also verify
+			// every server-side baseline in checkRotationRoster (including
+			// agents this frontend has never focused).
+			if !p.checkpoints || !s.checkpointBaselines || a.lastSynced() == nil {
+				return fmt.Sprintf("conversation %s has no verified save baseline", a.name), agentParkRecheck
+			}
+			continue
 		}
 		if unsaved, err := conversationHasUnsavedWork(ctx, s, a, rt); err != nil {
 			return fmt.Sprintf("could not compare conversation %s to its checkout: %v", a.name, err), agentParkRecheck

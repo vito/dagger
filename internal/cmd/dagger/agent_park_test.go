@@ -47,7 +47,7 @@ func TestCheckRotationRoster(t *testing.T) {
 	} {
 		dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
 			require.Contains(t, req.Query, "__agentCheckpointAgents")
-			return 200, fmt.Sprintf(`{"data":{"default":%s,"agents":[{"state":"IDLE","snapshot":%s},{"state":%q,"snapshot":%s}]}}`, route, route, tc.state, tc.route)
+			return 200, fmt.Sprintf(`{"data":{"default":%s,"agents":[{"state":"IDLE","baseline":{"kind":"Workspace"},"snapshot":%s},{"state":%q,"baseline":{"kind":"Workspace"},"snapshot":%s}]}}`, route, route, tc.state, tc.route)
 		})
 		err := checkRotationRoster(t.Context(), dag)
 		if tc.safe {
@@ -56,6 +56,14 @@ func TestCheckRotationRoster(t *testing.T) {
 			require.Error(t, err)
 		}
 	}
+}
+
+func TestRotationRefusesUnknownWorkspaceBoundary(t *testing.T) {
+	dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
+		require.Contains(t, req.Query, "__agentWorkspaceBaseline")
+		return 200, `{"data":{"default":{"model":"m","provider":"p"},"agents":[{"state":"IDLE","snapshot":{"model":"m","provider":"p"},"baseline":null}]}}`
+	})
+	require.ErrorContains(t, checkRotationRoster(t.Context(), dag), "no authoritative workspace save baseline")
 }
 
 type fakeAgentControl struct {
