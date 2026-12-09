@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/agentcheckpoint"
 	"github.com/dagger/dagger/engine/slog"
@@ -102,6 +103,15 @@ func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
 		return false, errors.New("agent checkpoint: registry closed or writer already active for another trace")
 	}
 	writer := newAgentCheckpointWriter(base, name, ars.restoredCheckpoint.expected(name), func(ctx context.Context, prev digest.Digest) (string, error) {
+		ctx, release, err := dagql.WithFreshOperationLease(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer func() {
+			if err := release(context.WithoutCancel(ctx)); err != nil {
+				slog.Warn("release agent checkpoint operation lease", "error", err)
+			}
+		}()
 		return saveBattery(WithBatteryModel(ctx, "", ""), q, store, name, prev)
 	}, lease.Release)
 	ars.checkpoint.Store(writer)
