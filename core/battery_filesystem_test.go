@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/containerd/errdefs"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine/agentcheckpoint"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
@@ -80,6 +81,8 @@ func TestBatteryGitExportLifetime(t *testing.T) {
 	ctx, cache, srv := transferCache(t, source, "", "save")
 	var sha string
 	base, _ := source.BuildWith(t, nil, func(root string) {
+		require.NoError(t, os.Mkdir(filepath.Join(root, "selected"), 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "selected", "file"), []byte("one"), 0644))
 		gitBundleTestRun(t, root, "init", "--quiet", "--template=")
 		gitBundleTestRun(t, root, "-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "initial")
 		sha = gitBundleTestRun(t, root, "rev-parse", "HEAD")
@@ -107,25 +110,47 @@ func TestBatteryGitExportLifetime(t *testing.T) {
 	store, err := agentcheckpoint.Open(checkpointDir)
 	require.NoError(t, err)
 	w := &BatteryWriter{srv: srv, frozen: frozen, graphCache: graph, store: store, required: map[digest.Digest]bool{}}
+	borrowed, err := source.Manager.GetBySnapshotID(ctx, base.SnapshotID())
+	require.NoError(t, err)
+	selected := attachTransferObject(t, ctx, cache, srv, "save", "selected", partTestDirectory(borrowed, "/selected"))
+	transferLeases := func() []string {
+		all, err := source.Leases.List(ctx)
+		require.NoError(t, err)
+		var ids []string
+		for _, l := range all {
+			if l.Labels["dagger.io/snapshot-transfer"] == "true" {
+				ids = append(ids, l.ID)
+			}
+		}
+		return ids
+	}
+	beforeLeases := transferLeases()
 	// One positive control: the source directory is still session-owned.
 	before := batteryExportSessionRows(t, cache, "save")
 	require.Equal(t, 1, before)
 	for _, fail := range []bool{false, true} {
 		tracker.committed = nil
 		if fail {
-			// Fail the CAS put after both refs and the export chain exist.
+			// Fail the CAS put after the temporary snapshot and its export chain exist.
 			require.NoError(t, os.RemoveAll(filepath.Join(checkpointDir, "blobs")))
 		}
-		_, err := w.gitRef(ctx, obj)
+		_, gitErr := w.gitRef(ctx, obj)
+		_, dirErr := w.filesystem(ctx, selected)
 		if fail {
-			require.ErrorIs(t, err, os.ErrNotExist)
+			require.ErrorIs(t, gitErr, os.ErrNotExist)
+			require.ErrorIs(t, dirErr, os.ErrNotExist)
 		} else {
-			require.NoError(t, err)
+			require.NoError(t, gitErr)
+			require.NoError(t, dirErr)
 		}
+		require.ElementsMatch(t, beforeLeases, transferLeases())
+		source.GC(t)
 		require.Len(t, tracker.committed, 2, "pack and selected directory")
 		for _, ref := range tracker.committed {
 			_, err := ref.Mount(ctx, true)
 			require.ErrorContains(t, err, "invalid immutable ref")
+			_, err = source.Snapshots.Stat(ctx, ref.SnapshotID())
+			require.ErrorIs(t, err, errdefs.ErrNotFound)
 		}
 		require.Equal(t, before, batteryExportSessionRows(t, cache, "save"))
 	}

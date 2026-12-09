@@ -34,11 +34,7 @@ type batteryFilesystem struct {
 
 func (*batteryFilesystem) snapshotName() string { return "FrozenFilesystem" }
 
-func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResult) (dagql.AnyObjectResult, error) {
-	return w.freezeFilesystem(ctx, src.Unwrap())
-}
-
-func (w *BatteryWriter) freezeFilesystem(ctx context.Context, src dagql.Typed) (_ dagql.AnyObjectResult, rerr error) {
+func (w *BatteryWriter) filesystem(ctx context.Context, src dagql.AnyObjectResult) (_ dagql.AnyObjectResult, rerr error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
@@ -47,7 +43,7 @@ func (w *BatteryWriter) freezeFilesystem(ctx context.Context, src dagql.Typed) (
 	var selected string
 	spec := batteryFilesystem{Kind: src.Type().Name()}
 	var platform Platform
-	switch v := src.(type) {
+	switch v := src.Unwrap().(type) {
 	case *Directory:
 		if len(v.Services) > 0 {
 			return nil, fmt.Errorf("battery: service-bound Directory")
@@ -165,6 +161,12 @@ func (w *BatteryWriter) freezeFilesystem(ctx context.Context, src dagql.Typed) (
 		return nil, err
 	}
 	defer func() { rerr = errors.Join(rerr, snap.Release(context.WithoutCancel(ctx))) }()
+	return w.freezeSnapshot(ctx, snap, platform, spec)
+}
+
+// snap is a private parentless snapshot whose whole contents have already
+// been checked against spec. Borrow it for export, never publish a live row.
+func (w *BatteryWriter) freezeSnapshot(ctx context.Context, snap bkcache.ImmutableRef, platform Platform, spec batteryFilesystem) (dagql.AnyObjectResult, error) {
 	d := &Directory{Platform: platform, Dir: new(LazyAccessor[string, *Directory]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *Directory])}
 	d.SetPath("/")
 	d.SetSnapshot(snap)

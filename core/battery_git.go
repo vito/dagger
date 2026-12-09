@@ -82,19 +82,28 @@ func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitR
 					return err
 				}
 			}
-			return writeBatteryGitPack(ctx, git, ref.Ref.SHA, root)
+			if err := writeBatteryGitPack(ctx, git, ref.Ref.SHA, root); err != nil {
+				return err
+			}
+			// The whole parentless snapshot goes on the wire, not just the
+			// file. Never export a scratch repo left by failed cleanup.
+			entries, err := os.ReadDir(root)
+			if err != nil {
+				return err
+			}
+			if len(entries) != 1 || entries[0].Name() != "history.pack" || !entries[0].Type().IsRegular() {
+				return errors.New("unexpected contents of checkpoint Git pack root")
+			}
+			return checkBatteryTree(filepath.Join(root, "history.pack"))
 		})
 	})
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint Git history: %w", err)
 	}
 	defer func() { rerr = errors.Join(rerr, snap.Release(context.WithoutCancel(ctx))) }()
-	f := &File{Platform: q.Platform(), File: new(LazyAccessor[string, *File]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *File])}
-	f.SetPath("/history.pack")
-	f.SetSnapshot(snap)
-	// This local file has no session authority and must not acquire a session
-	// owner just to project it. Only its frozen value is an edge of the graph.
-	leaf, err := w.freezeFilesystem(context.WithValue(ctx, snapshotPeersKey{}, []string(nil)), f)
+	// The generated pack has no session authority and is already the sole
+	// file in its own snapshot. Do not remount and copy it as a subpath.
+	leaf, err := w.freezeSnapshot(context.WithValue(ctx, snapshotPeersKey{}, []string(nil)), snap, q.Platform(), batteryFilesystem{Kind: "File", Name: "history.pack"})
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint Git pack file: %w", err)
 	}
