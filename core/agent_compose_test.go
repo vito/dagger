@@ -50,6 +50,14 @@ func TestUnusedCheckpointPrompt(t *testing.T) {
 	m.workspace = ws
 	seed, err := dagql.NewObjectResultForCall(&LLM{mcp: m, OwnerAgentHandle: "test"}, srv, testResultCall("seed", &LLM{}, nil))
 	require.NoError(t, err)
+	t.Run("history imported during composition", func(t *testing.T) {
+		rt := testRuntime(t, ctx)
+		rt.seed, rt.composing = seed, true
+		answered, err := dagql.NewObjectResultForCall(&LLM{mcp: m, OwnerAgentHandle: rt.key, Messages: []*LLMMessage{{Role: LLMMessageRoleUser}, {Role: LLMMessageRoleAssistant}}}, srv, testResultCall("answer", &LLM{}, nil))
+		require.NoError(t, err)
+		require.NoError(t, rt.CompleteComposition(ctx, rt.self, answered, nil))
+		require.False(t, rt.unusedComposition)
+	})
 	for name, change := range map[string]func(*AgentRuntime){
 		"unused":         nil,
 		"completed turn": func(rt *AgentRuntime) { rt.testTransition(func() { rt.commitLast(ctx, seed) }) },

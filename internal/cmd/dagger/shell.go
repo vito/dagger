@@ -966,13 +966,12 @@ func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptI
 			return errors.New("the agent session is closing")
 		}
 	}
-	if h.afterPrompt != nil {
-		defer h.afterPrompt()
-	}
-
 	// Empty input (an image-only prompt is valid).
 	if input.Empty() {
 		return nil
+	}
+	if h.afterPrompt != nil {
+		defer h.afterPrompt()
 	}
 
 	// Whatever the input is, it runs against the engine: reconnect a session

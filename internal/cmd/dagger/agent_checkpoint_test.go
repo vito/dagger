@@ -177,6 +177,14 @@ func TestCheckpointUnusedExit(t *testing.T) {
 	}
 }
 
+func TestRejectedHotkeyDoesNotMarkPromptUsed(t *testing.T) {
+	h := &shellCallHandler{}
+	h.inputMu.Lock()
+	require.False(t, h.admitUserWork())
+	h.inputMu.Unlock()
+	require.False(t, h.promptUsed.Load())
+}
+
 func TestCheckpointExitRefusalKeepsPromptOpen(t *testing.T) {
 	for _, force := range []bool{true, false} {
 		flushed, canceled := 0, false

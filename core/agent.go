@@ -1555,7 +1555,18 @@ func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.Obje
 		rt.commitLast(ctx, seed)
 		rt.composing = false
 	})
-	rt.unusedComposition = fresh
+	rt.unusedComposition = fresh && seed.Self() != nil
+	if rt.unusedComposition {
+		// Expertise may return an independent, already-used conversation.
+		// System instructions are setup, but user input and model results
+		// aren't disposable just because they arrived through composition.
+		for _, msg := range seed.Self().Messages {
+			if msg == nil || msg.Role != LLMMessageRoleSystem {
+				rt.unusedComposition = false
+				break
+			}
+		}
+	}
 	return nil
 }
 

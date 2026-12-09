@@ -7587,6 +7587,12 @@ func (fe *frontendPretty) interceptEditlineKey(ctx tuist.Context, ev uv.KeyPress
 				CheckpointExitGuard() func(context.Context) error
 			}); ok {
 				if guard := guarded.CheckpointExitGuard(); guard != nil {
+					// Input was accepted on this event loop, but its handler may
+					// not yet have reached the engine or its admission lock.
+					if fe.turnsRunning > 0 {
+						fe.setPromptError(errors.New("a prompt or command is in progress; the session is still open"))
+						return true
+					}
 					ctx := fe.shellCtx
 					go func() {
 						err := guard(ctx)

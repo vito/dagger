@@ -38,8 +38,15 @@ func startAgentCheckpoints(ctx context.Context, dag *dagger.Client) (bool, error
 // Mark user work at admission, not when its goroutine eventually reaches
 // the engine. Once the guard wins, a late keyboard action must not start.
 func (h *shellCallHandler) admitUserWork() bool {
+	if !h.inputMu.TryRLock() {
+		return false
+	}
+	defer h.inputMu.RUnlock()
+	if h.exitInProgress.Load() {
+		return false
+	}
 	h.promptUsed.Store(true)
-	return !h.exitInProgress.Load()
+	return true
 }
 
 // CheckpointExitGuard is shared by exit, /exit and Ctrl+D. The TUI calls
