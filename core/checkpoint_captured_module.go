@@ -10,6 +10,7 @@ import (
 	"maps"
 	"path"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"github.com/dagger/dagger/dagql"
@@ -81,9 +82,29 @@ func checkpointDefinition(ctx context.Context, m *Module) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	bundle, err := cache.ExportMaterializedGraph(ctx, m.Definition.Value, func(name, family string, _ json.RawMessage) error {
-		switch name {
-		case "Module", "TypeDef", "ObjectTypeDef", "FieldTypeDef", "ScalarTypeDef", "ListTypeDef", "EnumTypeDef", "EnumMemberTypeDef", "InputTypeDef", "InterfaceTypeDef", "Function", "FunctionArg", "SourceMap":
+	// Dang's top-level bindings are unordered. Normalize just the three type
+	// sets, not argument, field or enum member order, before assigning graph
+	// ordinals. Otherwise identical code on two engines can fail comparison.
+	ordered := func(defs dagql.ObjectResultArray[*TypeDef]) dagql.ObjectResultArray[*TypeDef] {
+		defs = slices.Clone(defs)
+		slices.SortFunc(defs, func(a, b dagql.ObjectResult[*TypeDef]) int {
+			return strings.Compare(a.Self().typeName(), b.Self().typeName())
+		})
+		return defs
+	}
+	def := *m.Definition.Value.Self()
+	def.ObjectDefs, def.InterfaceDefs, def.EnumDefs = ordered(def.ObjectDefs), ordered(def.InterfaceDefs), ordered(def.EnumDefs)
+	srv, err := CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	root, err := checkpointAttach(ctx, srv, &def)
+	if err != nil {
+		return nil, err
+	}
+	bundle, err := cache.ExportMaterializedGraph(ctx, root, func(name, family string, _ json.RawMessage) error {
+		switch family {
+		case "core.Module", "core.TypeDef", "core.ObjectTypeDef", "core.FieldTypeDef", "core.ScalarTypeDef", "core.ListTypeDef", "core.EnumTypeDef", "core.EnumMemberTypeDef", "core.InputTypeDef", "core.InterfaceTypeDef", "core.Function", "core.FunctionArg", "core.SourceMap":
 			return nil
 		}
 		return fmt.Errorf("unsupported checkpoint definition input %s (%s)", name, family)
@@ -152,9 +173,6 @@ func (w *CheckpointSnapshotWriter) captureInstalledModule(ctx context.Context, m
 				return 0, fmt.Errorf("dependency of %q: %w", s.Name, err)
 			}
 			s.Dependencies = append(s.Dependencies, i)
-		}
-		if len(src.ConfigDependencies) > len(src.Dependencies) {
-			return 0, fmt.Errorf("missing resolved dependency of %q", s.Name)
 		}
 		dir := src.ContextDirectory
 		// Git transport metadata can contain credentials and is not Dang source.
@@ -327,7 +345,7 @@ func (r *CheckpointSnapshotReader) capturedModule(ctx context.Context, d *checkp
 		if err != nil {
 			return out, err
 		}
-		args = append(args, dagql.NamedInput{Name: "legacyWorkspaceConfigJSON", Value: dagql.String(b)})
+		args = append(args, dagql.NamedInput{Name: "legacyWorkspaceConfigJson", Value: dagql.String(b)})
 	}
 	if err = r.srv.Select(ctx, sources[len(sources)-1], &out, dagql.Selector{Field: "asModule", Args: args}); err != nil {
 		return out, err
