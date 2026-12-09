@@ -496,7 +496,13 @@ func (a *sessionAgent) currentAgent(ctx context.Context) (agentRuntime, error) {
 	if rt := a.runtime(); rt != nil {
 		return rt, nil
 	}
-	handle, err := a.llm.Spawn(ctx, core.LLMSpawnOpts{Name: a.name})
+	var handle *core.Agent
+	var err error
+	if a.session.checkpointBaselines {
+		handle, err = a.spawnWithWorkspaceBaseline(ctx)
+	} else {
+		handle, err = a.llm.Spawn(ctx, core.LLMSpawnOpts{Name: a.name})
+	}
 	if err != nil {
 		return nil, err
 	}

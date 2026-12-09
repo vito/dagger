@@ -374,18 +374,6 @@ func (s *LLMSession) attach(ctx context.Context, agentHandle, name, encodedID st
 	// Reset remains trace-authoritative even after export advances its separate
 	// comparison baseline, or an explicit Ctrl+U imports a new client workspace.
 	attached.tracedReset = snapshot.WithoutMessageHistory()
-	// An attached/trace-restored conversation does not carry the checkpoint it
-	// originally synchronized from. The runtime's seed says where it started,
-	// though: the workspace its loop was handed. Measured from the current
-	// snapshot instead, an agent first focused after finishing its work -- the
-	// usual case for a worker -- would show no changes at all. A restored
-	// agent's seed is the snapshot it was restored from, which is the right
-	// baseline for it too: its history before that is another session's.
-	//
-	// The snapshot workspace remains the fallback, for an engine without the
-	// seed field. Both are pinned by ID so later comparisons and exports
-	// reference the value rather than re-shipping a recipe. A later explicit
-	// save/reset advances the baseline.
 	if s.checkpointBaselines {
 		baseline, err := rt.workspaceBoundary(ctx)
 		if err != nil {

@@ -27,7 +27,7 @@ func TestCompleteCompositionLeavesSeedInputUnheld(t *testing.T) {
 	rt := testRuntime(t, ctx)
 	rt.composing = true
 	rt.held = true // a stale hold must not survive the composed seed's commit
-	require.NoError(t, rt.CompleteComposition(ctx, rt.self, seed))
+	require.NoError(t, rt.CompleteComposition(ctx, rt.self, seed, nil))
 	require.False(t, rt.held, "the seed's pending input is the loop's to step on send or resume")
 	require.False(t, rt.composing)
 	require.Same(t, seed.Self(), rt.Snapshot().Self())

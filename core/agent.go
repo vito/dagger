@@ -1522,7 +1522,7 @@ func (rt *AgentRuntime) stateLocked() AgentState {
 
 // CompleteComposition publishes the finalized seed and public agent identity
 // before any lifecycle operation runs.
-func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.ObjectResult[*Agent], seed dagql.ObjectResult[*LLM]) error {
+func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.ObjectResult[*Agent], seed dagql.ObjectResult[*LLM], baseline *dagql.ObjectResult[*Workspace]) error {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if !rt.composing || rt.closing {
@@ -1530,7 +1530,9 @@ func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.Obje
 	}
 	rt.self = self
 	rt.seed = seed
-	if seed.Self() != nil && seed.Self().mcp != nil {
+	if baseline != nil {
+		rt.syncedWorkspace = *baseline
+	} else if seed.Self() != nil && seed.Self().mcp != nil {
 		rt.syncedWorkspace = seed.Self().Workspace()
 	}
 	rt.transitionLocked(func() {

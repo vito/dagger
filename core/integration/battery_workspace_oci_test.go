@@ -29,6 +29,95 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// Save a dirty checkout plus an independent agent change, then restore the
+// checkpoint in a fresh session. Exercise the exact private Ctrl+S verb, not
+// Workspace.export with a baseline supplied by the test.
+func (AgentRestoreSuite) TestCheckpointWorkspaceExport(ctx context.Context, t *testctx.T) {
+	checkout, git := workspaceExportCheckout(ctx, t)
+	write := func(name, contents string) {
+		require.NoError(t, os.WriteFile(filepath.Join(checkout, name), []byte(contents), 0644))
+	}
+	read := func(name string) string {
+		b, err := os.ReadFile(filepath.Join(checkout, name))
+		require.NoError(t, err)
+		return string(b)
+	}
+	write("output", "original\n")
+	git("add", "output")
+	git("commit", "-m", "original output")
+	head := git("rev-parse", "HEAD")
+	write("base.txt", "pre-existing local edit\n")
+	outer := connect(ctx, t)
+	_, _, endpoint := startArchiveEngine(ctx, t, outer, devEngineContainer(outer).WithMountedCache("/battery", core.NewQuery(outer).CacheVolume("checkpoint-export-"+rand.Text())).WithEnvVariable("_DAGGER_BATTERY_DIR", "/battery"))
+	client := func() *dagger.Client { return isolatedWorkspaceClient(ctx, t, endpoint, checkout, nil) }
+	c := client()
+	q := core.NewQuery(c)
+	base := snapshotWorkspace(ctx, t, c, q.CurrentWorkspace())
+	_, err := base.Directory("/").Sync(ctx)
+	require.NoError(t, err)
+	tip := base.WithNewFile("output", "agent output\n")
+	_, err = tip.Directory("/").Sync(ctx)
+	require.NoError(t, err)
+	// A CLI conversation may already have edits before its first spawn.
+	seed, err := q.LLM().WithModel(emptyReplayModel).WithWorkspace(tip).ID(ctx)
+	require.NoError(t, err)
+	baseID, err := base.ID(ctx)
+	require.NoError(t, err)
+	var spawned struct{ Node struct{ Agent core.ID } }
+	batteryQuery(ctx, t, c, `query($id:ID!,$base:ID){node(id:$id){... on LLM{agent:__spawnWithWorkspaceBaseline(name:"writer",baseline:$base)}}}`, map[string]any{"id": seed, "base": baseID}, &spawned)
+	handle, err := core.Ref[*core.Agent](q, spawned.Node.Agent).Handle(ctx)
+	require.NoError(t, err)
+	var receipt struct{ Revision string }
+	save := func() {
+		batteryQuery(ctx, t, c, `{revision:__batterySave(name:"export")}`, nil, &receipt)
+		require.NotEmpty(t, receipt.Revision)
+	}
+	reopen := func() {
+		require.NoError(t, c.Close())
+		c = client()
+		var loaded struct{ Revision string }
+		batteryQuery(ctx, t, c, `{revision:__batteryLoad(name:"export")}`, nil, &loaded)
+		require.Equal(t, receipt.Revision, loaded.Revision)
+	}
+	export := func(path string) error {
+		var res struct{ Agent struct{ Saved string } }
+		err := c.Do(ctx, &dagger.Request{Query: `query($p:String!,$handle:String!){agent:__agentReference(handle:$handle){saved:__exportWorkspace(path:$p)}}`, Variables: map[string]any{"p": path, "handle": handle}}, &dagger.Response{Data: &res})
+		if err == nil {
+			require.NotEmpty(t, res.Agent.Saved)
+		}
+		return err
+	}
+	save()
+	reopen()
+	other, otherGit := workspaceExportCheckout(ctx, t)
+	otherGit("checkout", "--orphan", "elsewhere")
+	otherGit("commit", "-m", "unrelated root")
+	otherHead, otherIndex := otherGit("rev-parse", "HEAD"), otherGit("write-tree")
+	require.Error(t, export(other))
+	require.Equal(t, otherHead, otherGit("rev-parse", "HEAD"))
+	require.Equal(t, otherIndex, otherGit("write-tree"))
+	require.Empty(t, otherGit("status", "--porcelain"))
+	write("output", "conflicting user edit\n")
+	git("add", "output")
+	index := git("write-tree")
+	require.Error(t, export(checkout))
+	require.Equal(t, index, git("write-tree"))
+	require.Equal(t, head, git("rev-parse", "HEAD"))
+	require.Equal(t, "conflicting user edit\n", read("output"))
+	git("restore", "--worktree", "--staged", "output")
+	write("base.txt", "additional local edit\n")
+	require.NoError(t, export(checkout))
+	require.Equal(t, "agent output\n", read("output"))
+	require.Equal(t, "additional local edit\n", read("base.txt"))
+	write("output", "later user edit\n")
+	require.NoError(t, export(checkout))
+	save()
+	reopen()
+	require.NoError(t, export(checkout))
+	require.Equal(t, "later user edit\n", read("output"), "the advanced baseline survives another restore")
+	require.Equal(t, head, git("rev-parse", "HEAD"))
+}
+
 // Recover the Workspace on an actual saved Agent. In contrast to publishing
 // a container image, this must preserve both a usable GitRef and the pending
 // overlay, including explicit files Git would not put in a patch.
@@ -260,6 +349,8 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 		var graph dagql.ValueBundle
 		require.NoError(t, json.Unmarshal(read(root.Graph), &graph))
 		require.Empty(t, graph.Calls)
+		// The clean baseline remains a separate Workspace when the tip is
+		// dirty. Inspect the image of the tip, not its export boundary.
 		var images []oci.Descriptor
 		for _, v := range graph.Values {
 			require.Nil(t, v.Record.Call)
@@ -267,6 +358,7 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 			if e.TypeName == "FrozenWorkspace" {
 				var ws struct {
 					State struct {
+						Overlay            bool
 						Image              oci.Descriptor
 						Git                struct{ Row uint64 }
 						Changes, Directory json.RawMessage
@@ -276,7 +368,9 @@ func TestBatteryWorkspaceOCIWire(t *testing.T) {
 				require.NotZero(t, ws.State.Git.Row)
 				require.Empty(t, ws.State.Directory)
 				require.Empty(t, ws.State.Changes)
-				images = append(images, ws.State.Image)
+				if phase == "CLEAN" || ws.State.Overlay {
+					images = append(images, ws.State.Image)
+				}
 			}
 		}
 		require.Len(t, images, 1)

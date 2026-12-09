@@ -30,7 +30,7 @@ func TestControlPublishesComposedSeed(t *testing.T) {
 	rt := testRuntime(t, ctx)
 	rt.composing = true
 	rt.controlDigest = "old-seed"
-	require.NoError(t, rt.CompleteComposition(ctx, rt.self, seed))
+	require.NoError(t, rt.CompleteComposition(ctx, rt.self, seed, nil))
 	digest, err := seed.RecipeDigest(ctx)
 	require.NoError(t, err)
 	require.Equal(t, digest.String(), rt.controlDigest, "restore must use the composed seed, not the provisional conversation")

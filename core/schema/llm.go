@@ -337,6 +337,8 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				dagql.Arg("maxTokens").Doc("Cap the model's output tokens for this step. Defaults to the model's maximum.").
 					View(AfterVersion("v1.0.0-0")),
 			),
+		dagql.NodeFunc("__spawnWithWorkspaceBaseline", s.spawnWithWorkspaceBaseline).
+			View(AfterVersion("v1.0.0-0")).DoNotCache("Starts a conversation with the main client's synchronization boundary."),
 		dagql.NodeFunc("spawn", s.spawn).
 			Experimental("Agent APIs are likely to change.").
 			View(AfterVersion("v1.0.0-0")).
@@ -958,14 +960,47 @@ func (s *llmSchema) step(ctx context.Context, parent dagql.ObjectResult[*core.LL
 // (resume-from-trace §4.2 — a miss used to boot an amnesiac twin from the
 // seed), spawn is the only verb that creates an entry, and every other verb
 // addresses one that exists.
-func (s *llmSchema) spawn(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args struct {
+func (s *llmSchema) spawn(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args llmSpawnArgs) (dagql.Result[core.AgentID], error) {
+	return s.spawnAgent(ctx, parent, args, nil)
+}
+
+type llmSpawnArgs struct {
 	Name         dagql.Optional[dagql.String]
 	Handle       dagql.Optional[dagql.String]
 	State        core.AgentState `default:"IDLE"`
 	Error        string          `default:""`
 	ParentHandle dagql.Optional[dagql.String]
 	Expertise    []dagql.ID[*core.Expertise] `default:"[]"`
+}
+
+// Prompt mode can edit an immutable conversation before it first spawns a
+// runtime. The seed alone then no longer identifies its synchronization base.
+func (s *llmSchema) spawnWithWorkspaceBaseline(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args struct {
+	Name     string
+	Baseline dagql.Optional[dagql.ID[*core.Workspace]]
 }) (res dagql.Result[core.AgentID], _ error) {
+	q, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return res, err
+	}
+	if err := q.RequireMainClient(ctx); err != nil {
+		return res, err
+	}
+	var base dagql.ObjectResult[*core.Workspace]
+	if args.Baseline.Valid {
+		srv, err := core.CurrentDagqlServer(ctx)
+		if err != nil {
+			return res, err
+		}
+		base, err = args.Baseline.Value.Load(ctx, srv)
+		if err != nil {
+			return res, err
+		}
+	}
+	return s.spawnAgent(ctx, parent, llmSpawnArgs{Name: dagql.Opt(dagql.String(args.Name)), State: core.AgentStateIdle}, &base)
+}
+
+func (s *llmSchema) spawnAgent(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args llmSpawnArgs, baseline *dagql.ObjectResult[*core.Workspace]) (res dagql.Result[core.AgentID], _ error) {
 	name := args.Name.Value.String()
 	if name == "" {
 		// Derive a short display name from the seed conversation's recipe
@@ -1065,7 +1100,7 @@ func (s *llmSchema) spawn(ctx context.Context, parent dagql.ObjectResult[*core.L
 	}); err != nil {
 		return fail(err)
 	}
-	if err := rt.CompleteComposition(ctx, pinned, parent); err != nil {
+	if err := rt.CompleteComposition(ctx, pinned, parent, baseline); err != nil {
 		return fail(err)
 	}
 	pinnedID, err := pinned.ID()
