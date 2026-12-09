@@ -112,6 +112,16 @@ func (ud *UserDefault) configuredSecretProof(ctx context.Context, srv *dagql.Ser
 		if err != nil || owner.SessionID != sealed.SessionID || owner.ClientID != sealed.ClientID {
 			return ""
 		}
+		// Local checkout metadata contains Git's effective (possibly
+		// insteadOf-rewritten) remote URLs; it doesn't attest to the
+		// original user-config key. For such a snapshot also require the
+		// independently selected key of the host that supplied the overlay.
+		if ref, ok := ws.SourceGitRef(); ok && ref.Self() != nil && ref.Self().Repo.Self() != nil && ref.Self().Repo.Self().UpstreamRemote != nil {
+			live, err := q.Server.CurrentWorkspace(ctx)
+			if err != nil || live.UserConfigKey() == "" || digest.FromString(live.UserConfigKey()) != origin.Origin {
+				return ""
+			}
+		}
 		cfg, err := ReadClientUserConfig(ctx, q, owner)
 		if err != nil {
 			return ""
