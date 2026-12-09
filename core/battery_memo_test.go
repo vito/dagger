@@ -19,6 +19,9 @@ func TestBatteryProjectionMemoScope(t *testing.T) {
 	ars := NewAgentRuntimes()
 	w := &BatteryWriter{next: batteryProjections{}, required: map[digest.Digest]bool{desc.Digest: true}}
 	w.rememberWorkspaceBase(dir, desc)
+	sameCut, ok := w.cachedWorkspaceBase(dir)
+	require.True(t, ok)
+	require.Equal(t, desc, sameCut)
 	// Abandoned output not covered by the receipt.
 	orphan := desc
 	orphan.Digest = digest.FromString("orphan")
@@ -28,7 +31,7 @@ func TestBatteryProjectionMemoScope(t *testing.T) {
 	require.Nil(t, ars.previousProjections("save", digest.FromString("older")))
 	require.Nil(t, NewAgentRuntimes().previousProjections("save", rev))
 	w.previous, w.next = ars.previousProjections("save", rev), batteryProjections{}
-	_, ok := w.cachedWorkspaceBase(other)
+	_, ok = w.cachedWorkspaceBase(other)
 	require.False(t, ok)
 	_, ok = w.previous[projectionKey(dir, "git-pack")]
 	require.False(t, ok)

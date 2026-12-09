@@ -74,11 +74,16 @@ func (ars *AgentRuntimes) rememberProjections(name string, rev digest.Digest, w 
 // includes the returned digest in required just as for a newly written base.
 func (w *BatteryWriter) cachedWorkspaceBase(dir dagql.ObjectResult[*Directory]) (oci.Descriptor, bool) {
 	k := projectionKey(dir, "workspace-base")
-	p, ok := w.previous[k]
-	if !ok {
-		return oci.Descriptor{}, false
+	// Several workspaces in one cut can share this exact base. Reuse its
+	// completed local put (or earlier verified hit) before consulting history.
+	p, ok := w.next[k]
+	if !ok || !w.required[p.layer] {
+		p, ok = w.previous[k]
+		if !ok {
+			return oci.Descriptor{}, false
+		}
+		w.next.record(k, p)
 	}
-	w.next.record(k, p)
 	return oci.Descriptor{MediaType: oci.MediaTypeImageLayer, Digest: p.layer, Size: p.size}, true
 }
 
