@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
@@ -66,11 +69,61 @@ func (mods checkoutSubmodules) destination(root string) func(string, bool) error
 			return err
 		}
 		_, err := checkpointSelectedPath(root, p)
-		if errors.Is(err, os.ErrNotExist) {
+		// Every parent already had an explicit directory header; ENOTDIR
+		// means an earlier header replaces a lower regular file.
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return nil
 		}
 		return err
 	}
+}
+
+// Compare aliases within each selection, not the snapshotter's global
+// st_nlink. A single path can be linked to a backing inode outside the
+// checkout. Only a second name inside the checkout forms a project alias.
+func checkoutAliases(root string) (map[string]string, error) {
+	first := map[[2]uint64]string{}
+	aliases := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(e.Name(), ".wh.") {
+			return errors.New("reserved whiteout name in opening checkout")
+		}
+		x, err := listXattrs(p)
+		if err != nil {
+			return err
+		}
+		if len(x) != 0 {
+			return errors.New("unsupported xattrs in opening checkout")
+		}
+		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if !e.Type().IsRegular() {
+			return errors.New("unsupported special file in opening checkout")
+		}
+		info, err := e.Info()
+		if err != nil {
+			return err
+		}
+		s := info.Sys().(*syscall.Stat_t)
+		if s.Nlink > 1 {
+			name, err := filepath.Rel(root, p)
+			if err != nil {
+				return err
+			}
+			key := [2]uint64{uint64(s.Dev), s.Ino}
+			if prev, ok := first[key]; ok {
+				aliases[name] = prev
+			} else {
+				first[key] = name
+			}
+		}
+		return nil
+	})
+	return aliases, err
 }
 
 func openingTree(ctx context.Context, dir dagql.ObjectResult[*Directory]) (workspaceImageTree, error) {
@@ -121,7 +174,18 @@ func (w *CheckpointSnapshotWriter) openingDelta(ctx context.Context, changes dag
 			if !reflect.DeepEqual(topMods, mods) {
 				return errors.New("checkpoint does not support adding or removing submodule markers")
 			}
-			if err := checkCheckpointTree(upper); err != nil {
+			lowerLinks, err := checkoutAliases(lower)
+			if err != nil {
+				return err
+			}
+			upperLinks, err := checkoutAliases(upper)
+			if err != nil {
+				return err
+			}
+			if !maps.Equal(lowerLinks, upperLinks) {
+				return errors.New("opening checkout edit changes project hardlinks")
+			}
+			if err := portableCheckpointRoot(lower); err != nil {
 				return err
 			}
 			if err := portableCheckpointRoot(upper); err != nil {

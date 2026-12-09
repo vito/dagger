@@ -86,6 +86,8 @@ func TestCheckpointOpeningCheckoutPendingEdits(t *testing.T) {
 		for p, data := range map[string]string{"tracked": "original", "gone": "deleted", ".gitignore": "out/\n", "dep/.git": "gitdir: ../.git/modules/dep", "dep/source": "unchanged"} {
 			require.NoError(t, os.WriteFile(filepath.Join(root, p), []byte(data), 0644))
 		}
+		// Inherited links are not in the layer and may not be followed.
+		require.NoError(t, os.Symlink("/outside", filepath.Join(root, "external")))
 		require.NoError(t, normalizeGitCheckoutTimes(ctx, root, ""))
 	})
 	binary := []byte{0xff, 0, 1, 2, 0xff}
@@ -173,6 +175,24 @@ func TestCheckpointOpeningCheckoutPendingEdits(t *testing.T) {
 	})
 	_, err = w.openingDelta(ctx, changes(inSubmodule))
 	require.ErrorContains(t, err, "edits to submodule")
+	linked, _ := store.BuildWith(t, base, func(root string) {
+		require.NoError(t, os.Link(filepath.Join(root, "tracked"), filepath.Join(root, "alias")))
+	})
+	_, err = w.openingDelta(ctx, changes(linked))
+	require.ErrorContains(t, err, "changes project hardlinks")
+	newDir, _ := store.BuildWith(t, base, func(root string) {
+		p := filepath.Join(root, "tracked")
+		require.NoError(t, os.Remove(p))
+		require.NoError(t, os.Mkdir(p, 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(p, "file"), binary, 0644))
+	})
+	delta, err := w.openingDelta(ctx, changes(newDir))
+	require.NoError(t, err)
+	flip := ws.Clone()
+	require.NoError(t, r.restoreOpeningDelta(ctx, flip, delta))
+	snap, ok := flip.Rootfs().Self().Snapshot.Peek()
+	require.True(t, ok)
+	require.Equal(t, binary, read(snap, "tracked/file"))
 }
 
 func TestCheckpointGitPackLayerTimestamp(t *testing.T) {
