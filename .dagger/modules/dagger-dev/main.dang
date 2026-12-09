@@ -37,7 +37,9 @@ type DaggerDev {
     engineDev(ws: ws).installClient(base, service: engine(ws))
       # Without Dagger-in-Dagger, the shell gets no session to the outer
       # engine, so the CLI uses the dev engine that installClient configures.
-      .withShell(["sh"], disableDaggerInDagger: true)
+      # Each CLI invocation is an independent top-level command. Inheriting
+      # the terminal's trace would give unrelated agents the same resume ID.
+      .withShell(["env", "-u", "TRACEPARENT", "-u", "TRACESTATE", "sh"], disableDaggerInDagger: true)
   }
 
   """
