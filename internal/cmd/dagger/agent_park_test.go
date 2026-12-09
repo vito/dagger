@@ -45,6 +45,28 @@ func TestAgentRotateTurns(t *testing.T) {
 	p.stop()
 }
 
+func TestRotationKeepsAcceptedFollowupAlive(t *testing.T) {
+	s, agents := testSession(t, "chief")
+	a := agents[0]
+	rt := runtimeOf(t, a)
+	rt.delivered = make(chan string) // block the accepted send past the turn boundary
+	p := &agentParker{rotateTurns: 1, active: 1, engine: &commandEngine{}}
+	s.shell = &shellCallHandler{parker: p}
+	a.beginTurn(func(error) {})
+	require.True(t, a.Submit("follow-up"))
+	a.endTurn()
+	p.completedTurn()
+	p.leave()
+	p.mu.Lock()
+	active, armed := p.active, p.timer != nil
+	p.mu.Unlock()
+	require.Equal(t, 1, active)
+	require.False(t, armed)
+	require.Equal(t, "follow-up", rt.awaitSend(t))
+	require.Eventually(t, func() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.active == 0 && p.timer != nil }, time.Second, time.Millisecond)
+	p.stop()
+}
+
 func TestCheckRotationRoster(t *testing.T) {
 	const route = `{"model":"local","provider":"openai","reasoningEffort":"low"}`
 	for _, tc := range []struct {
@@ -58,7 +80,7 @@ func TestCheckRotationRoster(t *testing.T) {
 	} {
 		dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
 			require.Contains(t, req.Query, "__agentCheckpointAgents")
-			return 200, fmt.Sprintf(`{"data":{"default":%s,"agents":[{"state":"IDLE","baseline":{"kind":"Workspace"},"snapshot":%s},{"state":%q,"baseline":{"kind":"Workspace"},"snapshot":%s}]}}`, route, route, tc.state, tc.route)
+			return 200, fmt.Sprintf(`{"data":{"servicesIdle":true,"default":%s,"agents":[{"state":"IDLE","baseline":{"kind":"Workspace"},"snapshot":%s},{"state":%q,"baseline":{"kind":"Workspace"},"snapshot":%s}]}}`, route, route, tc.state, tc.route)
 		})
 		err := checkRotationRoster(t.Context(), dag)
 		if tc.safe {
@@ -72,7 +94,7 @@ func TestCheckRotationRoster(t *testing.T) {
 func TestRotationRefusesUnknownWorkspaceBoundary(t *testing.T) {
 	dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
 		require.Contains(t, req.Query, "__agentWorkspaceBaseline")
-		return 200, `{"data":{"default":{"model":"m","provider":"p"},"agents":[{"state":"IDLE","snapshot":{"model":"m","provider":"p"},"baseline":null}]}}`
+		return 200, `{"data":{"servicesIdle":true,"default":{"model":"m","provider":"p"},"agents":[{"state":"IDLE","snapshot":{"model":"m","provider":"p"},"baseline":null}]}}`
 	})
 	require.ErrorContains(t, checkRotationRoster(t.Context(), dag), "no authoritative workspace save baseline")
 }

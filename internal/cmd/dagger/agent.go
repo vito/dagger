@@ -303,7 +303,7 @@ func init() {
 	agentCmd.Flags().StringVar(&agentFocus, "agent", "",
 		"With -r, focus this restored agent (runtime handle or name) instead of the top-level one")
 	agentCmd.Flags().DurationVar(&agentIdleDisconnect, "idle-disconnect", defaultAgentIdleDisconnect,
-		"Close the engine session once nothing has happened for this long, so the engine can release what the session held, and reconnect on the next input, restoring its agents in the same trace. The session stays connected while agents or services run or work is unsaved. 0 keeps it connected")
+		"Close the engine session once nothing has happened for this long, so the engine can release what the session held, and reconnect on the next input, restoring its agents in the same trace. Idle-time parking waits for agents and services to stop running and work to be saved. 0 disables the idle timer")
 	agentCmd.Flags().BoolVar(&agentBackfill, "backfill", false,
 		"With -r, import the session's full telemetry history in the background, so every span, check and test is browsable as in the original session. By default only the agents' conversations load, and a span's children and logs load as it is expanded or shown, so a session too large to reload (e.g. one that ran out of memory) still resumes, and /backfill loads the rest from inside it. Applies to sealed engine archives; unsealed archives and Dagger Cloud traces always load whole")
 }

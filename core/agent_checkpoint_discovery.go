@@ -34,6 +34,36 @@ func AgentCheckpointTraces(ctx context.Context, q *Query) ([]string, error) {
 	return traces, nil
 }
 
+// AgentCheckpointServicesIdle includes starting services: the trace may not
+// yet have received the span of a service started on the preceding turn.
+func AgentCheckpointServicesIdle(ctx context.Context, q *Query) (bool, error) {
+	store, err := agentCheckpointStore(ctx, q)
+	if err != nil || store == nil {
+		return false, err
+	}
+	md, err := q.MainClientCallerMetadata(ctx)
+	if err != nil || md == nil || md.SessionID == "" {
+		return false, err
+	}
+	ss, err := q.Services(ctx)
+	if err != nil || ss == nil {
+		return false, err
+	}
+	ss.l.Lock()
+	defer ss.l.Unlock()
+	for key := range ss.starting {
+		if key.SessionID == md.SessionID {
+			return false, nil
+		}
+	}
+	for key := range ss.running {
+		if key.SessionID == md.SessionID {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // AgentCheckpointAgents returns handles from the destination's registry, not
 // recipes for the source agents. Do not select fields under the registry lock.
 func AgentCheckpointAgents(ctx context.Context, q *Query) (dagql.ObjectResultArray[*Agent], error) {

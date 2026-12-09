@@ -136,6 +136,20 @@ type engineGater interface {
 
 // start starts counting idle time.
 func (p *agentParker) start() {
+	if p.rotateTurns > 0 {
+		// Initial setup can already have scheduled a repaint, before the
+		// gate existed. Later repaints coalesce into that same goroutine.
+		s, _ := p.handler.llmMaybe()
+		s.mu.Lock()
+		for _, a := range s.agents {
+			a.refreshL.Lock()
+			if a.refreshInFlight {
+				a.initialRefreshDone = p.handler.reserveRotationWork()
+			}
+			a.refreshL.Unlock()
+		}
+		s.mu.Unlock()
+	}
 	// The frontend's on-demand reads (folded spans, display text, a resumed
 	// session's history) rejoin and hold the session like the rest.
 	p.engine.setGate(p.enter)
@@ -352,14 +366,16 @@ func (p *agentParker) tryPark(generation uint64, rotation bool) {
 func checkRotationRoster(ctx context.Context, dag *dagger.Client) error {
 	type route struct{ Model, Provider, ReasoningEffort string }
 	var res struct {
-		Default route
-		Agents  []struct {
+		ServicesIdle bool
+		Default      route
+		Agents       []struct {
 			State    string
 			Snapshot route
 			Baseline *struct{ Kind string }
 		}
 	}
 	err := dag.Do(ctx, &dagger.Request{Query: `{
+		servicesIdle: __agentCheckpointServicesIdle
 		default: llm { model provider reasoningEffort }
 		agents: __agentCheckpointAgents {
 			state snapshot { model provider reasoningEffort }
@@ -368,6 +384,9 @@ func checkRotationRoster(ctx context.Context, dag *dagger.Client) error {
 	}`}, &dagger.Response{Data: &res})
 	if err != nil {
 		return fmt.Errorf("could not verify rotation roster: %w", err)
+	}
+	if !res.ServicesIdle {
+		return errors.New("the engine has a starting or running service")
 	}
 	if len(res.Agents) == 0 || res.Default.Model == "" || res.Default.Provider == "" {
 		return errors.New("no verifiable agent roster or default model route")

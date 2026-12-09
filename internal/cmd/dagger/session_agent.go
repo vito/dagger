@@ -206,7 +206,10 @@ type sessionAgent struct {
 	// queued behind it. Guarded by refreshL.
 	refreshInFlight bool
 	refreshQueued   bool
-	refreshL        sync.Mutex
+	// When the initial repaint predates installation of the rotation gate,
+	// start() attaches its reservation to that repaint under refreshL.
+	initialRefreshDone func()
+	refreshL           sync.Mutex
 
 	// stepWG tracks asynchronous presentation callbacks. Rewind drains the old
 	// turn's callbacks before publishing its edited state.
@@ -667,8 +670,12 @@ func (a *sessionAgent) SubmitPrompt(input idtui.PromptInput) bool {
 		a.turnL.Unlock()
 		return true
 	}
+	release := a.session.shell.reserveRotationWork()
 	a.turnL.Unlock()
-	go a.sendPrompt(rt, input)
+	go func() {
+		defer release()
+		a.sendPrompt(rt, input)
+	}()
 	return true
 }
 
@@ -728,7 +735,11 @@ func (a *sessionAgent) Interrupt() bool {
 	if rt == nil {
 		return false
 	}
-	go a.interruptIfBusy(rt)
+	release := a.session.shell.reserveRotationWork()
+	go func() {
+		defer release()
+		a.interruptIfBusy(rt)
+	}()
 	return true
 }
 
@@ -1336,7 +1347,12 @@ func (a *sessionAgent) scheduleUIRefresh() {
 			a.refreshL.Lock()
 			if !a.refreshQueued {
 				a.refreshInFlight = false
+				done := a.initialRefreshDone
+				a.initialRefreshDone = nil
 				a.refreshL.Unlock()
+				if done != nil {
+					done()
+				}
 				return
 			}
 			a.refreshQueued = false
