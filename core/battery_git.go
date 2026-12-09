@@ -204,13 +204,15 @@ func writeBatteryGitPack(ctx context.Context, source *gitutil.GitCLI, sha, root 
 
 // A checkout that needs a gitlink would initialize its submodule from an
 // external repository. A single-repository pack cannot authorize that read.
+var errCheckpointGitlinks = errors.New("checkpoint Git trees with submodules are not supported")
+
 func batteryGitTreeIsOffline(ctx context.Context, dir, sha string) error {
 	modes, err := runGitEnv(ctx, dir, "ls-tree", "--format=%(objectmode)", "-r", sha)
 	if err != nil {
 		return err
 	}
 	if strings.Contains(modes, "160000\n") {
-		return fmt.Errorf("checkpoint Git trees with submodules are not supported")
+		return errCheckpointGitlinks
 	}
 	// Historical refs are selectable too. Don't publish a repository that
 	// can initialize a removed dependency by its URL on a later checkout.

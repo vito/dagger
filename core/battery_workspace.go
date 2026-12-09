@@ -19,9 +19,10 @@ import (
 // the contents of the base: its additions, edits and tombstones must still
 // be pending after reopening, and after a disjoint cherry-pick.
 type batteryWorkspace struct {
-	Git       snapshotEdge `json:"git,omitzero"`
-	Directory snapshotEdge `json:"directory,omitzero"`
-	Changes   snapshotEdge `json:"changes,omitzero"` // directory bases and legacy Git receipts
+	Opening   *batteryCheckoutMatch `json:"opening,omitempty"` // local-only, never a locator
+	Git       snapshotEdge          `json:"git,omitzero"`
+	Directory snapshotEdge          `json:"directory,omitzero"`
+	Changes   snapshotEdge          `json:"changes,omitzero"` // directory bases and legacy Git receipts
 
 	// Image holds the selected Git working tree, not its checkout ancestry.
 	// Overlay distinguishes a pending Changeset from a pristine workspace,
@@ -40,6 +41,12 @@ type batteryWorkspace struct {
 func (*batteryWorkspace) snapshotName() string { return "FrozenWorkspace" }
 
 func (p *batteryWorkspace) checkBacking() error {
+	if p.Opening != nil {
+		if !p.Git.Empty() || !p.Directory.Empty() || !p.Changes.Empty() || p.Overlay || p.Image != nil || len(p.Views) != 0 || p.Cwd != "" || p.ConfigFile != "" || p.LockFile != "" || p.SelectedEnv != "" || len(p.ModuleClients) != 0 {
+			return errors.New("opening checkout cannot carry replacement state")
+		}
+		return p.Opening.validate()
+	}
 	if p.Git.Empty() == p.Directory.Empty() {
 		return fmt.Errorf("checkpoint workspace requires exactly one base")
 	}
@@ -175,6 +182,9 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 	if !ws.IsValueWorkspace() || ws.HostPath() != "" {
 		return nil, fmt.Errorf("checkpoint requires a frozen value workspace, not a host route")
 	}
+	if w.opening != nil && ws.userConfigOverlay != nil {
+		return w.openingWorkspace(ctx, ws)
+	}
 	if ws.mounts.Self() != nil || len(ws.mountPoints) != 0 || ws.userConfigOverlay != nil || ws.compatWorkspace != nil || len(ws.clientModules) != 0 {
 		return nil, fmt.Errorf("checkpoint does not support mounted content, user config overlays, compat workspaces or client modules")
 	}
@@ -199,6 +209,9 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 			return nil, err
 		}
 		p.Git, err = w.edge(ctx, ref)
+		if w.opening != nil && errors.Is(err, errCheckpointGitlinks) {
+			return w.openingWorkspace(ctx, ws)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint workspace Git base: %w", err)
 		}
@@ -240,6 +253,9 @@ func (r *BatteryReader) workspace(ctx context.Context, p *batteryWorkspace) (out
 	}
 	if err := p.checkBacking(); err != nil {
 		return out, err
+	}
+	if p.Opening != nil {
+		return r.opening.resolve(ctx, r.srv, *p.Opening)
 	}
 	ws := &Workspace{Cwd: p.Cwd, ConfigFile: p.ConfigFile, LockFile: p.LockFile, selectedEnv: p.SelectedEnv, moduleClients: cloneSnapshotModuleClients(p.ModuleClients)}
 	if !p.Git.Empty() {

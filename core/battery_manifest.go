@@ -103,6 +103,9 @@ func saveBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, na
 		return "", err
 	}
 	w := &BatteryWriter{previous: ars.previousProjections(name, prev), next: batteryProjections{}, graphCache: graph, srv: srv, frozen: s, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
+	if acceptsInstalledModules(ctx) {
+		w.opening = new(batteryOpeningCheckout)
+	}
 	p, err := freezeBatteryCut(cut, tips, func(slot string, l dagql.AnyObjectResult) (snapshotEdge, error) {
 		w.agentHandle = slot
 		return w.edge(ctx, l)
@@ -201,6 +204,7 @@ func loadBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, na
 	r := &BatteryReader{srv: srv, store: blobs, seen: map[uint64]dagql.AnyObjectResult{}}
 	var base checkpointBase
 	if automatic {
+		r.opening = new(batteryOpeningCheckout)
 		base = checkpointBase{name, rev}
 	}
 	err = restoreBatteryAgents(ctx, root.State, base, func(ctx context.Context, e snapshotEdge) (dagql.ObjectResult[*LLM], error) {

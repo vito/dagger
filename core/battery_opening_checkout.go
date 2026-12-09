@@ -1,0 +1,123 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/dagger/dagger/core/workspace"
+	"github.com/dagger/dagger/dagql"
+	"github.com/dagger/dagger/util/gitutil"
+	"github.com/opencontainers/go-digest"
+)
+
+// Local receipts can depend on the opening client's matching, clean checkout.
+// No string in this descriptor is a path, URL, result ID or executable recipe.
+// In particular a gitlink never authorizes fetching its repository on restore.
+type batteryCheckoutMatch struct {
+	Origin digest.Digest `json:"origin"`
+	SHA    string        `json:"sha"`
+	State  digest.Digest `json:"state"`
+}
+
+type batteryOpeningCheckout struct {
+	value dagql.ObjectResult[*Workspace]
+	match batteryCheckoutMatch
+}
+
+func (m batteryCheckoutMatch) validate() error {
+	if m.Origin.Validate() != nil || m.Origin.Algorithm() != digest.SHA256 || m.State.Validate() != nil || m.State.Algorithm() != digest.SHA256 || len(m.SHA) != 40 || !IsFullGitSHA(m.SHA) {
+		return errors.New("invalid opening checkout fingerprint")
+	}
+	return nil
+}
+
+func checkoutMatch(ctx context.Context, ws *Workspace) (m batteryCheckoutMatch, err error) {
+	if ws == nil || ws.ClientID != "" || ws.HostPath() != "" || ws.mounts.Self() != nil || len(ws.mountPoints) != 0 || ws.compatWorkspace != nil || len(ws.clientModules) != 0 || ws.rootfs.Self() == nil || len(ws.rootfs.Self().Services) != 0 {
+		return m, errors.New("opening checkout must be a frozen workspace without client routes or mounts")
+	}
+	src, ok := ws.Source().(*WorkspaceSourceGitRef)
+	if !ok || src.Ref.Self() == nil {
+		return m, errors.New("opening checkout must be a clean Git snapshot")
+	}
+	ref := src.Ref.Self()
+	backend, ok := ref.Backend.(*RemoteGitRef)
+	if !ok || ref.Ref == nil || backend.Ref == nil || backend.SHA != ref.Ref.SHA || ref.Repo.Self() == nil {
+		return m, errors.New("opening checkout must have a pinned remote Git base")
+	}
+	repo := ref.Repo.Self()
+	remote := backend.repo
+	if repo.Backend != remote || !batteryRemoteReadable(remote) || remote.URL.Scheme != gitutil.HTTPSProtocol || remote.SSHKnownHosts != "" {
+		return m, errors.New("opening checkout must have an unauthenticated HTTPS source")
+	}
+	origin := WorkspaceOrigin(ws)
+	if origin == "" {
+		return m, errors.New("opening checkout has no origin")
+	}
+	tree, err := ws.rootfs.Self().Digest(ctx, ws.rootfs)
+	if err != nil {
+		return m, err
+	}
+	overlay, err := workspace.EncodeUserWorkspaceOverlay(ws.UserConfigOverlay())
+	if err != nil {
+		return m, err
+	}
+	// These are all comparisons, including the checkout's configured remotes
+	// and potentially private user settings. Only the digest leaves the cut.
+	state, err := json.Marshal([]any{
+		"opening-checkout/v1", remote.URL.Remote(), ref.Ref.Name,
+		repo.Remotes, repo.UpstreamRemote, repo.DiscardGitDir, remote.Platform,
+		tree, ws.Address, ws.Cwd, ws.ConfigFile, ws.LockFile,
+		ws.selectedEnv, ws.userConfigKey, ws.moduleClients, overlay,
+	})
+	if err != nil {
+		return m, err
+	}
+	m = batteryCheckoutMatch{digest.FromString(origin), ref.Ref.SHA, digest.FromBytes(state)}
+	return m, m.validate()
+}
+
+// Only select the normal main client's own snapshot. Never evaluate a selector
+// or argument from the receipt. Cache the checked destination only for this cut.
+func (o *batteryOpeningCheckout) resolve(ctx context.Context, srv *dagql.Server, want batteryCheckoutMatch) (v dagql.ObjectResult[*Workspace], err error) {
+	if o == nil {
+		return v, errors.New("receipt requires the opening client's matching checkout")
+	}
+	if err := want.validate(); err != nil {
+		return v, err
+	}
+	if o.value.Self() == nil {
+		var live dagql.ObjectResult[*Workspace]
+		if err := srv.Select(ctx, srv.Root(), &live, dagql.Selector{Field: "currentWorkspace"}); err != nil {
+			return v, err
+		}
+		origin := WorkspaceOrigin(live.Self())
+		if origin == "" || digest.FromString(origin) != want.Origin {
+			return v, errors.New("opening checkout origin does not match checkpoint")
+		}
+		if err := srv.Select(ctx, live, &v, dagql.Selector{Field: "snapshot"}); err != nil {
+			return v, fmt.Errorf("snapshot opening checkout: %w", err)
+		}
+		match, err := checkoutMatch(ctx, v.Self())
+		if err != nil {
+			return v, err
+		}
+		o.value, o.match = v, match
+	}
+	if o.match != want {
+		return v, errors.New("opening checkout commit, content or configuration does not match checkpoint")
+	}
+	return o.value, nil
+}
+
+func (w *BatteryWriter) openingWorkspace(ctx context.Context, ws *Workspace) (dagql.AnyObjectResult, error) {
+	m, err := checkoutMatch(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := w.opening.resolve(ctx, w.srv, m); err != nil {
+		return nil, err
+	}
+	return freezePayload(ctx, w, &batteryWorkspace{Opening: &m})
+}

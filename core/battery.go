@@ -22,14 +22,16 @@ type BatteryWriter struct {
 	seen           map[uint64]snapshotEdge
 	visiting       map[uint64]bool
 	previous, next batteryProjections
-	agentHandle    string // registry-scoped owner of the tip being frozen
+	opening        *batteryOpeningCheckout // present only in trusted local agent saves
+	agentHandle    string                  // registry-scoped owner of the tip being frozen
 }
 
 // A reader belongs to one LoadScoped result; none of its decoded rows or
 // verified input facts may be carried over to another receipt.
 type BatteryReader struct {
 	installed *InstalledWorkspaceModules // destination composition, scoped to this restore
-	router    *LLMRouter                 // destination metadata snapshot for this restore only
+	opening   *batteryOpeningCheckout
+	router    *LLMRouter // destination metadata snapshot for this restore only
 	store     agentcheckpoint.BlobReader
 	imageTars filesystemTarSizes
 	srv       *dagql.Server

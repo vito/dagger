@@ -20,6 +20,58 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBatteryOpeningCheckout(t *testing.T) {
+	f := newWorkspaceRelationFixture(t)
+	store := testutil.NewStore(t)
+	ctx, _, srv := transferCache(t, store, "", "opening")
+	ws := gitRefWorkspace(f.gitRef("https://example.com/repo.git", shaA, shaA))
+	ref, _ := ws.SourceGitRef()
+	url, err := gitutil.ParseURL("https://example.com/repo.git")
+	require.NoError(t, err)
+	remote := &RemoteGitRepository{URL: url}
+	ref.Self().Repo.Self().Backend = remote
+	ref.Self().Backend = &RemoteGitRef{Ref: ref.Self().Ref, repo: remote}
+	tree := func(value string) dagql.ObjectResult[*Directory] {
+		snap, _ := store.BuildWith(t, nil, func(root string) {
+			require.NoError(t, os.WriteFile(filepath.Join(root, "submodule-file"), []byte(value), 0644))
+		})
+		res, err := batteryAttach(ctx, srv, partTestDirectory(snap, "/"))
+		require.NoError(t, err)
+		return res
+	}
+	ws.SetRootfs(tree("original"))
+	match, err := checkoutMatch(ctx, ws)
+	require.NoError(t, err)
+	f.srv.InstallObject(dagql.NewClass(f.srv, dagql.ClassOpts[*Workspace]{}))
+	dest, err := dagql.NewObjectResultForCall(ws, f.srv, volumeTestCall("opening", ws))
+	require.NoError(t, err)
+	opening := &batteryOpeningCheckout{value: dest, match: match}
+	got, err := opening.resolve(ctx, nil, match)
+	require.NoError(t, err)
+	require.Same(t, ws, got.Self())
+	other := ws.Clone()
+	other.SetRootfs(tree("different selected bytes, same commit"))
+	changed, err := checkoutMatch(ctx, other)
+	require.NoError(t, err)
+	require.Equal(t, match.SHA, changed.SHA)
+	require.NotEqual(t, match.State, changed.State)
+	_, err = opening.resolve(ctx, nil, changed)
+	require.ErrorContains(t, err, "does not match")
+	other = ws.Clone()
+	other.SetSelectedEnv("other")
+	changed, err = checkoutMatch(ctx, other)
+	require.NoError(t, err)
+	require.NotEqual(t, match.State, changed.State)
+	_, err = checkoutMatch(ctx, withOverlay(ws))
+	require.ErrorContains(t, err, "clean Git snapshot")
+	remote.AuthUsername = "private"
+	_, err = checkoutMatch(ctx, ws)
+	require.ErrorContains(t, err, "unauthenticated HTTPS")
+	_, err = (*batteryOpeningCheckout)(nil).resolve(ctx, nil, match)
+	require.ErrorContains(t, err, "requires the opening client")
+	require.ErrorContains(t, (&batteryWorkspace{Opening: &match, Cwd: "other"}).checkBacking(), "replacement state")
+}
+
 func TestBatteryGitPackLayerTimestamp(t *testing.T) {
 	ctx := t.Context()
 	f := newPullFixture(t)
