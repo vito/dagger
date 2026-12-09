@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +21,82 @@ import (
 type checkpointCredentialSlot struct {
 	Setting string `json:"setting"`
 	Field   string `json:"field"`
+}
+
+// Dang's private field layout is not part of GraphQL's type information.
+// Recognize the installed constructor we know rather than letting the
+// receipt choose a destination for an approved Secret.
+func checkpointContributorLayout(m *Module) bool {
+	s := m.GetSource()
+	return m.Name() == "contributor" && s != nil && s.Kind == ModuleSourceKindGit && s.Git != nil && strings.TrimSuffix(strings.TrimPrefix(s.Git.CloneRef, "https://"), ".git") == "github.com/vito/agents" && s.Git.Commit == "bdd7239241c9a9e3864f5dca970e67548ee2950c" && s.SourceRootSubpath == "contributor" && s.SourceSubpath == "contributor" && s.SDK != nil && s.SDK.Source == "dang" && !s.SDK.Debug && len(s.SDK.Config) == 0 && len(s.SDK.Experimental) == 0 && s.Entrypoint == nil && len(s.Dependencies) == 0 && len(s.Toolchains) == 0 && s.Blueprint.Self() == nil
+}
+
+// Verify the effective executable inventory before instantiating this known
+// pure constructor. An explicit inert argument prevents constructor default
+// resolution from ever invoking the destination's provider during restore.
+func verifyCheckpointContributor(ctx context.Context, srv *dagql.Server, mod dagql.ObjectResult[*Module], fields map[string]any, restoring bool) error {
+	m := mod.Self()
+	if !checkpointContributorLayout(m) {
+		return errors.New("unsupported contributor credential layout")
+	}
+	src := m.GetSource()
+	if err := src.ContextDirectory.Self().Mount(ctx, src.ContextDirectory, func(root string) error {
+		if err := checkpointCheckDangInventory(root, "contributor"); err != nil {
+			return err
+		}
+		for name, hash := range map[string]string{"main.dang": "5bc029b99ebdde5731fc83c37144261622c2b9a45b7340f54aae38aad063028b", "dagger-module.toml": "62d7f75e419ef7fd4c736e4a3e5cd4e755972f99a2fdc11a2e0597a43f032263"} {
+			b, err := os.ReadFile(filepath.Join(root, "contributor", name))
+			if err != nil {
+				return err
+			}
+			if err = checkpointCheckDangFile(b, hash); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	inert, err := checkpointAttach(ctx, srv, &Secret{})
+	if err != nil {
+		return err
+	}
+	id, err := inert.ID()
+	if err != nil {
+		return err
+	}
+	var neutral dagql.AnyObjectResult
+	if err = srv.Select(ctx, srv.Root(), &neutral, dagql.Selector{Field: "contributor", Args: []dagql.NamedInput{{Name: "githubToken", Value: dagql.Opt(dagql.NewID[*Secret](id))}}}); err != nil {
+		return err
+	}
+	v, ok := dagql.UnwrapAs[*ModuleObject](neutral)
+	if !ok {
+		return errors.New("missing destination contributor receiver")
+	}
+	expected := maps.Clone(v.Fields)
+	actual := maps.Clone(fields)
+	if _, ok := expected["token"].(dagql.ObjectResult[*Secret]); !ok {
+		return errors.New("unexpected contributor receiver credential field")
+	}
+	readonly, ok := fields["readOnlyMode"].(bool)
+	if !ok || fields["remote"] != expected["remote"] {
+		return errors.New("invalid contributor receiver state or credential target")
+	}
+	expected["readOnlyMode"] = readonly
+	if restoring {
+		if len(fields) != 3 || fields["token"] != nil {
+			return errors.New("unexpected fields in credentialed tool state")
+		}
+		expected["token"] = nil
+		maps.Copy(fields, expected)
+		return nil
+	}
+	delete(expected, "token")
+	delete(actual, "token")
+	if !reflect.DeepEqual(expected, actual) {
+		return errors.New("stored contributor receiver differs from verified constructor state")
+	}
+	return nil
 }
 
 func checkpointSecretSetting(m *Module) (slot, addr string, ok bool) {
@@ -38,8 +117,8 @@ func checkpointSecretSetting(m *Module) (slot, addr string, ok bool) {
 		}
 		slot = a.Name
 	}
-	if slot == "" {
-		return
+	if slot != "githubToken" || !checkpointContributorLayout(m) {
+		return "", "", false
 	}
 	for k, v := range m.WorkspaceConfig {
 		if !strings.EqualFold(k, slot) {
@@ -137,6 +216,9 @@ func sourceCheckpointSlot(ctx context.Context, obj dagql.AnyObjectResult) (*chec
 		return nil, nil
 	}
 	for name, v := range m.Fields {
+		if name != "token" {
+			continue
+		}
 		s, ok := v.(dagql.ObjectResult[*Secret])
 		if !ok || s.Self() == nil || s.Self().Handle == "" {
 			continue
@@ -179,6 +261,7 @@ func mappedCheckpointResource(ctx context.Context, obj dagql.AnyObjectResult, re
 // evaluating its constructor. All other user config remains part of the match.
 func (r *CheckpointSnapshotReader) prepareCredentialSlots(ctx context.Context, roster *checkpointRoster) error {
 	slots := map[string]string{}
+	r.installed.credentialSettings = slots
 	for _, agent := range roster.Agents {
 		c, ok := dagql.UnwrapAs[*frozen[*checkpointConversation]](agent.Conversation.value)
 		if !ok {
@@ -192,6 +275,22 @@ func (r *CheckpointSnapshotReader) prepareCredentialSlots(ctx context.Context, r
 			p := o.State
 			if p.Module == nil || p.Module.Installed == "" {
 				return errors.New("credential requires an installed module")
+			}
+			if p.Credential.Field != "token" || p.Credential.Setting != "githubToken" || p.Module.Name != "contributor" {
+				return errors.New("unsupported configured credential layout")
+			}
+			slots[p.Module.Name] = p.Credential.Setting
+			r.opening.slots = slots
+			ws, ok := dagql.UnwrapAs[*frozen[*checkpointWorkspace]](c.State.Workspace.value)
+			if !ok || ws.State.Opening == nil {
+				return errors.New("credential binding requires an opening checkout")
+			}
+			probe := context.WithValue(ctx, openingBaseKey{}, *ws.State.Opening)
+			if _, err := r.opening.snapshot(probe, r.srv); err != nil {
+				return err
+			}
+			if r.opening.match != *ws.State.Opening {
+				return errors.New("credentialed opening checkout mismatch")
 			}
 			mod, err := r.installed.resolve(ctx, r.srv, r.opening, p.Module)
 			if err != nil {

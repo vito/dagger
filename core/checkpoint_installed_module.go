@@ -60,6 +60,9 @@ func (d *checkpointDangModule) validate(ctx context.Context) error {
 // context and dependencies), definition, and the distinct authority-bearing
 // source origin. Never serialize a module recipe, user settings or SDK runtime.
 func describeInstalledModule(ctx context.Context, mod dagql.ObjectResult[*Module]) (*checkpointDangModule, error) {
+	return describeInstalledVariant(ctx, mod, false)
+}
+func describeInstalledVariant(ctx context.Context, mod dagql.ObjectResult[*Module], configured bool) (*checkpointDangModule, error) {
 	m := mod.Self()
 	if m == nil || !checkpointSegment.MatchString(m.Name()) || !m.Definition.Valid || m.Definition.Value.Self() == nil {
 		return nil, errors.New("missing installed module definition")
@@ -77,7 +80,7 @@ func describeInstalledModule(ctx context.Context, mod dagql.ObjectResult[*Module
 		return nil, fmt.Errorf("checkpoint module %q definition: %w", m.Name(), err)
 	}
 	variant := m.AsModuleVariantDigest
-	if slot, _, ok := checkpointSecretSetting(m); ok {
+	if slot, _, ok := checkpointSecretSetting(m); configured && ok {
 		if key, ok := checkpointCredentialVariant(m, slot); ok {
 			variant = key
 		}
@@ -93,15 +96,16 @@ func describeInstalledModule(ctx context.Context, mod dagql.ObjectResult[*Module
 // Per-cut only. Never retain loaded modules or a workspace in the writer's
 // cross-cut memo, which survives until the retiring session disconnects.
 type checkpointModuleSet struct {
-	modules     *InstalledWorkspaceModules
-	descriptors map[*Module]*checkpointDangModule
+	credentialSettings map[string]string
+	modules            *InstalledWorkspaceModules
+	descriptors        map[*Module]*checkpointDangModule
 }
 
 func (s *checkpointModuleSet) describe(ctx context.Context, m dagql.ObjectResult[*Module]) (*checkpointDangModule, error) {
 	if d := s.descriptors[m.Self()]; d != nil {
 		return d, nil
 	}
-	d, err := describeInstalledModule(ctx, m)
+	d, err := describeInstalledVariant(ctx, m, s.credentialSettings[m.Self().Name()] != "")
 	if err != nil {
 		return nil, err
 	}

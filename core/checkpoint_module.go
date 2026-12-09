@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"fmt"
-	"maps"
 	"path"
 	"strings"
 
@@ -285,8 +284,16 @@ func (w *CheckpointSnapshotWriter) moduleObject(ctx context.Context, obj dagql.A
 	inputFields := v.Fields
 	slot, _ := sourceCheckpointSlot(ctx, obj)
 	if slot != nil {
-		inputFields = maps.Clone(v.Fields)
-		inputFields[slot.Field] = nil
+		srv, err := v.Module.Self().Deps.Append(NewUserMod(v.Module)).Schema(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if err = verifyCheckpointContributor(ctx, srv, v.Module, v.Fields, false); err != nil {
+			return nil, err
+		}
+		// Implementation-owned constants (including shell commands) come
+		// from the verified module at the destination, never the receipt.
+		inputFields = map[string]any{"token": nil, "remote": v.Fields["remote"], "readOnlyMode": v.Fields["readOnlyMode"]}
 	}
 	fields, err := m.fields(ctx, v.TypeDef.Name, inputFields, encode)
 	if err != nil {
@@ -348,6 +355,12 @@ func (r *CheckpointSnapshotReader) moduleObject(ctx context.Context, payload *ch
 		main, isMain := mod.Self().MainObject()
 		if !acceptsInstalledModules(ctx) || payload.Module.Installed == "" || !ok || slot.Setting != setting || !checkpointSegment.MatchString(slot.Field) || !exists || v != nil || !isMain || main.Name != def.Name {
 			return nil, fmt.Errorf("invalid configured Secret slot")
+		}
+		if slot.Field != "token" {
+			return nil, fmt.Errorf("invalid contributor credential field")
+		}
+		if err := verifyCheckpointContributor(ctx, srv, mod, fields, true); err != nil {
+			return nil, err
 		}
 		value.restoredSlot = &restoredCheckpointSlot{slot: *slot, addr: addr}
 	}

@@ -110,6 +110,7 @@ func saveCheckpointSnapshot(ctx context.Context, q *Query, store *agentcheckpoin
 	if acceptsInstalledModules(ctx) {
 		w.opening = new(checkpointOpeningCheckout)
 		w.opening.slots = map[string]string{}
+		w.installed.credentialSettings = w.opening.slots
 		for _, tip := range tips {
 			m := tip.conversation.Self().mcp
 			if m == nil {
