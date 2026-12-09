@@ -7,12 +7,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/containerd/containerd/v2/core/leases"
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
+	"github.com/dagger/dagger/engine/snapshots"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -50,7 +53,20 @@ func TestAutomaticAgentCheckpoint(t *testing.T) {
 		require.True(t, on)
 	}
 	ctx, srv, q, src := session("fresh", tid)
-	start(ctx, q)
+	// Saving outlives Start's resolver lease. It must both mask the released
+	// lazy scope and acquire/release an independent scope on every capture.
+	var acquired, released atomic.Int32
+	registration := dagql.ContextWithOperationLeaseProvider(ctx, dagql.OperationLeaseProviderFunc(func(ctx context.Context) (context.Context, func(context.Context) error, error) {
+		if snapshots.HasLazyLease(ctx) {
+			return ctx, nil, errors.New("inherited stale operation lease")
+		}
+		acquired.Add(1)
+		return leases.WithLease(ctx, "save"), func(context.Context) error { released.Add(1); return nil }, nil
+	}))
+	registration, releaseRequest, err := snapshots.WithLazyLease(registration, struct{ leases.Manager }{})
+	require.NoError(t, err)
+	start(registration, q)
+	require.NoError(t, releaseRequest(ctx))
 	var seed dagql.ObjectResult[*core.LLM]
 	require.NoError(t, srv.Select(ctx, srv.Root(), &seed, dagql.Selector{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.String("recording/W10="))}}}))
 	agent, err := spawnIdentityAgent(ctx, srv, seed)
@@ -69,6 +85,8 @@ func TestAutomaticAgentCheckpoint(t *testing.T) {
 	_, err = core.FlushAgentCheckpoint(ctx, q)
 	require.ErrorContains(t, err, "committed turn boundary")
 	require.NoError(t, src.KillAll(ctx, errors.New("disconnect")))
+	require.GreaterOrEqual(t, acquired.Load(), int32(2))
+	require.Equal(t, acquired.Load(), released.Load())
 	first, _, err := store.Load(core.WithBatteryModel(ctx, "", ""), "trace-"+tid)
 	require.NoError(t, err)
 	require.Equal(t, settled, first.String(), "a failed cut must leave the last valid head intact")
