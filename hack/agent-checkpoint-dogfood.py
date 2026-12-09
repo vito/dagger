@@ -15,7 +15,8 @@ control) --search-corpus /corpus. Each turn requests one capped search on a
 different (file, pattern) pair; every fifth also lists matching paths. The
 model verifies the complete rows and full unabridged non-system history.
 To record post-GC binary heap profiles, install cmd/pprof as `pprof` on PATH
-and pass --profile-dir with a distinct output directory for each arm.
+and pass --profile-dir with a distinct output directory for each arm. This
+also saves post-GC CLI profiles at its first and last working sample.
 
 To measure build/export rotation, run --benchmark rotate and --benchmark control with the
 same binaries, each on its own fresh state mount. Both run 100 turns at one
@@ -145,6 +146,7 @@ class SearchWorkload:
         kind, expected = self.expected[step]
         # Parse the actual model-visible tool content. A clipped tail,
         # paraphrase, placeholder or reordered grep line fails the oracle.
+        assert re.search(r'^ok · [^\n]* · workspace scope$', result, re.M), f'{kind} did not complete'
         rows = [json.loads(s) for s in re.findall(r'^ROW=(.+)$', result, re.M)]
         assert len(rows) == len(expected), (kind, len(rows), len(expected), result[:100])
         assert (sorted(rows) if kind == 'glob' else rows) == expected, f'{kind} content mismatch'
@@ -247,6 +249,10 @@ class Provider(BaseHTTPRequestHandler):
                 if state.search:
                     if state.step:
                         assert history[:-2] == state.turn_history and history[-2]['role'] == 'assistant', 'tool exchange duplicated or lost'
+                        call, = history[-2]['tool_calls']
+                        assert call['id'] == messages[-1]['tool_call_id'] and call['type'] == 'function'
+                        assert call['function']['name'] == 'DangEval'
+                        assert json.loads(call['function']['arguments']) == {'source': actions[state.step-1]}
                     state.turn_history = history
                 if state.step < len(actions):
                     calls = [{'type': 'function', 'id': f'{label}-{state.step}', 'function': {'name': 'DangEval', 'arguments': json.dumps({'source': actions[state.step]})}}]
@@ -280,6 +286,14 @@ def rss(pid):
     return int(re.search(r'^VmRSS:\s+(\d+) kB', status, re.M)[1])
 
 
+def heap_profile(directory, label, url):
+    profile = directory / (label + '.pb.gz')
+    with LOOPBACK.open(url + '/debug/pprof/heap', timeout=30) as r:
+        profile.write_bytes(r.read())
+    top = subprocess.check_output(['pprof', '-top', '-inuse_space', '-nodecount=5', str(profile)], text=True)
+    print(json.dumps(dict(label=label, heap_profile=str(profile), inuse_space_top=top.splitlines()[-5:])), flush=True)
+
+
 def sample(label, pid, alive, server=None):
     # Read actual /proc PID RSS, not Go's Sys or an entire container cgroup.
     before = rss(pid)
@@ -300,11 +314,7 @@ def sample(label, pid, alive, server=None):
     else:
         assert not sessions and not installs and life['records'] == life['runtimes'] == life['open_client_dbs'] == 0
     if server and server.profile_dir:
-        profile = server.profile_dir / (label + '.pb.gz')
-        with LOOPBACK.open(DEBUG + '/debug/pprof/heap', timeout=30) as r:
-            profile.write_bytes(r.read())
-        top = subprocess.check_output(['pprof', '-top', '-inuse_space', '-nodecount=5', str(profile)], text=True)
-        print(json.dumps(dict(label=label, heap_profile=str(profile), inuse_space_top=top.splitlines()[-5:])), flush=True)
+        heap_profile(server.profile_dir, label, DEBUG)
     return sessions
 
 
@@ -373,6 +383,14 @@ def benchmark(server, env, pid, healthy):
         assert session_id == server.turn_session, 'unexpected session change during cycle'
         if turn % interval == interval - 1:
             assert sample(f'turn-{turn}-live', pid, True, server) == [session_id]
+            if server.profile_dir and (turn == interval-1 or turn + interval > server.turns):
+                # The same CLI stays up across every rotation. Compare its
+                # first and last working heaps, outside the timed exchanges.
+                url = 'http://' + env['PPROF']
+                request(url + '/debug/gc')
+                heap = json.loads(request(url + '/debug/vars'))['memstats']['HeapAlloc']
+                print(json.dumps(dict(turn=turn, cli_post_gc_heap_bytes=heap)), flush=True)
+                heap_profile(server.profile_dir, f'cli-turn-{turn}-live', url)
         if turn % interval == 0:
             if server.benchmark == 'rotate':
                 # No more console requests until we've observed the old session
@@ -424,7 +442,7 @@ def session(server, env, pid, label, trace=None, export=False):
             else:
                 if label != 'control':
                     live_trace = play_turn(server, env, healthy, label)
-                sample(label + '-live', pid, True)
+                sample(label + '-live', pid, True, server)
             if export:
                 assert_host_export(server)
             request(CONSOLE + '/type', '/exit')
@@ -488,6 +506,8 @@ def run(home, cycles, smoke, arm, turns, interval, corpus, profile_dir):
                'DAGGER_TUI_CONSOLE': '127.0.0.1:6061', '_EXPERIMENTAL_DAGGER_RUNNER_HOST': 'tcp://127.0.0.1:1234',
                'OPENAI_MODEL': 'dogfood', 'OPENAI_SMALL_MODEL': 'dogfood', 'OPENAI_DISABLE_STREAMING': 'true',
                'OPENAI_BASE_URL': f'http://127.0.0.1:{server.server_port}/v1'}
+    if arm and profile_dir:
+        cli_env['PPROF'] = '127.0.0.1:6062'
     state_dir = Path('/var/lib/dagger')
     if not state_dir.is_dir() or any(state_dir.iterdir()):
         raise RuntimeError('test requires an empty disposable /var/lib/dagger mount')
