@@ -170,6 +170,19 @@ func TestWorkspaceExportEmptySnapshotClassification(t *testing.T) {
 	}
 }
 
+func TestWorkspaceExportRefusesPendingSubmoduleFiles(t *testing.T) {
+	f := newPullFixture(t)
+	pin := f.git("rev-parse", "HEAD")
+	f.git("update-index", "--add", "--cacheinfo", "160000,"+pin+",modules/dep")
+	f.git("commit", "-m", "gitlink")
+	sha := f.git("rev-parse", "HEAD")
+	ws := &gitMergeWorkspace{root: f.dir, dir: "/", workDir: f.dir}
+	for _, paths := range []*ChangesetPaths{{Added: []string{"modules/dep/new/file"}}, {Modified: []string{"modules/dep/file"}}, {Removed: []string{"modules/dep/dir/"}}} {
+		_, err := workspaceExportSnapshot(t.Context(), ws, sha, &changesetContent{paths: paths})
+		require.ErrorContains(t, err, "cannot export pending changes inside submodule")
+	}
+}
+
 func TestWorkspaceExportNonemptySnapshot(t *testing.T) {
 	for _, emptyDir := range []bool{false, true} {
 		t.Run(strconv.FormatBool(emptyDir), func(t *testing.T) {
