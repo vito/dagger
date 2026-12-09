@@ -34,6 +34,7 @@ func (rt *AgentRuntime) ExportWorkspace(export func(source, from dagql.ObjectRes
 		return none, errors.New("agent has no workspace to export")
 	}
 	source := rt.last.Self().Workspace()
+	rt.unusedComposition = false
 	rt.exporting = true
 	rt.mu.Unlock()
 	defer func() {

@@ -97,6 +97,7 @@ Use dagger agent -r to resume.`,
 		// Atomic because a second Ctrl+D exits the frontend without waiting
 		// for the run to return.
 		var resumeTrace atomic.Pointer[string]
+		var leftUnused atomic.Bool
 		// The prompt closes its engine session while idle, a resumed one
 		// too: the history it shows, read from the archive on demand, is
 		// read through whichever session is connected, rejoining a closed
@@ -190,11 +191,14 @@ Use dagger agent -r to resume.`,
 					resumable: func(traceID string) {
 						reporter.resumable(ctx, traceID)
 					},
-					exited: reporter.exited,
+					exited:       reporter.exited,
+					exitedUnused: func() { leftUnused.Store(true) },
 				})
 			},
 		)
-		if resumed := resumeTrace.Load(); resumed != nil {
+		if leftUnused.Load() {
+			fmt.Fprintln(cmd.ErrOrStderr(), "Left unused agent session. No checkpoint was saved.")
+		} else if resumed := resumeTrace.Load(); resumed != nil {
 			printResumeHint(cmd.ErrOrStderr(), *resumed)
 		}
 		return err

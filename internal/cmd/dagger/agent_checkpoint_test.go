@@ -135,11 +135,53 @@ func TestCheckpointExitFlushSurvivesPromptCancellation(t *testing.T) {
 	require.Equal(t, "final", rev)
 }
 
+func TestCheckpointUnusedExit(t *testing.T) {
+	for _, beforeExit := range []string{"fresh", "submitted turn", "scheduled edit", "old engine", "missing verdict"} {
+		t.Run(beforeExit, func(t *testing.T) {
+			h := &shellCallHandler{mode: modePrompt}
+			dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
+				if strings.Contains(req.Query, "__agentCheckpointExit") {
+					switch beforeExit {
+					case "fresh":
+						return 200, `{"data":{"saved":false}}`
+					case "old engine":
+						return 422, `{"errors":[{"message":"Cannot query field \"__agentCheckpointExit\" on type \"Query\".","extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}`
+					case "missing verdict":
+						return 200, `{"data":{}}`
+					default:
+						t.Fatalf("attempted unused exit after %s", beforeExit)
+					}
+				}
+				require.Contains(t, req.Query, "__agentCheckpointFlush")
+				return 200, `{"errors":[{"message":"nonportable composition","path":["revision"]}]}`
+			})
+			h.flushBeforeExit = func(ctx context.Context, allowUnused bool) error {
+				saved, err := checkpointForExit(ctx, dag, allowUnused)
+				h.exitWithoutCheckpoint.Store(err == nil && !saved)
+				return err
+			}
+			switch beforeExit {
+			case "submitted turn":
+				require.NoError(t, h.ValidatePrompt(idtui.PromptInput{Text: "hello"}))
+			case "scheduled edit":
+				_ = h.EditFromID(t.Context(), "id") // scheduled, not run yet
+			}
+			err := h.CheckpointExitGuard()(t.Context()) // empty Ctrl+D
+			if beforeExit == "fresh" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "the session is still open")
+			}
+			require.Equal(t, beforeExit == "fresh", h.exitWithoutCheckpoint.Load())
+		})
+	}
+}
+
 func TestCheckpointExitRefusalKeepsPromptOpen(t *testing.T) {
 	for _, force := range []bool{true, false} {
 		flushed, canceled := 0, false
 		h := &shellCallHandler{mode: modePrompt, cancel: func() { canceled = true }}
-		h.flushBeforeExit = func(context.Context) error {
+		h.flushBeforeExit = func(context.Context, bool) error {
 			flushed++
 			if flushed == 1 {
 				return errors.New("agent busy")

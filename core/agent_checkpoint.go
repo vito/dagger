@@ -162,6 +162,63 @@ func FlushAgentCheckpoint(ctx context.Context, q *Query) (string, error) {
 	return requestAgentCheckpoint(ctx, q, checkpointRequest{})
 }
 
+// ExitAgentCheckpoint returns false, nil only for a deliberate exit from an
+// unused prompt. An empty revision (disabled writer) is not such a verdict.
+// Ordinary flush, park and rotation never consult this exception.
+func ExitAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
+	rev, err := FlushAgentCheckpoint(ctx, q)
+	if err == nil {
+		if rev == "" {
+			return false, errors.New("no checkpoint was published")
+		}
+		return true, nil
+	}
+	if !errors.Is(err, errCheckpointSessionResource) {
+		return false, err
+	}
+	idle, checkErr := AgentCheckpointServicesIdle(ctx, q)
+	if checkErr != nil || !idle {
+		return false, errors.Join(err, checkErr)
+	}
+	ars, checkErr := q.Agents(ctx)
+	if checkErr != nil {
+		return false, errors.Join(err, checkErr)
+	}
+	md, checkErr := engine.ClientMetadataFromContext(ctx)
+	if checkErr != nil || md.ClientID == "" || !ars.unusedPrompt(md.ClientID) {
+		return false, errors.Join(err, checkErr)
+	}
+	return false, nil
+}
+
+// Recheck the live registry after projection failed. A failure describes the
+// cut the writer attempted, not necessarily what is in the session now.
+func (ars *AgentRuntimes) unusedPrompt(client string) bool {
+	ars.mu.Lock()
+	defer ars.mu.Unlock()
+	if ars.closing || ars.restoredCheckpoint.name != "" || ars.checkpointMemo.revision != "" || len(ars.entries) != 1 {
+		return false
+	}
+	for _, rt := range ars.entries {
+		rt.mu.Lock()
+		defer rt.mu.Unlock()
+		ars.waitsMu.Lock()
+		defer ars.waitsMu.Unlock()
+		if len(ars.waits) != 0 || !rt.unusedComposition || rt.controlOrigin != client || rt.parentHandle != "" || rt.started || rt.activated || rt.msgSeq != 0 || len(rt.subs) != 0 {
+			return false
+		}
+		a, err := rt.checkpointAgentLocked()
+		if err != nil || a.State != AgentStateIdle || a.Held || rt.last.Self() != rt.seed.Self() {
+			return false
+		}
+		// A composition that edited the checkout already has unsaved work,
+		// even if no one has sent a message. Compare the immutable values,
+		// not their paths or the current contents of the host checkout.
+		return rt.syncedWorkspace.Self() != nil && rt.seed.Self().mcp != nil && rt.seed.Self().Workspace().Self() == rt.syncedWorkspace.Self()
+	}
+	return false
+}
+
 // PrepareAgentPark takes a fresh cut but leaves the writer running until the
 // main client commits to disconnecting from that exact receipt.
 func PrepareAgentPark(ctx context.Context, q *Query, rotation bool) (string, error) {

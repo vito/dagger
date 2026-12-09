@@ -35,6 +35,13 @@ func startAgentCheckpoints(ctx context.Context, dag *dagger.Client) (bool, error
 	return res.Enabled, err
 }
 
+// Mark user work at admission, not when its goroutine eventually reaches
+// the engine. Once the guard wins, a late keyboard action must not start.
+func (h *shellCallHandler) admitUserWork() bool {
+	h.promptUsed.Store(true)
+	return !h.exitInProgress.Load()
+}
+
 // CheckpointExitGuard is shared by exit, /exit and Ctrl+D. The TUI calls
 // the returned guard off its event loop, before canceling the run. Leave
 // the session usable on failure so the user can retry or explicitly discard.
@@ -55,7 +62,7 @@ func (h *shellCallHandler) CheckpointExitGuard() func(context.Context) error {
 			if queued {
 				err = errors.New("input is queued")
 			} else {
-				err = h.flushBeforeExit(ctx)
+				err = h.flushBeforeExit(ctx, !h.promptUsed.Load())
 			}
 		} else {
 			err = errors.New("a prompt or command is in progress")
@@ -71,6 +78,28 @@ func (h *shellCallHandler) CheckpointExitGuard() func(context.Context) error {
 
 func flushAgentCheckpoint(ctx context.Context, dag *dagger.Client) (string, error) {
 	return flushCheckpoint(ctx, dag, `{revision:__agentCheckpointFlush}`)
+}
+
+// A missing field falls back to the old strict flush. A missing verdict,
+// transport failure or resolver error never authorizes leaving without a cut.
+func checkpointForExit(ctx context.Context, dag *dagger.Client, allowUnused bool) (saved bool, err error) {
+	if allowUnused {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+		defer cancel()
+		var res struct{ Saved *bool }
+		err := dag.Do(ctx, &dagger.Request{Query: `{saved:__agentCheckpointExit}`}, &dagger.Response{Data: &res})
+		if err == nil {
+			if res.Saved == nil {
+				return false, errors.New("missing checkpoint exit verdict")
+			}
+			return *res.Saved, nil
+		}
+		if !missingCheckpointField(err, "__agentCheckpointExit") {
+			return false, err
+		}
+	}
+	_, err = flushAgentCheckpoint(ctx, dag)
+	return err == nil, err
 }
 
 func flushParkCheckpoint(ctx context.Context, dag *dagger.Client, rotation bool) (string, error) {

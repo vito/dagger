@@ -47,6 +47,9 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		dagql.Func("__agentCheckpointRejoin", func(ctx context.Context, q *core.Query, a struct{ Trace, Revision string }) (string, error) {
 			return core.RejoinAgentCheckpoint(ctx, q, a.Trace, a.Revision)
 		}).DoNotCache("restores a specific local checkpoint into an empty session").Reevaluate(),
+		dagql.Func("__agentCheckpointExit", func(ctx context.Context, q *core.Query, _ struct{}) (bool, error) {
+			return core.ExitAgentCheckpoint(ctx, q)
+		}).DoNotCache("checks a deliberate exit, reporting whether a checkpoint was saved").Reevaluate(),
 		dagql.Func("__agentCheckpointFlush", func(ctx context.Context, q *core.Query, _ struct{}) (string, error) {
 			return core.FlushAgentCheckpoint(ctx, q)
 		}).DoNotCache("commits a verified local checkpoint").Reevaluate(),

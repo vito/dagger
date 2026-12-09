@@ -1326,6 +1326,9 @@ type AgentRuntime struct {
 	// never abandons a turn or changes the caller's pause/start decisions.
 	edit         *agentConversationEdit
 	lastRevision uint64
+	// True only at the initial fresh composition boundary. Even a rewind or
+	// export back to the same value must not make a used session unused.
+	unusedComposition bool
 
 	// Mailbox, guarded by mu. mailbox is the FIFO of pending (not yet
 	// consumed) message IDs; messages holds every record ever enqueued —
@@ -1425,6 +1428,7 @@ func (rt *AgentRuntime) LoopError() string {
 // in the runtime goes through here, so publishing the projection here is
 // what guarantees a client's roster can never miss a transition.
 func (rt *AgentRuntime) transitionLocked(mut func()) {
+	rt.unusedComposition = false
 	mut()
 	close(rt.stateChanged)
 	rt.stateChanged = make(chan struct{})
@@ -1539,6 +1543,10 @@ func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.Obje
 		// the conversation seed, not the input checkpoint handed to spawn.
 		rt.syncedWorkspace = input.Workspace()
 	}
+	// Only a newly minted prompt with no incoming conversation history or
+	// caller-supplied synchronization boundary qualifies. Expertise can add
+	// setup messages and tools; the completed seed is their fixed boundary.
+	fresh := !rt.restored && baseline == nil && rt.seed.Self() != nil && len(rt.seed.Self().Messages) == 0
 	rt.seed = seed
 	rt.transitionLocked(func() {
 		// commitLast leaves the seed's pending input unheld: spawn's contract
@@ -1547,6 +1555,7 @@ func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.Obje
 		rt.commitLast(ctx, seed)
 		rt.composing = false
 	})
+	rt.unusedComposition = fresh
 	return nil
 }
 

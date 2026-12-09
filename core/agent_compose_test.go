@@ -39,6 +39,47 @@ func TestCompleteCompositionLeavesSeedInputUnheld(t *testing.T) {
 	require.Equal(t, AgentStateRunning, rt.State())
 }
 
+func TestUnusedCheckpointPrompt(t *testing.T) {
+	_, ctx := stateRecorderCtx(t)
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	srv.InstallObject(dagql.NewClass[*Workspace](srv))
+	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	ws, err := dagql.NewObjectResultForCall(&Workspace{}, srv, testResultCall("ws", &Workspace{}, nil))
+	require.NoError(t, err)
+	m := newMCP()
+	m.workspace = ws
+	seed, err := dagql.NewObjectResultForCall(&LLM{mcp: m, OwnerAgentHandle: "test"}, srv, testResultCall("seed", &LLM{}, nil))
+	require.NoError(t, err)
+	for name, change := range map[string]func(*AgentRuntime){
+		"unused":         nil,
+		"completed turn": func(rt *AgentRuntime) { rt.testTransition(func() { rt.commitLast(ctx, seed) }) },
+		"mail":           func(rt *AgentRuntime) { rt.msgSeq++ },
+		"worker":         func(rt *AgentRuntime) { rt.ars.entries["worker"] = &AgentRuntime{} },
+		"restore":        func(rt *AgentRuntime) { rt.ars.restoredCheckpoint.name = "source" },
+		"edit then abort": func(rt *AgentRuntime) {
+			_, err := rt.BeginConversationEdit(ctx, "edit")
+			require.NoError(t, err)
+			rt.AbortConversationEdit("edit")
+		},
+		"export": func(rt *AgentRuntime) {
+			_, err := rt.ExportWorkspace(func(_, _ dagql.ObjectResult[*Workspace]) error { return nil })
+			require.NoError(t, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := testRuntime(t, ctx)
+			rt.ars = NewAgentRuntimes()
+			rt.ars.entries[rt.key] = rt
+			rt.controlOrigin, rt.seed, rt.composing = "main", seed, true
+			require.NoError(t, rt.CompleteComposition(ctx, rt.self, seed, nil))
+			if change != nil {
+				change(rt)
+			}
+			require.Equal(t, change == nil, rt.ars.unusedPrompt("main"))
+		})
+	}
+}
+
 // A composition can edit the checkout even before the first model step.
 // Pausing a later open turn also leaves that committed prefix saveable;
 // exporting it is not an acknowledgment of unfinished mailbox work.

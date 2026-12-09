@@ -1483,6 +1483,7 @@ type interactivePromptModeOpts struct {
 	// exitedResumable, when set, is called with the session's trace ID once
 	// the prompt exits, if the session left agents behind to resume.
 	exitedResumable func(traceID string)
+	exitedUnused    func()
 	// resumable, when set, is called with the session's trace ID whenever the
 	// session may have become resumable: at start and after each prompt,
 	// once it holds an agent runtime. It must be cheap and idempotent.
@@ -1577,7 +1578,6 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 			}
 		}
 		handler.afterPrompt = checkResumable
-		checkResumable()
 	}
 
 	var checkpoints bool
@@ -1587,6 +1587,11 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 		if err != nil {
 			return fmt.Errorf("start automatic agent checkpoints: %w", err)
 		}
+	}
+	// Don't advertise a fresh composition before its checkpointability is
+	// known. A restored or legacy trace retains the usual initial report.
+	if handler.afterPrompt != nil && (!checkpoints || opts.initialAgent == nil) {
+		handler.afterPrompt()
 	}
 	if checkpoints {
 		s := handler.llmSession
@@ -1609,7 +1614,7 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 	}
 
 	if checkpoints {
-		handler.flushBeforeExit = func(ctx context.Context) error {
+		handler.flushBeforeExit = func(ctx context.Context, allowUnused bool) error {
 			// Serialize against a concurrent park/rejoin, but never wake an
 			// already-parked session: its checkpoint is complete.
 			if p := handler.parker; p != nil {
@@ -1620,10 +1625,17 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 				}
 			}
 			if current := opts.engine.Client(); current != nil {
-				if _, err := flushAgentCheckpoint(ctx, current.Dagger()); err != nil {
+				saved, err := checkpointForExit(ctx, current.Dagger(), allowUnused && opts.initialAgent != nil && opts.restore.traceID == "")
+				if err != nil {
 					return err
 				}
-				opts.engine.noteResumable(true)
+				opts.engine.noteResumable(saved)
+				if !saved {
+					handler.exitWithoutCheckpoint.Store(true)
+					if opts.exitedUnused != nil {
+						opts.exitedUnused()
+					}
+				}
 			}
 			return nil
 		}
@@ -1637,7 +1649,7 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 	if checkpoints && !handler.exitRequested.Load() {
 		// A cancellation that bypassed the ordinary exit guard. Best effort:
 		// the frontend has already ended and cannot offer a retry.
-		if flushErr := handler.flushBeforeExit(ctx); flushErr != nil {
+		if flushErr := handler.flushBeforeExit(ctx, false); flushErr != nil {
 			err = errors.Join(err, fmt.Errorf("save final agent checkpoint: %w", flushErr))
 		}
 	}
