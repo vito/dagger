@@ -86,7 +86,7 @@ func saveBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, na
 	}
 	cut, tips, err := ars.batteryCutFor(rotationClient)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", errCheckpointCutUnavailable, err)
 	}
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {

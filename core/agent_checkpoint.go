@@ -2,16 +2,18 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/agentcheckpoint"
-	"github.com/dagger/dagger/engine/slog"
 	"github.com/opencontainers/go-digest"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -70,7 +72,11 @@ func RejoinAgentCheckpoint(ctx context.Context, q *Query, tid, revision string) 
 	if revision == "" {
 		return "", errors.New("agent checkpoint rejoin requires a revision")
 	}
-	return restoreAgentCheckpoint(ctx, q, tid, digest.Digest(revision))
+	installed, err := restoreAgentCheckpoint(ctx, q, tid, digest.Digest(revision))
+	if err == nil && installed != "" {
+		checkpointLogger(ctx, tid).Info("agent checkpoint rejoin installed", "revision", installed)
+	}
+	return installed, err
 }
 
 func restoreAgentCheckpoint(ctx context.Context, q *Query, tid string, revision digest.Digest) (string, error) {
@@ -115,14 +121,16 @@ func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
 		}
 		return false, errors.New("agent checkpoint: registry closed or writer already active for another trace")
 	}
-	writer := newAgentCheckpointWriter(base, name, ars.restoredCheckpoint.expected(name), func(ctx context.Context, prev digest.Digest) (string, error) {
+	var lastReleaseWarning time.Time // only the writer releases capture leases
+	writer := ars.newAgentCheckpointWriter(base, name, ars.restoredCheckpoint.expected(name), func(ctx context.Context, prev digest.Digest) (string, error) {
 		ctx, release, err := dagql.WithFreshOperationLease(ctx)
 		if err != nil {
 			return "", err
 		}
 		defer func() {
-			if err := release(context.WithoutCancel(ctx)); err != nil {
-				slog.Warn("release agent checkpoint operation lease", "error", err)
+			if err := release(context.WithoutCancel(ctx)); err != nil && time.Since(lastReleaseWarning) >= time.Minute {
+				lastReleaseWarning = time.Now()
+				checkpointLogger(ctx, strings.TrimPrefix(name, "trace-")).Warn("agent checkpoint lease release failed")
 			}
 		}()
 		ctx = WithBatteryModel(ctx, "", "")
@@ -191,6 +199,27 @@ func (ars *AgentRuntimes) notifyCheckpoint() {
 }
 
 var errCheckpointBusy = errors.New("busy; retry at quiescence")
+var errCheckpointCutUnavailable = errors.New("checkpoint cut unavailable")
+
+// Never inherit request logger fields or log the client-supplied session ID
+// verbatim. The trace is validated by agentCheckpointName and revisions come
+// only from the store (never from a finish/rejoin request).
+func checkpointLogger(ctx context.Context, tid string) *slog.Logger {
+	log := slog.With("trace", tid)
+	if md, err := engine.ClientMetadataFromContext(ctx); err == nil {
+		sum := sha256.Sum256([]byte(md.SessionID))
+		log = log.With("session_hash", fmt.Sprintf("%x", sum[:16]))
+	}
+	return log
+}
+
+// LogCheckpointRetirement is called only after the server releases this
+// session ID. Preparation or even a seal alone does not prove retirement.
+func (ars *AgentRuntimes) LogCheckpointRetirement() {
+	if log := ars.sealedCheckpoint.Swap(nil); log != nil {
+		log.Info("agent checkpoint approved session retired")
+	}
+}
 
 type agentCheckpointWriter struct {
 	name     string
@@ -209,6 +238,44 @@ type checkpointRequest struct {
 	seal     bool
 }
 
+func (req checkpointRequest) cutKind() string {
+	switch {
+	case req.rotation:
+		return "rotation"
+	case req.prepare:
+		return "park"
+	case req.reply != nil:
+		return "flush"
+	default:
+		return "automatic"
+	}
+}
+
+// Key the per-writer throttle only by a fixed set of reasons. In particular,
+// frequent busy wakes must not hide the first warning about a lost head.
+func logCheckpointError(log *slog.Logger, last map[string]time.Time, kind string, err error) {
+	msg, level, reason := "agent checkpoint cut failed", slog.LevelWarn, "save_failed"
+	switch {
+	case errors.Is(err, errCheckpointBusy):
+		msg, level, reason = "agent checkpoint cut skipped", slog.LevelInfo, "busy"
+	case errors.Is(err, errCheckpointCutUnavailable):
+		msg, level, reason = "agent checkpoint cut skipped", slog.LevelInfo, "no_safe_cut"
+	case errors.Is(err, agentcheckpoint.ErrConflict):
+		reason = "head_changed"
+	case errors.Is(err, agentcheckpoint.ErrIndeterminate):
+		reason = "publication_indeterminate"
+	case errors.Is(err, agentcheckpoint.ErrCorruptHead):
+		reason = "corrupt_head"
+	case errors.Is(err, agentcheckpoint.ErrCorrupt):
+		reason = "corrupt_data"
+	}
+	now := time.Now()
+	if now.Sub(last[reason]) >= time.Minute {
+		last[reason] = now
+		log.Log(context.Background(), level, msg, "kind", kind, "reason", reason)
+	}
+}
+
 type checkpointResult struct {
 	revision string
 	err      error
@@ -218,15 +285,19 @@ type checkpointResult struct {
 // it only on a verified receipt. Thus a failed capture, stale
 // concurrent session, or lost publication acknowledgment cannot rebase a
 // stale cut onto a newer durable head. Resume reads the store, not this hint.
-func newAgentCheckpointWriter(base context.Context, name string, prev digest.Digest, save func(context.Context, digest.Digest) (string, error), release func()) *agentCheckpointWriter {
+func (ars *AgentRuntimes) newAgentCheckpointWriter(base context.Context, name string, prev digest.Digest, save func(context.Context, digest.Digest) (string, error), release func()) *agentCheckpointWriter {
 	ctx, cancel := context.WithCancel(base)
 	w := &agentCheckpointWriter{name: name, cancel: cancel, closing: ctx.Done(), wake: make(chan struct{}, 1), requests: make(chan checkpointRequest), done: make(chan struct{})}
+	log := checkpointLogger(base, strings.TrimPrefix(name, "trace-"))
+	log.Info("agent checkpoint writer enabled")
 	go func() {
 		defer close(w.done)
 		defer release()
 		var fenced error
 		var prepared string
 		var sealed bool
+		var preparedKind string
+		last := map[string]time.Time{}
 		for ctx.Err() == nil {
 			wake := w.wake
 			if sealed {
@@ -245,10 +316,18 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 				case !req.seal:
 					// Idempotent even when cancellation overtakes a delayed seal.
 					if prepared == req.finish {
+						if approved := ars.sealedCheckpoint.Swap(nil); approved != nil {
+							approved.Info("agent checkpoint handoff abandoned")
+						}
 						prepared, sealed = "", false
 					}
 					result.revision = req.finish
 				case prepared == req.finish && (sealed || len(w.wake) == 0):
+					if !sealed {
+						approved := log.With("revision", prepared, "kind", preparedKind)
+						ars.sealedCheckpoint.Store(approved)
+						approved.Info("agent checkpoint handoff sealed")
+					}
 					sealed = true
 					result.revision = prepared
 				}
@@ -268,19 +347,24 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 				}
 				continue
 			}
-			result := w.takeCut(ctx, req, prev, save)
+			kind := req.cutKind()
+			result := w.takeCut(ctx, req, prev, func(ctx context.Context, prev digest.Digest) (string, error) {
+				rev, err := save(ctx, prev)
+				if err != nil && ctx.Err() == nil {
+					logCheckpointError(log, last, kind, err)
+				}
+				return rev, err
+			})
 			if result.err == nil {
 				prev = digest.Digest(result.revision)
+				log.Info("agent checkpoint receipt committed", "revision", result.revision, "kind", kind)
 				if req.prepare {
-					prepared = result.revision
+					prepared, preparedKind = result.revision, kind
 				}
-			} else {
-				if errors.Is(result.err, agentcheckpoint.ErrConflict) || errors.Is(result.err, agentcheckpoint.ErrIndeterminate) || errors.Is(result.err, agentcheckpoint.ErrCorruptHead) {
-					// We no longer know the head. Don't keep generating orphaned
-					// inputs for writes that cannot safely advance it.
-					fenced = result.err
-				}
-				slog.Debug("automatic agent checkpoint not committed", "name", name, "error", result.err)
+			} else if errors.Is(result.err, agentcheckpoint.ErrConflict) || errors.Is(result.err, agentcheckpoint.ErrIndeterminate) || errors.Is(result.err, agentcheckpoint.ErrCorruptHead) {
+				// We no longer know the head. Don't keep generating orphaned
+				// inputs for writes that cannot safely advance it.
+				fenced = result.err
 			}
 			if req.reply != nil {
 				req.reply <- result

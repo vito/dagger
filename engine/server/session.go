@@ -1576,6 +1576,11 @@ func (srv *Server) retireSession(sess *daggerSession) {
 		}
 		srv.releasedSessionIDs[sess.sessionID] = struct{}{}
 		delete(srv.daggerSessions, sess.sessionID)
+		srv.daggerSessionsMu.Unlock()
+		if sess.agents != nil {
+			sess.agents.LogCheckpointRetirement()
+		}
+		return
 	}
 	srv.daggerSessionsMu.Unlock()
 }

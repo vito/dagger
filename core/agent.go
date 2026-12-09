@@ -380,6 +380,8 @@ type AgentRuntimes struct {
 	// Installed only by the main client of a private checkpoint session.
 	// Notify under entry locks without taking the registry lock.
 	checkpoint atomic.Pointer[agentCheckpointWriter]
+	// Set on seal, cleared on abandon; survives writer teardown until retirement.
+	sealedCheckpoint atomic.Pointer[slog.Logger]
 	// Exact local receipt installed with the roster, guarded by mu.
 	restoredCheckpoint checkpointBase
 	// controlTorn records, under closeMu, why teardown closed the publishers
