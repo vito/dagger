@@ -13,9 +13,9 @@ CLI prompt, verify the exact conversation and workspace each turn, and save
 the initially unsaved files to the actual checkout on turn 11. Every 10 turns,
 only the rotate arm must release its session. JSON lines include PID RSS and
 HeapAlloc immediately before/after forced GC. Samples are at turn N-1 (live)
-and N (parked vs live); both arms get the same GCs. Latencies start at Enter:
-first_model_ms ends at the first loopback request, reply_observed_ms at the
-first observed TUI reply (includes console rendering/polling). Neither includes
+and N (after 1s quiescence; may be parked or already rejoined); both arms get
+the same GCs. Latencies start at Enter: first_model_ms ends at the first
+loopback model request, final_model_ms at its scripted final reply. Neither includes
 waiting for a published checkpoint, a released session, or debug GC.
 
 For example from this repo, with DangEval:
@@ -149,6 +149,8 @@ class Provider(BaseHTTPRequestHandler):
                 else:
                     text = 'VERIFIED-' + label
                     state.prefix = history + [{'role': 'assistant', 'content': text}]
+                    state.final_reply_at = time.monotonic()
+                    state.completed_label = label
                 state.step += 1
             msg = {'role': 'assistant', 'content': text}
             if calls:
@@ -184,8 +186,9 @@ def sample(label, pid, alive):
                          rss_post_gc_kib=rss(), heap_before_gc_bytes=heap_before, heap_post_gc_bytes=heap, sessions=sessions,
                          records=life['records'], runtimes=life['runtimes'], dbs=life['open_client_dbs'],
                          result_install_sets=installs)), flush=True)
-    if alive:
-        assert len(sessions) == 1 and installs[sessions[0]] > 0
+    if alive or (alive is None and sessions):
+        assert len(sessions) == 1 and set(installs) == set(sessions) and installs[sessions[0]] > 0
+        assert life['open_client_dbs'] == 1
     else:
         assert not sessions and not installs and life['records'] == life['runtimes'] == life['open_client_dbs'] == 0
     return sessions
@@ -228,10 +231,14 @@ def play_turn(server, env, healthy, label):
     start = time.monotonic()
     request(CONSOLE + '/key', 'enter')
     server.prior = 'VERIFIED-' + label
-    until(lambda: healthy() and server.prior in request(CONSOLE + '/screen'), 150)
-    reply_at = time.monotonic()
+    if server.benchmark:
+        # Reconnect notices can scroll the reply out of the viewport. Observe
+        # the actual response plus its committed checkpoint, without a UI read.
+        until(lambda: healthy() and server.completed_label == label, 150)
+    else:
+        until(lambda: healthy() and server.prior in request(CONSOLE + '/screen'), 150)
     print(json.dumps(dict(turn=label, first_model_ms=round((server.first_request_at-start)*1000, 1),
-                          reply_observed_ms=round((reply_at-start)*1000, 1))), flush=True)
+                          final_model_ms=round((server.final_reply_at-start)*1000, 1))), flush=True)
     if not server.smoke:
         return until(lambda: healthy() and committed_turn(Path(env['HOME']) / 'checkpoints', server.prior), 30)
 
@@ -262,9 +269,15 @@ def benchmark(server, env, pid, healthy):
                 print(json.dumps(dict(retired=session_id, observed_wait_ms=round((time.monotonic()-start)*1000, 1))), flush=True)
                 retired.add(session_id)
                 session_id = None
-                sample(f'turn-{turn}-boundary', pid, False)
+            # Observe the same quiescence window in both arms. A frontend
+            # read can rejoin on its own; report the replacement if it exists,
+            # but never allow the old session/installs to masquerade as one.
+            time.sleep(1)
+            observed = sample(f'turn-{turn}-boundary', pid, None if retired else True)
+            if retired:
+                assert retired.isdisjoint(observed)
             else:
-                assert sample(f'turn-{turn}-boundary', pid, True) == [session_id]
+                assert observed == [session_id]
         if turn == interval + 1:
             assert_host_export(server)
     return trace
@@ -345,6 +358,7 @@ def run(home, cycles, smoke, arm, turns, interval):
     server.smoke = smoke
     server.benchmark, server.turns, server.interval = arm, turns, interval
     server.prefix = []
+    server.completed_label = None
     server.head, server.digest, server.prior = git('rev-parse', 'HEAD'), None, None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     cli_env = {'HOME': home, 'PATH': os.environ['PATH'], 'DAGGER_PROGRESS': 'tty',
@@ -366,7 +380,14 @@ def run(home, cycles, smoke, arm, turns, interval):
         engine = subprocess.Popen(['dagger-entrypoint.sh', '--network-name', 'dogfood', '--network-cidr', '10.90.0.0/16', '--addr', 'tcp://127.0.0.1:1234', '--debugaddr', '127.0.0.1:6060'], env=engine_env, stdout=log, stderr=log)
         try:
             until(lambda: request(DEBUG + '/debug/vars'), 20)
-            pid, = [int(p.parent.name) for p in Path('/proc').glob('[0-9]*/comm') if p.read_text().strip() == 'dagger-engine']
+            engines = []
+            for p in Path('/proc').glob('[0-9]*/comm'):
+                try:
+                    if p.read_text().strip() == 'dagger-engine':
+                        engines.append(int(p.parent.name))
+                except FileNotFoundError:
+                    pass  # An unrelated short-lived process exited during the scan.
+            pid, = engines
             sample('baseline', pid, False)
             if arm:
                 if arm == 'rotate':
