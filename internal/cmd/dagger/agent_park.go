@@ -76,7 +76,8 @@ type agentParker struct {
 	shellUsed   bool // interactive shell jobs have no authoritative idle boundary
 
 	// connMu serializes parking, rejoining, and work entering the engine.
-	connMu sync.Mutex
+	connMu         sync.Mutex
+	parkedRevision string // protected by connMu; retained through failed rejoins
 
 	mu sync.Mutex
 	// active counts the work in progress that entered the engine.
@@ -332,7 +333,7 @@ func (p *agentParker) tryPark(generation uint64, rotation bool) {
 		// rejected cut must keep the old runtime alive, not fall back to an
 		// earlier checkpoint or a reconstructed recipe.
 		p.mu.Unlock()
-		_, err := flushAgentCheckpointFor(withEngineHeld(p.ctx), sess.Dagger(), rotation)
+		approved, err := flushParkCheckpoint(withEngineHeld(p.ctx), sess.Dagger(), rotation)
 		p.mu.Lock()
 		if err != nil {
 			p.armLocked(agentParkRecheck)
@@ -344,6 +345,7 @@ func (p *agentParker) tryPark(generation uint64, rotation bool) {
 			p.mu.Unlock()
 			return // new work is waiting; keep the session connected
 		}
+		p.parkedRevision = approved
 	}
 	// Mark it parked before closing it: closing ends the session for good,
 	// even when it reports an error, so the next input must rejoin.
@@ -580,11 +582,12 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 	// The engine continues the trace's archive and store with the new
 	// session once the closed one has finished archiving, waiting for it as
 	// the session connects.
-	if err := p.handler.rejoinEngine(rctx, p.ctx, sess.Dagger(), p.fe, parked, p.traceID, p.checkpoints); err != nil {
+	if err := p.handler.rejoinEngine(rctx, p.ctx, sess.Dagger(), p.fe, parked, p.traceID, p.checkpoints, p.parkedRevision); err != nil {
 		return fmt.Errorf("restore the session's agents: %w", err)
 	}
 	p.mu.Lock()
 	p.parked = ""
+	p.parkedRevision = ""
 	if reads := p.engine.reads; reads != nil {
 		reads.rotationParked.Store(false)
 	}
@@ -599,7 +602,7 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 // and restores into it the agents and conversations of the parked session
 // with ID parked: everything the shell held belongs to the closed session.
 // baseCtx is the prompt's context, which the new conversations live under.
-func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagger.Client, fe idtui.AgentRestorer, parked, traceID string, checkpoints bool) (rerr error) {
+func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagger.Client, fe idtui.AgentRestorer, parked, traceID string, checkpoints bool, approved string) (rerr error) {
 	old, _ := h.llmMaybe()
 	if old == nil {
 		return errors.New("no session to restore")
@@ -647,12 +650,8 @@ func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagge
 	target := &sessionRestore{dag: dag, session: s}
 	focus := old.TargetAgentID()
 	if checkpoints {
-		revision, err := restoreAgentCheckpoint(ctx, dag, traceID)
-		if err != nil {
+		if err := rejoinAgentCheckpoint(ctx, dag, traceID, approved); err != nil {
 			return err
-		}
-		if revision == "" {
-			return fmt.Errorf("the checkpoint for parked trace %s is missing", traceID)
 		}
 		if err := attachCheckpointAgents(ctx, dag, target, focus); err != nil {
 			return err

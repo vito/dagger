@@ -61,6 +61,19 @@ func (b checkpointBase) expected(name string) digest.Digest {
 }
 
 func RestoreAgentCheckpoint(ctx context.Context, q *Query, tid string) (string, error) {
+	return restoreAgentCheckpoint(ctx, q, tid, "")
+}
+
+// RejoinAgentCheckpoint restores the cut the retiring session approved, not
+// the trace's latest head. An empty receipt is never a request for latest.
+func RejoinAgentCheckpoint(ctx context.Context, q *Query, tid, revision string) (string, error) {
+	if revision == "" {
+		return "", errors.New("agent checkpoint rejoin requires a revision")
+	}
+	return restoreAgentCheckpoint(ctx, q, tid, digest.Digest(revision))
+}
+
+func restoreAgentCheckpoint(ctx context.Context, q *Query, tid string, revision digest.Digest) (string, error) {
 	name, err := agentCheckpointName(tid)
 	if err != nil {
 		return "", err
@@ -72,7 +85,7 @@ func RestoreAgentCheckpoint(ctx context.Context, q *Query, tid string) (string, 
 	if _, bound := ctx.Value(batteryModelKey{}).(batteryModel); !bound {
 		ctx = WithBatteryModel(ctx, "", "")
 	}
-	return loadBattery(ctx, q, store, name, true)
+	return loadBattery(ctx, q, store, name, revision, true)
 }
 
 func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {

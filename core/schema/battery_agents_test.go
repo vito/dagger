@@ -105,7 +105,7 @@ func TestAutomaticAgentCheckpoint(t *testing.T) {
 	for _, s := range []struct {
 		ctx context.Context
 		q   *core.Query
-	}{{a, qa}, {b, qb}, {c, qc}} {
+	}{{a, qa}, {c, qc}} {
 		rev, err := core.RestoreAgentCheckpoint(s.ctx, s.q, tid)
 		require.NoError(t, err)
 		require.Equal(t, first.String(), rev)
@@ -114,6 +114,16 @@ func TestAutomaticAgentCheckpoint(t *testing.T) {
 	rev, err := core.FlushAgentCheckpoint(a, qa)
 	require.NoError(t, err)
 	require.NotEqual(t, first.String(), rev)
+	// The head advanced while b was parked. Rejoin must install exactly the
+	// approved revision, including its older CAS base. Explicit resume still
+	// restores the newer head.
+	rejoined, err := core.RejoinAgentCheckpoint(b, qb, tid, first.String())
+	require.NoError(t, err)
+	require.Equal(t, first.String(), rejoined)
+	explicit, _, qe, _ := session("explicit", fork)
+	latest, err := core.RestoreAgentCheckpoint(explicit, qe, tid)
+	require.NoError(t, err)
+	require.Equal(t, rev, latest)
 	start(b, qb)
 	_, err = core.FlushAgentCheckpoint(b, qb)
 	require.ErrorContains(t, err, "head changed")

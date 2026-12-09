@@ -416,54 +416,63 @@ func (s *Store) Load(ctx context.Context, name string) (digest.Digest, []byte, e
 // LoadScoped returns a reader limited to this exact revision even if the
 // named head moves. Decoders must not use the ambient Store to open inputs.
 func (s *Store) LoadScoped(ctx context.Context, name string) (digest.Digest, []byte, BlobReader, error) {
-	id, rev, err := s.loadRevision(ctx, name)
+	id, err := s.headID(ctx, name)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	r, err := s.verifyRequired(ctx, rev.Manifest, rev.Required)
-	if err != nil {
-		return "", nil, nil, loadError(err)
-	}
-	return id, rev.Manifest, r, nil
+	return s.LoadRevisionScoped(ctx, name, id)
 }
 
-func (s *Store) loadRevision(ctx context.Context, name string) (digest.Digest, *revision, error) {
+func (s *Store) headID(ctx context.Context, name string) (digest.Digest, error) {
 	if !validName.MatchString(name) {
-		return "", nil, errors.New("invalid checkpoint name")
+		return "", errors.New("invalid checkpoint name")
 	}
 	if err := ctx.Err(); err != nil {
-		return "", nil, err
+		return "", err
 	}
 	f, err := openPrivate(filepath.Join(s.base, "heads", name))
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 	defer f.Close()
 	b, err := io.ReadAll(io.LimitReader(f, 72)) // 71-byte canonical SHA-256 digest; reject trailing bytes.
 	if err != nil {
-		return "", nil, err
+		return "", err
 	}
 	d := digest.Digest(b)
 	if !validDigest(d) {
-		return "", nil, fmt.Errorf("%w: malformed checkpoint head", ErrCorrupt)
+		return "", fmt.Errorf("%w: malformed checkpoint head", ErrCorrupt)
+	}
+	return d, nil
+}
+
+// LoadRevisionScoped verifies an immutable receipt, including its name and
+// required blobs, without resolving (or modifying) the current head.
+func (s *Store) LoadRevisionScoped(ctx context.Context, name string, d digest.Digest) (digest.Digest, []byte, BlobReader, error) {
+	if !validName.MatchString(name) || !validDigest(d) {
+		return "", nil, nil, errors.New("invalid checkpoint name or revision")
 	}
 	r, err := openPrivate(filepath.Join(s.base, "revisions", d.Encoded()))
 	if err != nil {
-		return "", nil, loadError(err)
+		return "", nil, nil, loadError(err)
 	}
 	defer r.Close()
 	body, err := io.ReadAll(contextReader{ctx, r})
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if digest.FromBytes(body) != d {
-		return "", nil, fmt.Errorf("%w: revision digest mismatch", ErrCorrupt)
+		return "", nil, nil, fmt.Errorf("%w: revision digest mismatch", ErrCorrupt)
 	}
 	rev, err := decodeRevision(name, body)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	return d, rev, nil
+	blobs, err := s.verifyRequired(ctx, rev.Manifest, rev.Required)
+	if err != nil {
+		return "", nil, nil, loadError(err)
+	}
+	return d, rev.Manifest, blobs, nil
 }
 
 func decodeRevision(name string, body []byte) (*revision, error) {

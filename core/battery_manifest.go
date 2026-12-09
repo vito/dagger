@@ -145,13 +145,21 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return loadBattery(ctx, q, store, name, false)
+	return loadBattery(ctx, q, store, name, "", false)
 }
 
-func loadBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, name string, automatic bool) (string, error) {
-	rev, data, blobs, err := store.LoadScoped(ctx, name)
+func loadBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, name string, revision digest.Digest, automatic bool) (string, error) {
+	var rev digest.Digest
+	var data []byte
+	var blobs agentcheckpoint.BlobReader
+	var err error
+	if revision == "" {
+		rev, data, blobs, err = store.LoadScoped(ctx, name)
+	} else {
+		rev, data, blobs, err = store.LoadRevisionScoped(ctx, name, revision)
+	}
 	if err != nil {
-		if automatic && errors.Is(err, os.ErrNotExist) {
+		if automatic && revision == "" && errors.Is(err, os.ErrNotExist) {
 			// Only LoadScoped's missing head is a miss. A missing backing
 			// input during reconstruction must not trigger a legacy fallback.
 			return "", nil

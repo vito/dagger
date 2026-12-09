@@ -70,19 +70,19 @@ func (h *shellCallHandler) CheckpointExitGuard() func(context.Context) error {
 }
 
 func flushAgentCheckpoint(ctx context.Context, dag *dagger.Client) (string, error) {
-	return flushAgentCheckpointFor(ctx, dag, false)
+	return flushCheckpoint(ctx, dag, `{revision:__agentCheckpointFlush}`)
 }
 
-func flushAgentCheckpointFor(ctx context.Context, dag *dagger.Client, rotation bool) (string, error) {
+func flushParkCheckpoint(ctx context.Context, dag *dagger.Client, rotation bool) (string, error) {
+	return flushCheckpoint(ctx, dag, fmt.Sprintf(`{revision:__agentParkFlush(rotation:%t)}`, rotation))
+}
+
+func flushCheckpoint(ctx context.Context, dag *dagger.Client, query string) (string, error) {
 	// An intentional exit may cancel the prompt before teardown. Give the
 	// final cut a chance to finish while there is still a session to capture.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
 	defer cancel()
 	var res struct{ Revision string }
-	query := `{revision:__agentCheckpointFlush}`
-	if rotation {
-		query = `{revision:__agentRotationFlush}`
-	}
 	err := dag.Do(ctx, &dagger.Request{Query: query}, &dagger.Response{Data: &res})
 	if err == nil && res.Revision == "" {
 		err = errors.New("no checkpoint was published")
@@ -97,6 +97,26 @@ func restoreAgentCheckpoint(ctx context.Context, dag *dagger.Client, traceID str
 		return "", nil // old engine: only trace-based restore is available
 	}
 	return res.Revision, err
+}
+
+// Unlike explicit resume, a parked session must not fall back to a newer
+// head, an older engine's trace restore, or the frontend's telemetry.
+func rejoinAgentCheckpoint(ctx context.Context, dag *dagger.Client, traceID, approved string) error {
+	if approved == "" {
+		return errors.New("no approved checkpoint for rejoin")
+	}
+	var res struct{ Revision string }
+	err := dag.Do(ctx, &dagger.Request{
+		Query:     `query($trace:String!, $revision:String!){revision:__agentCheckpointRejoin(trace:$trace, revision:$revision)}`,
+		Variables: map[string]any{"trace": traceID, "revision": approved},
+	}, &dagger.Response{Data: &res})
+	if err != nil {
+		return err
+	}
+	if res.Revision != approved {
+		return fmt.Errorf("parked trace %s: expected checkpoint %s, got %q", traceID, approved, res.Revision)
+	}
+	return nil
 }
 
 // The registry and its mailbox/subscription graph have already been

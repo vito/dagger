@@ -97,6 +97,32 @@ func TestCheckpointUnavailableOnOlderEngine(t *testing.T) {
 	require.False(t, on)
 }
 
+func TestParkRejoinRequiresFlushReceipt(t *testing.T) {
+	const traceID = "1234567890abcdef1234567890abcdef"
+	for _, returned := range []string{"approved", "later", ""} {
+		dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
+			switch {
+			case strings.Contains(req.Query, "__agentParkFlush(rotation:true)"):
+				return 200, `{"data":{"revision":"approved"}}`
+			case strings.Contains(req.Query, "__agentCheckpointRejoin"):
+				require.Equal(t, map[string]any{"trace": traceID, "revision": "approved"}, req.Variables)
+				return 200, `{"data":{"revision":"` + returned + `"}}`
+			default:
+				t.Fatalf("unexpected query %s", req.Query)
+				return 500, ""
+			}
+		})
+		receipt, err := flushParkCheckpoint(t.Context(), dag, true)
+		require.NoError(t, err)
+		err = rejoinAgentCheckpoint(t.Context(), dag, traceID, receipt)
+		if returned == receipt {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "expected checkpoint")
+		}
+	}
+}
+
 func TestCheckpointExitFlushSurvivesPromptCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

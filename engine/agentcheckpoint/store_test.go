@@ -101,6 +101,27 @@ func TestRoundTrip(t *testing.T) {
 	}))
 }
 
+func TestLoadRevisionAfterHeadAdvance(t *testing.T) {
+	s := newStore(t)
+	oldBlob := putBlob(t, s, "old blob")
+	approved := commit(t, s, "", "approved cut", oldBlob)
+	newBlob := putBlob(t, s, "new blob")
+	latest := commit(t, s, approved, "newer cut", newBlob)
+
+	got, manifest, blobs, err := s.LoadRevisionScoped(t.Context(), "label", approved)
+	require.NoError(t, err)
+	require.Equal(t, approved, got)
+	require.Equal(t, "approved cut", string(manifest))
+	_, err = blobs.OpenBlob(t.Context(), newBlob)
+	require.ErrorIs(t, err, ErrCorrupt)
+	_, _, _, err = s.LoadRevisionScoped(t.Context(), "other", approved)
+	require.ErrorIs(t, err, ErrCorrupt, "receipt must belong to the named trace")
+	require.NoError(t, os.Remove(filepath.Join(s.base, "blobs", oldBlob.Encoded())))
+	_, _, _, err = s.LoadRevisionScoped(t.Context(), "label", approved)
+	require.ErrorIs(t, err, ErrCorrupt, "verify historical inputs; never fall back")
+	assertLoad(t, s, latest, "newer cut")
+}
+
 func TestImportRevisionWithoutHistory(t *testing.T) {
 	ctx := t.Context()
 	source := newStore(t)
