@@ -35,6 +35,40 @@ func startAgentCheckpoints(ctx context.Context, dag *dagger.Client) (bool, error
 	return res.Enabled, err
 }
 
+// CheckpointExitGuard is shared by exit, /exit and Ctrl+D. The TUI calls
+// the returned guard off its event loop, before canceling the run. Leave
+// the session usable on failure so the user can retry or explicitly discard.
+func (h *shellCallHandler) CheckpointExitGuard() func(context.Context) error {
+	if h.flushBeforeExit == nil {
+		return nil
+	}
+	return func(ctx context.Context) error {
+		if !h.exitInProgress.CompareAndSwap(false, true) {
+			return errors.New("the agent session is closing")
+		}
+		var err error
+		if h.inputMu.TryLock() {
+			defer h.inputMu.Unlock()
+			h.queuedMsgMu.Lock()
+			queued := len(h.queuedCommands) > 0 || !h.queuedMsg.Empty()
+			h.queuedMsgMu.Unlock()
+			if queued {
+				err = errors.New("input is queued")
+			} else {
+				err = h.flushBeforeExit(ctx)
+			}
+		} else {
+			err = errors.New("a prompt or command is in progress")
+		}
+		if err != nil {
+			h.exitInProgress.Store(false)
+			return fmt.Errorf("could not checkpoint; the session is still open: %w (retry, or use /exit --force to leave without saving the latest state)", err)
+		}
+		h.exitRequested.Store(true)
+		return nil
+	}
+}
+
 func flushAgentCheckpoint(ctx context.Context, dag *dagger.Client) (string, error) {
 	// An intentional exit may cancel the prompt before teardown. Give the
 	// final cut a chance to finish while there is still a session to capture.

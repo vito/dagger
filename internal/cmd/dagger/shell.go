@@ -230,6 +230,13 @@ type shellCallHandler struct {
 	cancel func()
 	// exitRequested is set when the user leaves with exit or /exit.
 	exitRequested atomic.Bool
+	// Before tearing down an agent prompt, make a final durable cut. An
+	// unsupported or busy cut leaves the shell and its engine session live.
+	flushBeforeExit func(context.Context) error
+	exitInProgress  atomic.Bool
+	// Guard against taking the cut while a submitted command is still
+	// preparing its engine mutation (which the registry cannot yet see).
+	inputMu sync.RWMutex
 	// afterPrompt, when set, runs after each handled prompt.
 	afterPrompt func()
 
@@ -287,6 +294,12 @@ func (h *shellCallHandler) SubmitToTarget(msg string) bool {
 }
 
 func (h *shellCallHandler) SubmitPromptToTarget(input idtui.PromptInput) bool {
+	if h.flushBeforeExit != nil {
+		if !h.inputMu.TryRLock() {
+			return false
+		}
+		defer h.inputMu.RUnlock()
+	}
 	// Commands (known or unknown), exit, and shell input are never messages.
 	// This gate must precede the fast path to an agent's running mailbox.
 	if h.SerialPrompt(input) {
@@ -869,9 +882,12 @@ func (h *shellCallHandler) ValidatePrompt(input idtui.PromptInput) error {
 }
 
 func (h *shellCallHandler) validatePromptInput(input idtui.PromptInput) error {
+	if h.exitInProgress.Load() {
+		return errors.New("the agent session is closing")
+	}
 	line := strings.TrimSpace(input.Text)
 	mode := h.promptInputMode(input)
-	if mode == modePrompt && strings.HasPrefix(line, "/") && line != "/exit" {
+	if mode == modePrompt && strings.HasPrefix(line, "/") && line != "/exit" && !(h.flushBeforeExit != nil && line == "/exit --force") {
 		if _, known := h.slashCommand(line); !known {
 			return fmt.Errorf("unknown agent command %q; use /help for available commands", strings.Fields(line)[0])
 		}
@@ -903,10 +919,24 @@ func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptI
 	}
 
 	// If in exit command
-	if line == "exit" || line == "/exit" {
+	if line == "exit" || line == "/exit" || (h.flushBeforeExit != nil && line == "/exit --force") {
+		if h.flushBeforeExit != nil && line != "/exit --force" {
+			if err := h.CheckpointExitGuard()(ctx); err != nil {
+				return err
+			}
+		}
 		h.exitRequested.Store(true)
 		h.cancel()
 		return nil
+	}
+	if h.flushBeforeExit != nil {
+		if !h.inputMu.TryRLock() {
+			return errors.New("the agent session is closing")
+		}
+		defer h.inputMu.RUnlock()
+		if h.exitInProgress.Load() {
+			return errors.New("the agent session is closing")
+		}
 	}
 	if h.afterPrompt != nil {
 		defer h.afterPrompt()

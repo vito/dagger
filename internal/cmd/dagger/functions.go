@@ -1593,20 +1593,34 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 		parker.start()
 	}
 
+	if checkpoints {
+		handler.flushBeforeExit = func(ctx context.Context) error {
+			// Serialize against a concurrent park/rejoin, but never wake an
+			// already-parked session: its checkpoint is complete.
+			if p := handler.parker; p != nil {
+				p.connMu.Lock()
+				defer p.connMu.Unlock()
+			}
+			if current := opts.engine.Client(); current != nil {
+				if _, err := flushAgentCheckpoint(ctx, current.Dagger()); err != nil {
+					return err
+				}
+				opts.engine.noteResumable(true)
+			}
+			return nil
+		}
+	}
+
 	// Start interactive mode
 	err := handler.runInteractive(ctx)
 	if handler.parker != nil {
 		handler.parker.stop()
 	}
-	if checkpoints {
-		// If parked, the final flush happened before Disconnect. Do not
-		// reconnect the engine just to leave the prompt.
-		if current := opts.engine.Client(); current != nil {
-			if _, flushErr := flushAgentCheckpoint(ctx, current.Dagger()); flushErr != nil {
-				err = errors.Join(err, fmt.Errorf("save final agent checkpoint: %w", flushErr))
-			} else {
-				opts.engine.noteResumable(true)
-			}
+	if checkpoints && !handler.exitRequested.Load() {
+		// A cancellation that bypassed the ordinary exit guard. Best effort:
+		// the frontend has already ended and cannot offer a retry.
+		if flushErr := handler.flushBeforeExit(ctx); flushErr != nil {
+			err = errors.Join(err, fmt.Errorf("save final agent checkpoint: %w", flushErr))
 		}
 	}
 	if opts.exited != nil {

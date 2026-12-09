@@ -3,6 +3,7 @@ package daggercmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -105,6 +106,33 @@ func TestCheckpointExitFlushSurvivesPromptCancellation(t *testing.T) {
 	rev, err := flushAgentCheckpoint(ctx, dag)
 	require.NoError(t, err)
 	require.Equal(t, "final", rev)
+}
+
+func TestCheckpointExitRefusalKeepsPromptOpen(t *testing.T) {
+	for _, force := range []bool{true, false} {
+		flushed, canceled := 0, false
+		h := &shellCallHandler{mode: modePrompt, cancel: func() { canceled = true }}
+		h.flushBeforeExit = func(context.Context) error {
+			flushed++
+			if flushed == 1 {
+				return errors.New("agent busy")
+			}
+			return nil
+		}
+		err := h.HandlePrompt(t.Context(), idtui.PromptInput{Text: "/exit"})
+		require.ErrorContains(t, err, "/exit --force")
+		require.False(t, canceled)
+		require.False(t, h.exitRequested.Load())
+		if force {
+			require.NoError(t, h.HandlePrompt(t.Context(), idtui.PromptInput{Text: "/exit --force"}))
+			require.Equal(t, 1, flushed)
+			require.True(t, canceled)
+		} else {
+			require.NoError(t, h.CheckpointExitGuard()(t.Context()), "Ctrl+D retries the same guard")
+			require.Equal(t, 2, flushed)
+		}
+		require.True(t, h.exitRequested.Load())
+	}
 }
 
 func TestCheckpointPickerMergesArchiveMetadata(t *testing.T) {

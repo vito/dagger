@@ -7563,6 +7563,25 @@ func (fe *frontendPretty) interceptEditlineKey(ctx tuist.Context, ev uv.KeyPress
 		return false
 	case "ctrl+d":
 		if fe.textInput.Value() == "" && len(fe.promptImages) == 0 && !fe.imagePasting {
+			if guarded, ok := fe.shell.(interface {
+				CheckpointExitGuard() func(context.Context) error
+			}); ok {
+				if guard := guarded.CheckpointExitGuard(); guard != nil {
+					ctx := fe.shellCtx
+					go func() {
+						err := guard(ctx)
+						fe.dispatch(func() {
+							if err != nil {
+								fe.setPromptError(err)
+								fe.Update()
+								return
+							}
+							fe.quitAction(ErrShellExited)
+						})
+					}()
+					return true
+				}
+			}
 			fe.quitAction(ErrShellExited)
 			return true
 		}

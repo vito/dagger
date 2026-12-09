@@ -842,6 +842,8 @@ Example:
 			Description: `Exit the shell with an optional status code
 
 Without arguments, uses the exit status of the last command that executed.
+In an agent prompt, /exit and Ctrl+D save a final checkpoint if enabled.
+If this fails, retry, or use /exit --force to leave without a final checkpoint.
 `,
 		},
 		&ShellCommand{
