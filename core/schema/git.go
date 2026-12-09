@@ -2279,6 +2279,13 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 			return inst, err
 		}
 		dgstInputs = append(dgstInputs, "localRepo", dirDgst.String())
+		if links := localRepo.Gitlinks; links != nil {
+			tree, err := links.Tree.ContentPreferredDigest(ctx)
+			if err != nil {
+				return inst, err
+			}
+			dgstInputs = append(dgstInputs, "checkpointGitlinks", links.Commit, tree.String())
+		}
 		if localRepo.Upstream.Self() != nil {
 			// The same storage can carry different authority to complete its
 			// history or reopen its remote. Keep the exact source recipe.
@@ -2954,6 +2961,13 @@ func (s *gitSchema) gitCommitResult(ctx context.Context, parent dagql.ObjectResu
 			return inst, err
 		}
 		dgstInputs = append(dgstInputs, "localRepo", dirDgst.String())
+		if links := localRepo.Gitlinks; links != nil {
+			tree, err := links.Tree.ContentPreferredDigest(ctx)
+			if err != nil {
+				return inst, err
+			}
+			dgstInputs = append(dgstInputs, "checkpointGitlinks", links.Commit, tree.String())
+		}
 		if localRepo.Upstream.Self() != nil {
 			// Commits retain the same source authority as refs.
 			upstreamDigest, err := localRepo.Upstream.RecipeDigest(ctx)

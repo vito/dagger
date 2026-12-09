@@ -101,6 +101,15 @@ func (w *CheckpointSnapshotWriter) gitRef(ctx context.Context, obj dagql.ObjectR
 				return err
 			}
 			hasGitlinks = len(links) != 0
+			if !hasGitlinks {
+				// Even if HEAD no longer uses submodules, its ancestors must
+				// never interpret .gitmodules URLs after restore.
+				previous, err := git.Run(ctx, "rev-list", "--full-history", "--max-count=1", ref.Ref.SHA, "--", ".gitmodules")
+				if err != nil {
+					return err
+				}
+				hasGitlinks = len(previous) != 0
+			}
 			if reuse {
 				return nil
 			}
@@ -253,17 +262,14 @@ func checkpointGitTreeIsOffline(ctx context.Context, dir, sha string, hasGitlink
 		}
 		return nil // historical checkouts also use only the pinned gitlink image
 	}
-	if hasGitlinkImage {
-		return errors.New("checkpoint gitlink image without a pinned gitlink")
-	}
 	// Historical refs are selectable too. Don't publish a repository that
 	// can initialize a removed dependency by its URL on a later checkout.
 	last, err := runGitEnv(ctx, dir, "rev-list", "--full-history", "--max-count=1", sha, "--", ".gitmodules")
 	if err != nil {
 		return err
 	}
-	if last != "" {
-		return fmt.Errorf("checkpoint Git history with submodule configuration is not supported")
+	if (last != "") != hasGitlinkImage {
+		return errors.New("checkpoint Git history and submodule configuration image do not match")
 	}
 	return nil
 }

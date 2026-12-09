@@ -73,15 +73,24 @@ func pinnedGitlinks(ctx context.Context, git *gitutil.GitCLI, sha string) (map[s
 }
 
 func copyPinnedGitlinks(ctx context.Context, source *gitutil.GitCLI, pin, target, tree, dest string) error {
-	known, err := pinnedGitlinks(ctx, source, pin)
-	if err != nil {
+	current, err := pinnedGitlinks(ctx, source, target)
+	if err != nil || len(current) == 0 {
 		return err
 	}
-	current := known
+	known := current
 	if target != pin {
-		current, err = pinnedGitlinks(ctx, source, target)
+		known, err = pinnedGitlinks(ctx, source, pin)
 		if err != nil {
 			return err
+		}
+		// .gitmodules can change which gitlinks Git actually populates
+		// (e.g. update=none), independently of their object IDs.
+		diff, err := source.Run(ctx, "diff-tree", "--no-renames", "--name-only", "--no-commit-id", pin, target, "--", ".gitmodules")
+		if err != nil {
+			return err
+		}
+		if len(diff) != 0 {
+			return errors.New("checkpoint does not contain the selected submodule configuration")
 		}
 	}
 	for p, id := range current {
