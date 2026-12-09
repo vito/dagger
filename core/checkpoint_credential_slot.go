@@ -53,7 +53,8 @@ func checkpointOwnerScope(ws *Workspace) *checkpointCredentialScope {
 // when its immutable fetch URL is a different (upstream) repository. Match
 // the actual address against the owning client's config, never accepting a
 // replayable overlay alone as proof of who configured a setting. When two
-// possible origins both match there is no unambiguous binding to carry.
+// remote identities disagree, do not infer provenance from a matching URI:
+// the overlay could predate a change to either owner setting.
 func checkpointConfiguredOwnerScope(ws *Workspace, cfg *workspace.UserConfig, addr string) *checkpointCredentialScope {
 	candidate := checkpointOwnerScope(ws)
 	if candidate == nil {
@@ -63,32 +64,21 @@ func checkpointConfiguredOwnerScope(ws *Workspace, cfg *workspace.UserConfig, ad
 	if err != nil || value == "" || value != addr {
 		return nil
 	}
-	origins := []digest.Digest{candidate.Origin}
 	if git, ok := ws.SourceGitRef(); ok && git.Self() != nil && git.Self().Repo.Self() != nil {
 		for _, remote := range git.Self().Repo.Self().Remotes {
 			if remote.Name == "origin" {
-				if key := workspace.NormalizeGitRemote(remote.URL); key != "" && digest.FromString(key) != candidate.Origin {
-					origins = append(origins, digest.FromString(key))
+				if key := workspace.NormalizeGitRemote(remote.URL); key == "" || digest.FromString(key) != candidate.Origin {
+					return nil
 				}
 				break
 			}
 		}
 	}
-	var match *checkpointCredentialScope
-	for _, origin := range origins {
-		scope := &checkpointCredentialScope{Origin: origin, Env: candidate.Env}
-		value, err := scope.address(cfg)
-		if err != nil {
-			return nil
-		}
-		if value == addr {
-			if match != nil {
-				return nil
-			}
-			match = scope
-		}
+	value, err = candidate.address(cfg)
+	if err != nil || value != addr {
+		return nil
 	}
-	return match
+	return candidate
 }
 
 func (s *checkpointCredentialScope) valid() bool {
