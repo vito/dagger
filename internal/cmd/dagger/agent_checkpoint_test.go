@@ -102,7 +102,7 @@ func TestParkRejoinRequiresFlushReceipt(t *testing.T) {
 	for _, returned := range []string{"approved", "later", ""} {
 		dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
 			switch {
-			case strings.Contains(req.Query, "__agentParkFlush(rotation:true)"):
+			case strings.Contains(req.Query, "__agentParkPrepare(rotation:true)"):
 				return 200, `{"data":{"revision":"approved"}}`
 			case strings.Contains(req.Query, "__agentCheckpointRejoin"):
 				require.Equal(t, map[string]any{"trace": traceID, "revision": "approved"}, req.Variables)

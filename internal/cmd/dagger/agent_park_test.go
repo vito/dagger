@@ -45,6 +45,47 @@ func TestAgentRotateTurns(t *testing.T) {
 	p.stop()
 }
 
+func TestParkSealAbandonedBeforeAdmission(t *testing.T) {
+	for _, lostSealReply := range []bool{false, true} {
+		p := &agentParker{ctx: t.Context(), handler: &shellCallHandler{}}
+		var aborts int
+		p.handler.dag = checkpointTestClient(t, func(req dagger.Request) (int, string) {
+			require.Contains(t, req.Query, "__agentParkFinish")
+			vars := req.Variables.(map[string]any)
+			require.Equal(t, "approved", vars["revision"])
+			if vars["seal"] == true {
+				if lostSealReply {
+					return 200, `{"data":{}}`
+				}
+				p.mu.Lock()
+				p.generation++ // work announced during the successful seal
+				p.mu.Unlock()
+			} else {
+				aborts++
+				if aborts <= 2 {
+					return 200, `{"data":{}}` // abort acknowledgement also lost
+				}
+			}
+			return 200, `{"data":{"ok":true}}`
+		})
+		p.connMu.Lock()
+		p.mu.Lock()
+		err := p.sealParkLocked(p.generation, "approved")
+		p.mu.Unlock()
+		p.connMu.Unlock()
+		require.Error(t, err)
+		require.Equal(t, "approved", p.abortRevision)
+		_, err = p.enter(t.Context())
+		require.Error(t, err, "do not admit work with an uncertain writer")
+		require.Zero(t, p.active)
+		leave, err := p.enter(t.Context())
+		require.NoError(t, err)
+		require.Empty(t, p.abortRevision)
+		require.Equal(t, 3, aborts)
+		leave()
+	}
+}
+
 func TestRotationDefersPassiveLogWake(t *testing.T) {
 	r := &commandReads{}
 	r.rotationParked.Store(true)

@@ -149,15 +149,7 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 }
 
 func loadBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, name string, revision digest.Digest, automatic bool) (string, error) {
-	var rev digest.Digest
-	var data []byte
-	var blobs agentcheckpoint.BlobReader
-	var err error
-	if revision == "" {
-		rev, data, blobs, err = store.LoadScoped(ctx, name)
-	} else {
-		rev, data, blobs, err = store.LoadRevisionScoped(ctx, name, revision)
-	}
+	rev, data, blobs, err := store.LoadScoped(ctx, name)
 	if err != nil {
 		if automatic && revision == "" && errors.Is(err, os.ErrNotExist) {
 			// Only LoadScoped's missing head is a miss. A missing backing
@@ -165,6 +157,9 @@ func loadBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, na
 			return "", nil
 		}
 		return "", err
+	}
+	if revision != "" && revision != rev {
+		return "", fmt.Errorf("%w: expected parked receipt %s, got %s", agentcheckpoint.ErrConflict, revision, rev)
 	}
 	var img batteryImage
 	if err = decodeSnapshotJSON(data, &img); err != nil {

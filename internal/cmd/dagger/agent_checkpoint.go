@@ -74,7 +74,24 @@ func flushAgentCheckpoint(ctx context.Context, dag *dagger.Client) (string, erro
 }
 
 func flushParkCheckpoint(ctx context.Context, dag *dagger.Client, rotation bool) (string, error) {
-	return flushCheckpoint(ctx, dag, fmt.Sprintf(`{revision:__agentParkFlush(rotation:%t)}`, rotation))
+	return flushCheckpoint(ctx, dag, fmt.Sprintf(`{revision:__agentParkPrepare(rotation:%t)}`, rotation))
+}
+
+func finishParkCheckpoint(ctx context.Context, dag *dagger.Client, receipt string, seal bool) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Minute)
+	defer cancel()
+	var res struct{ OK *bool }
+	err := dag.Do(ctx, &dagger.Request{
+		Query:     `query($revision:String!, $seal:Boolean!){ok:__agentParkFinish(revision:$revision, seal:$seal)}`,
+		Variables: map[string]any{"revision": receipt, "seal": seal},
+	}, &dagger.Response{Data: &res})
+	if err != nil {
+		return false, err
+	}
+	if res.OK == nil {
+		return false, errors.New("missing checkpoint handoff acknowledgement")
+	}
+	return *res.OK, nil
 }
 
 func flushCheckpoint(ctx context.Context, dag *dagger.Client, query string) (string, error) {

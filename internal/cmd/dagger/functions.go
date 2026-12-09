@@ -1615,6 +1615,9 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 			if p := handler.parker; p != nil {
 				p.connMu.Lock()
 				defer p.connMu.Unlock()
+				if err := p.resolveParkAbort(ctx); err != nil {
+					return err
+				}
 			}
 			if current := opts.engine.Client(); current != nil {
 				if _, err := flushAgentCheckpoint(ctx, current.Dagger()); err != nil {

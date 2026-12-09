@@ -147,16 +147,24 @@ func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
 type rotationCutKey struct{}
 
 func FlushAgentCheckpoint(ctx context.Context, q *Query) (string, error) {
-	return flushAgentCheckpoint(ctx, q, false)
+	return requestAgentCheckpoint(ctx, q, checkpointRequest{})
 }
 
-// FlushRotationCheckpoint requests a stricter, fresh cut. It is deliberately
-// not used for explicit exit/resume or ordinary automatic checkpoints.
-func FlushRotationCheckpoint(ctx context.Context, q *Query) (string, error) {
-	return flushAgentCheckpoint(ctx, q, true)
+// PrepareAgentPark takes a fresh cut but leaves the writer running until the
+// main client commits to disconnecting from that exact receipt.
+func PrepareAgentPark(ctx context.Context, q *Query, rotation bool) (string, error) {
+	return requestAgentCheckpoint(ctx, q, checkpointRequest{prepare: true, rotation: rotation})
 }
 
-func flushAgentCheckpoint(ctx context.Context, q *Query, rotation bool) (string, error) {
+func FinishAgentPark(ctx context.Context, q *Query, revision string, seal bool) (bool, error) {
+	if revision == "" {
+		return false, errors.New("park handoff requires a receipt")
+	}
+	got, err := requestAgentCheckpoint(ctx, q, checkpointRequest{finish: revision, seal: seal})
+	return got == revision, err
+}
+
+func requestAgentCheckpoint(ctx context.Context, q *Query, req checkpointRequest) (string, error) {
 	if err := q.RequireMainClient(ctx); err != nil {
 		return "", err
 	}
@@ -165,7 +173,7 @@ func flushAgentCheckpoint(ctx context.Context, q *Query, rotation bool) (string,
 		return "", err
 	}
 	if w := ars.checkpoint.Load(); w != nil {
-		return w.flushFor(ctx, rotation)
+		return w.request(ctx, req)
 	}
 	return "", nil
 }
@@ -196,6 +204,9 @@ type agentCheckpointWriter struct {
 type checkpointRequest struct {
 	reply    chan checkpointResult
 	rotation bool
+	prepare  bool
+	finish   string // nonempty for seal/abandon; identifies the prepare
+	seal     bool
 }
 
 type checkpointResult struct {
@@ -214,14 +225,43 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 		defer close(w.done)
 		defer release()
 		var fenced error
+		var prepared string
+		var sealed bool
 		for ctx.Err() == nil {
+			wake := w.wake
+			if sealed {
+				wake = nil // keep later changes queued until abandon or teardown
+			}
 			var req checkpointRequest // zero for an automatic cut
 			select {
 			case <-ctx.Done():
 				return
-			case <-w.wake:
+			case <-wake:
 			case req = <-w.requests:
 			}
+			if req.finish != "" {
+				var result checkpointResult
+				switch {
+				case !req.seal:
+					// Idempotent even when cancellation overtakes a delayed seal.
+					if prepared == req.finish {
+						prepared, sealed = "", false
+					}
+					result.revision = req.finish
+				case prepared == req.finish && (sealed || len(w.wake) == 0):
+					sealed = true
+					result.revision = prepared
+				}
+				req.reply <- result
+				continue
+			}
+			if sealed {
+				req.reply <- checkpointResult{err: errors.New("checkpoint writer sealed for disconnect")}
+				continue
+			}
+			// Even a rejected intervening cut invalidates the prepare: its
+			// wake could represent state missing from the prepared revision.
+			prepared = ""
 			if fenced != nil {
 				if req.reply != nil {
 					req.reply <- checkpointResult{err: fenced}
@@ -231,6 +271,9 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 			result := w.takeCut(ctx, req, prev, save)
 			if result.err == nil {
 				prev = digest.Digest(result.revision)
+				if req.prepare {
+					prepared = result.revision
+				}
 			} else {
 				if errors.Is(result.err, agentcheckpoint.ErrConflict) || errors.Is(result.err, agentcheckpoint.ErrIndeterminate) || errors.Is(result.err, agentcheckpoint.ErrCorruptHead) {
 					// We no longer know the head. Don't keep generating orphaned
@@ -271,7 +314,7 @@ func (w *agentCheckpointWriter) takeCut(ctx context.Context, req checkpointReque
 	for {
 		rev, err := save(ctx, prev)
 		if !errors.Is(err, errCheckpointBusy) {
-			if pending && req.rotation && err != nil {
+			if pending && req.prepare && err != nil {
 				w.notify()
 			}
 			return checkpointResult{revision: rev, err: err}
@@ -289,13 +332,14 @@ func (w *agentCheckpointWriter) takeCut(ctx context.Context, req checkpointReque
 // Flush takes a fresh cut after any save already in flight. A prior receipt
 // is not evidence of success for an unsafe or unsupported current roster.
 func (w *agentCheckpointWriter) flush(ctx context.Context) (string, error) {
-	return w.flushFor(ctx, false)
+	return w.request(ctx, checkpointRequest{})
 }
 
-func (w *agentCheckpointWriter) flushFor(ctx context.Context, rotation bool) (string, error) {
+func (w *agentCheckpointWriter) request(ctx context.Context, req checkpointRequest) (string, error) {
 	reply := make(chan checkpointResult, 1)
+	req.reply = reply
 	select {
-	case w.requests <- checkpointRequest{reply: reply, rotation: rotation}:
+	case w.requests <- req:
 	case <-ctx.Done():
 		return "", ctx.Err()
 	case <-w.closing:

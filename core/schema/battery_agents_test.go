@@ -115,15 +115,24 @@ func TestAutomaticAgentCheckpoint(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, first.String(), rev)
 	// The head advanced while b was parked. Rejoin must install exactly the
-	// approved revision, including its older CAS base. Explicit resume still
-	// restores the newer head.
+	// approved revision or refuse before installing anything. Explicit
+	// resume still restores the newer head.
 	rejoined, err := core.RejoinAgentCheckpoint(b, qb, tid, first.String())
-	require.NoError(t, err)
-	require.Equal(t, first.String(), rejoined)
+	require.ErrorContains(t, err, "head changed")
+	require.Empty(t, rejoined)
 	explicit, _, qe, _ := session("explicit", fork)
 	latest, err := core.RestoreAgentCheckpoint(explicit, qe, tid)
 	require.NoError(t, err)
 	require.Equal(t, rev, latest)
+	// Refusal did not partially install the stale roster. Rejoin can still
+	// install a matching receipt into the same destination registry.
+	rejoined, err = core.RejoinAgentCheckpoint(b, qb, tid, latest)
+	require.NoError(t, err)
+	require.Equal(t, latest, rejoined)
+	// If a different writer wins after the read, the synchronous rejoin
+	// flush must refuse before the CLI attaches any conversations.
+	rev, err = core.FlushAgentCheckpoint(a, qa)
+	require.NoError(t, err)
 	start(b, qb)
 	_, err = core.FlushAgentCheckpoint(b, qb)
 	require.ErrorContains(t, err, "head changed")

@@ -78,6 +78,7 @@ type agentParker struct {
 	// connMu serializes parking, rejoining, and work entering the engine.
 	connMu         sync.Mutex
 	parkedRevision string // protected by connMu; retained through failed rejoins
+	abortRevision  string // uncertain seal: must confirm abandon before admission
 
 	mu sync.Mutex
 	// active counts the work in progress that entered the engine.
@@ -207,6 +208,48 @@ func (p *agentParker) scheduleLocked(d time.Duration, rotation bool) {
 	p.timer = time.AfterFunc(d, func() { p.tryPark(generation, rotation) })
 }
 
+// Called with connMu and mu held; let new admissions announce themselves
+// under mu while the seal is in flight. Only a positive acknowledgement
+// with the same admission generation allows the caller to disconnect.
+func (p *agentParker) sealParkLocked(generation uint64, approved string) error {
+	p.mu.Unlock()
+	sealed, err := finishParkCheckpoint(withEngineHeld(p.ctx), p.handler.dag, approved, true)
+	p.mu.Lock()
+	if err == nil && !sealed {
+		return errors.New("prepared checkpoint no longer current")
+	}
+	if err == nil && p.generation == generation && p.ctx.Err() == nil {
+		return nil
+	}
+	if err == nil {
+		err = errors.New("park abandoned during checkpoint handoff")
+	}
+	// Even a lost response may have sealed the writer. Abandon by receipt;
+	// if that reply is lost too, the next admission must confirm it first.
+	p.abortRevision = approved
+	p.mu.Unlock()
+	abortErr := p.resolveParkAbort(p.ctx)
+	p.mu.Lock()
+	return errors.Join(err, abortErr)
+}
+
+// Called with connMu held. An ambiguous seal is not permission either to
+// disconnect or to accept work on a possibly suspended checkpoint writer.
+func (p *agentParker) resolveParkAbort(ctx context.Context) error {
+	if p.abortRevision == "" {
+		return nil
+	}
+	ok, err := finishParkCheckpoint(withEngineHeld(ctx), p.handler.dag, p.abortRevision, false)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("checkpoint writer did not confirm abandoned handoff")
+	}
+	p.abortRevision = ""
+	return nil
+}
+
 // Called only after WithPromptInput returned successfully, while that input
 // still owns an engine admission. The final leave schedules the cut; a
 // concurrent command, turn, or frontend read gets to finish first.
@@ -235,6 +278,9 @@ func (p *agentParker) enter(ctx context.Context) (func(), error) {
 	if parked != "" && stopped {
 		// The prompt is over: what entered late connects nothing.
 		return nil, errors.New("the session is closing")
+	}
+	if err := p.resolveParkAbort(ctx); err != nil {
+		return nil, err
 	}
 	if parked != "" {
 		if err := p.rejoin(ctx, parked); err != nil {
@@ -333,6 +379,13 @@ func (p *agentParker) tryPark(generation uint64, rotation bool) {
 		// rejected cut must keep the old runtime alive, not fall back to an
 		// earlier checkpoint or a reconstructed recipe.
 		p.mu.Unlock()
+		if err := p.resolveParkAbort(p.ctx); err != nil {
+			p.mu.Lock()
+			p.armLocked(agentParkRecheck)
+			p.mu.Unlock()
+			slog.Warn("keeping the session connected: unresolved checkpoint handoff", "error", err)
+			return
+		}
 		approved, err := flushParkCheckpoint(withEngineHeld(p.ctx), sess.Dagger(), rotation)
 		p.mu.Lock()
 		if err != nil {
@@ -344,6 +397,12 @@ func (p *agentParker) tryPark(generation uint64, rotation bool) {
 		if p.generation != generation || p.ctx.Err() != nil {
 			p.mu.Unlock()
 			return // new work is waiting; keep the session connected
+		}
+		if err := p.sealParkLocked(generation, approved); err != nil {
+			p.armLocked(agentParkRecheck)
+			p.mu.Unlock()
+			slog.Debug("keeping the session connected", "reason", err)
+			return
 		}
 		p.parkedRevision = approved
 	}
@@ -653,15 +712,21 @@ func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagge
 		if err := rejoinAgentCheckpoint(ctx, dag, traceID, approved); err != nil {
 			return err
 		}
-		if err := attachCheckpointAgents(ctx, dag, target, focus); err != nil {
-			return err
-		}
 		enabled, err := startAgentCheckpoints(ctx, dag)
 		if err != nil {
 			return err
 		}
 		if !enabled {
 			return errors.New("automatic checkpoints unavailable for rejoined session")
+		}
+		// A competing writer may have won after the restore's head check.
+		// Require a synchronous CAS from the restored base before accepting
+		// input, not the async start notification's eventual result.
+		if _, err := flushAgentCheckpoint(ctx, dag); err != nil {
+			return fmt.Errorf("claim parked checkpoint: %w", err)
+		}
+		if err := attachCheckpointAgents(ctx, dag, target, focus); err != nil {
+			return err
 		}
 	} else {
 		agents, edges := parkedAgents(fe, parked, traceID)

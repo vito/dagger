@@ -35,12 +35,15 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		}).DoNotCache("starts private local checkpointing").Reevaluate(),
 		// A distinct park operation ensures that a CLI requiring pinned rejoin
 		// won't disconnect from an older engine that only restores by trace.
-		dagql.Func("__agentParkFlush", func(ctx context.Context, q *core.Query, a struct{ Rotation bool }) (string, error) {
-			if a.Rotation {
-				return core.FlushRotationCheckpoint(ctx, q)
-			}
-			return core.FlushAgentCheckpoint(ctx, q)
-		}).DoNotCache("commits a local checkpoint for pinned rejoin").Reevaluate(),
+		dagql.Func("__agentParkPrepare", func(ctx context.Context, q *core.Query, a struct{ Rotation bool }) (string, error) {
+			return core.PrepareAgentPark(ctx, q, a.Rotation)
+		}).DoNotCache("prepares a local checkpoint for pinned rejoin").Reevaluate(),
+		dagql.Func("__agentParkFinish", func(ctx context.Context, q *core.Query, a struct {
+			Revision string
+			Seal     bool
+		}) (bool, error) {
+			return core.FinishAgentPark(ctx, q, a.Revision, a.Seal)
+		}).DoNotCache("seals or abandons a prepared checkpoint handoff").Reevaluate(),
 		dagql.Func("__agentCheckpointRejoin", func(ctx context.Context, q *core.Query, a struct{ Trace, Revision string }) (string, error) {
 			return core.RejoinAgentCheckpoint(ctx, q, a.Trace, a.Revision)
 		}).DoNotCache("restores a specific local checkpoint into an empty session").Reevaluate(),
