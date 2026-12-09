@@ -699,25 +699,28 @@ func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagge
 		return errors.New("no session to restore")
 	}
 
-	// The shell's own engine state. Pipeline state is kept: its calls are
-	// query chains, which the new session evaluates like the old one did.
-	// Definitions are loaded again, since loading a module also serves it
-	// to the session. The module is read from the host as it is now, so it
-	// may not load anymore (an agent's saved edits): the prompt goes on
-	// with the core API rather than being locked out.
+	// As on explicit -r, a checkpoint supplies the agent's modules. Don't
+	// serve the shell's current checkout into the replacement session: it
+	// might contain different code now, even within the same CLI process.
 	h.dag = dag
 	h.lastResult = nil
 	wd, oldwd := h.wd, h.oldwd
 	h.modDefs.Clear()
-	if err := h.loadInitialDefs(ctx, true); err != nil {
+	if checkpoints {
+		h.noModule = true
+		h.wd, h.oldwd = shellWorkdir{}, shellWorkdir{}
+		if err := h.loadInitialDefs(ctx, false); err != nil {
+			return err
+		}
+	} else if err := h.loadInitialDefs(ctx, true); err != nil {
 		slog.Warn("could not load the module again; continuing with the core API", "error", err)
 		h.modDefs.Clear()
 		if err := h.loadInitialDefs(ctx, false); err != nil {
 			return err
 		}
 	}
-	if h.initwd.Module == wd.Module {
-		// Same module: stay where the shell was.
+	if !checkpoints && h.initwd.Module == wd.Module {
+		// Same module in the legacy rejoin: stay where the shell was.
 		h.wd, h.oldwd = wd, oldwd
 	}
 
