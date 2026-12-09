@@ -1,0 +1,231 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/dagger/dagger/engine"
+	"github.com/dagger/dagger/engine/agentcheckpoint"
+	"github.com/dagger/dagger/engine/slog"
+	"github.com/opencontainers/go-digest"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// The engine operator must dedicate a private directory to the trusted local
+// client. A trace ID is a locator, not an access-control credential. Do not
+// enable this store on a shared engine or reuse the legacy fixture store.
+func agentCheckpointStore(ctx context.Context, q *Query) (*agentcheckpoint.Store, error) {
+	p := os.Getenv("_DAGGER_AGENT_CHECKPOINT_DIR")
+	if p == "" {
+		return nil, nil
+	}
+	if err := q.RequireMainClient(ctx); err != nil {
+		return nil, err
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if md.InertAttachables || !filepath.IsAbs(p) || filepath.Clean(p) == "/" {
+		return nil, errors.New("agent checkpoint: requires a live main client and a private absolute directory")
+	}
+	return OpenBatteryStore(p)
+}
+
+func agentCheckpointName(tid string) (string, error) {
+	id, err := trace.TraceIDFromHex(tid)
+	if err != nil || id.String() != tid {
+		return "", fmt.Errorf("invalid agent checkpoint trace ID %q", tid)
+	}
+	return "trace-" + tid, nil
+}
+
+// A same-trace restore (e.g. unpark) may advance precisely the receipt it
+// consumed. A different trace is a fork and must create its own head.
+// Never read the current on-disk head to guess the CAS expectation.
+type checkpointBase struct {
+	name     string
+	revision digest.Digest
+}
+
+func (b checkpointBase) expected(name string) digest.Digest {
+	if b.name == name {
+		return b.revision
+	}
+	return ""
+}
+
+func RestoreAgentCheckpoint(ctx context.Context, q *Query, tid string) (string, error) {
+	name, err := agentCheckpointName(tid)
+	if err != nil {
+		return "", err
+	}
+	store, err := agentCheckpointStore(ctx, q)
+	if err != nil || store == nil {
+		return "", err
+	}
+	return loadBattery(WithBatteryModel(ctx, "", ""), q, store, name, true)
+}
+
+func StartAgentCheckpoint(ctx context.Context, q *Query) (bool, error) {
+	store, err := agentCheckpointStore(ctx, q)
+	if err != nil || store == nil {
+		return false, err
+	}
+	name, err := agentCheckpointName(trace.SpanContextFromContext(ctx).TraceID().String())
+	if err != nil {
+		return false, err
+	}
+	ars, err := q.Agents(ctx)
+	if err != nil {
+		return false, err
+	}
+	base, lease, err := engine.DetachClientScope(ctx, engine.ClientLeaseAgent, name)
+	if err != nil {
+		return false, err
+	}
+	ars.mu.Lock()
+	if ars.closing || ars.checkpoint.Load() != nil {
+		already := !ars.closing && ars.checkpoint.Load().name == name
+		ars.mu.Unlock()
+		lease.Release()
+		if already {
+			return true, nil
+		}
+		return false, errors.New("agent checkpoint: registry closed or writer already active for another trace")
+	}
+	writer := newAgentCheckpointWriter(base, name, ars.restoredCheckpoint.expected(name), func(ctx context.Context, prev digest.Digest) (string, error) {
+		return saveBattery(WithBatteryModel(ctx, "", ""), q, store, name, prev)
+	}, lease.Release)
+	ars.checkpoint.Store(writer)
+	if len(ars.entries) != 0 {
+		ars.notifyCheckpoint()
+	}
+	ars.mu.Unlock()
+	return true, nil
+}
+
+func FlushAgentCheckpoint(ctx context.Context, q *Query) (string, error) {
+	if err := q.RequireMainClient(ctx); err != nil {
+		return "", err
+	}
+	ars, err := q.Agents(ctx)
+	if err != nil {
+		return "", err
+	}
+	if w := ars.checkpoint.Load(); w != nil {
+		return w.flush(ctx)
+	}
+	return "", nil
+}
+
+// notifyCheckpoint is only a hint; the worker takes an atomic registry cut
+// and checks every member, wait and mailbox before touching the store. A
+// single buffered wake guarantees that a change during a save gets another
+// attempt, without keeping a queue of old LLM tips or blocking any entry.
+func (ars *AgentRuntimes) notifyCheckpoint() {
+	if ars != nil {
+		if w := ars.checkpoint.Load(); w != nil {
+			select {
+			case w.wake <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+var errCheckpointBusy = errors.New("busy; retry at quiescence")
+
+type agentCheckpointWriter struct {
+	name     string
+	wake     chan struct{}
+	requests chan chan checkpointResult
+	cancel   context.CancelFunc
+	done     chan struct{}
+}
+
+type checkpointResult struct {
+	revision string
+	err      error
+}
+
+// Exactly one writer owns the session's initial CAS expectation and advances
+// it only on a verified receipt. Thus a failed capture, stale
+// concurrent session, or lost publication acknowledgment cannot rebase a
+// stale cut onto a newer durable head. Resume reads the store, not this hint.
+func newAgentCheckpointWriter(base context.Context, name string, prev digest.Digest, save func(context.Context, digest.Digest) (string, error), release func()) *agentCheckpointWriter {
+	ctx, cancel := context.WithCancel(base)
+	w := &agentCheckpointWriter{name: name, cancel: cancel, wake: make(chan struct{}, 1), requests: make(chan chan checkpointResult), done: make(chan struct{})}
+	go func() {
+		defer close(w.done)
+		defer release()
+		for ctx.Err() == nil {
+			var reply chan checkpointResult
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.wake:
+			case reply = <-w.requests:
+				// This fresh cut also covers notifications already queued. A
+				// notification arriving during the cut stays pending as usual.
+				select {
+				case <-w.wake:
+				default:
+				}
+			}
+			var result checkpointResult
+			for {
+				result.revision, result.err = save(ctx, prev)
+				if !errors.Is(result.err, errCheckpointBusy) {
+					break
+				}
+				// Merely observing a dormant agent can briefly hold its mutex;
+				// that reader won't send a transition when it unlocks.
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(20 * time.Millisecond):
+				}
+			}
+			if result.err == nil {
+				prev = digest.Digest(result.revision)
+			} else {
+				slog.Debug("automatic agent checkpoint not committed", "name", name, "error", result.err)
+			}
+			if reply != nil {
+				reply <- result
+			}
+		}
+	}()
+	return w
+}
+
+// Flush takes a fresh cut after any save already in flight. A prior receipt
+// is not evidence of success for an unsafe or unsupported current roster.
+func (w *agentCheckpointWriter) flush(ctx context.Context) (string, error) {
+	reply := make(chan checkpointResult, 1)
+	select {
+	case w.requests <- reply:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-w.done:
+		return "", errors.New("agent checkpoint writer closed")
+	}
+	select {
+	case r := <-reply:
+		return r.revision, r.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-w.done:
+		return "", errors.New("agent checkpoint writer closed")
+	}
+}
+
+func (w *agentCheckpointWriter) stop() {
+	w.cancel()
+	<-w.done
+}

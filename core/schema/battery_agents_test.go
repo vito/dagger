@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,12 +14,97 @@ import (
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/dagql/call"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Runtime/codec boundary test, not a fixture for staff or workspace persistence.
 // The codec callback uses a fresh owner-marked conversation in another cache.
 func TestBatteryAgentsFreshRegistry(t *testing.T) {
 	testBatteryRegistry(t, core.CaptureBatteryAgents, core.RestoreBatteryAgents)
+}
+
+// Exercise the operator path without a provider or trace archive. Two resumed
+// sessions may both read the same receipt, but only one can advance it.
+func TestAutomaticAgentCheckpoint(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	t.Setenv("_DAGGER_AGENT_CHECKPOINT_DIR", dir)
+	const tid = "1234567890abcdef1234567890abcdef"
+	const fork = "abcdefabcdef1234567890abcdef1234"
+	store, err := core.OpenBatteryStore(dir)
+	require.NoError(t, err)
+	session := func(name, traceID string) (context.Context, *dagql.Server, *core.Query, *core.AgentRuntimes) {
+		cache, err := dagql.NewCache(t.Context(), "", nil, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
+		ctx, srv, ars := agentIdentitySession(t, cache, name)
+		id, err := trace.TraceIDFromHex(traceID)
+		require.NoError(t, err)
+		ctx = trace.ContextWithSpanContext(ctx, trace.NewSpanContext(trace.SpanContextConfig{TraceID: id, SpanID: trace.SpanID{1}}))
+		q, err := core.CurrentQuery(ctx)
+		require.NoError(t, err)
+		return ctx, srv, q, ars
+	}
+	start := func(ctx context.Context, q *core.Query) {
+		on, err := core.StartAgentCheckpoint(ctx, q)
+		require.NoError(t, err)
+		require.True(t, on)
+	}
+	ctx, srv, q, src := session("fresh", tid)
+	start(ctx, q)
+	var seed dagql.ObjectResult[*core.LLM]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &seed, dagql.Selector{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.Opt(dagql.String("recording/W10="))}}}))
+	agent, err := spawnIdentityAgent(ctx, srv, seed)
+	require.NoError(t, err)
+	// A safe boundary publishes automatically, with no flush or save call.
+	require.Eventually(t, func() bool {
+		_, _, err := store.Load(core.WithBatteryModel(ctx, "", ""), "trace-"+tid)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	settled, err := core.FlushAgentCheckpoint(ctx, q)
+	require.NoError(t, err)
+	runtime, err := src.Require(ctx, agent)
+	require.NoError(t, err)
+	_, err = runtime.BeginConversationEdit(ctx, "unfinished")
+	require.NoError(t, err)
+	_, err = core.FlushAgentCheckpoint(ctx, q)
+	require.ErrorContains(t, err, "committed turn boundary")
+	require.NoError(t, src.KillAll(ctx, errors.New("disconnect")))
+	first, _, err := store.Load(core.WithBatteryModel(ctx, "", ""), "trace-"+tid)
+	require.NoError(t, err)
+	require.Equal(t, settled, first.String(), "a failed cut must leave the last valid head intact")
+	a, _, qa, _ := session("unpark", tid)
+	b, _, qb, _ := session("stale", tid)
+	c, _, qc, _ := session("fork", fork)
+	for _, s := range []struct {
+		ctx context.Context
+		q   *core.Query
+	}{{a, qa}, {b, qb}, {c, qc}} {
+		rev, err := core.RestoreAgentCheckpoint(s.ctx, s.q, tid)
+		require.NoError(t, err)
+		require.Equal(t, first.String(), rev)
+	}
+	start(a, qa)
+	rev, err := core.FlushAgentCheckpoint(a, qa)
+	require.NoError(t, err)
+	require.NotEqual(t, first.String(), rev)
+	start(b, qb)
+	_, err = core.FlushAgentCheckpoint(b, qb)
+	require.ErrorContains(t, err, "head changed")
+	start(c, qc)
+	_, err = core.FlushAgentCheckpoint(c, qc)
+	require.NoError(t, err)
+	last, _, err := store.Load(core.WithBatteryModel(a, "", ""), "trace-"+tid)
+	require.NoError(t, err)
+	require.Equal(t, rev, last.String())
+	// Only the absence of a head allows fallback; a torn/corrupt head never does.
+	d, _, qd, _ := session("damaged", fork)
+	const missing = "11111111111111111111111111111111"
+	rev, err = core.RestoreAgentCheckpoint(d, qd, missing)
+	require.NoError(t, err)
+	require.Empty(t, rev)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "heads", "trace-"+missing), []byte("bad"), 0600))
+	_, err = core.RestoreAgentCheckpoint(d, qd, missing)
+	require.ErrorContains(t, err, "corrupt checkpoint")
 }
 
 // Infer core's private roster and edge types. The fixture assigns each tip a

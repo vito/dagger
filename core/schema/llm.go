@@ -22,6 +22,18 @@ type llmSchema struct {
 var _ SchemaResolvers = &llmSchema{}
 
 func (s llmSchema) Install(srv *dagql.Server) {
+	installAgentCheckpointDiscovery(srv)
+	dagql.Fields[*core.Query]{
+		dagql.Func("__agentCheckpointStart", func(ctx context.Context, q *core.Query, _ struct{}) (bool, error) {
+			return core.StartAgentCheckpoint(ctx, q)
+		}).DoNotCache("starts private local checkpointing").Reevaluate(),
+		dagql.Func("__agentCheckpointFlush", func(ctx context.Context, q *core.Query, _ struct{}) (string, error) {
+			return core.FlushAgentCheckpoint(ctx, q)
+		}).DoNotCache("commits a verified local checkpoint").Reevaluate(),
+		dagql.Func("__agentCheckpointRestore", func(ctx context.Context, q *core.Query, a struct{ Trace string }) (string, error) {
+			return core.RestoreAgentCheckpoint(ctx, q, a.Trace)
+		}).DoNotCache("restores into an empty private session").Reevaluate(),
+	}.Install(srv)
 	if filepath.IsAbs(os.Getenv("_DAGGER_BATTERY_DIR")) {
 		dagql.Fields[*core.Query]{
 			dagql.Func("__batterySave", func(ctx context.Context, q *core.Query, a struct{ Name string }) (string, error) {

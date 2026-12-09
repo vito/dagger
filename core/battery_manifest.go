@@ -66,6 +66,20 @@ func SaveBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
+	return saveBattery(ctx, q, store, name, prev)
+}
+
+// prev is the caller's compare-and-swap expectation. In particular, an
+// automatic writer never adopts a revision written by another session.
+func saveBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, name string, prev digest.Digest) (string, error) {
+	ars, err := q.Agents(ctx)
+	if err != nil {
+		return "", err
+	}
+	cut, tips, err := ars.batteryCut()
+	if err != nil {
+		return "", err
+	}
 	srv, err := CurrentDagqlServer(ctx)
 	if err != nil {
 		return "", err
@@ -80,12 +94,8 @@ func SaveBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	ars, err := q.Agents(ctx)
-	if err != nil {
-		return "", err
-	}
 	w := &BatteryWriter{previous: ars.previousProjections(name, prev), next: batteryProjections{}, graphCache: graph, srv: srv, frozen: s, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
-	p, err := ars.captureBatteryAgents(func(l dagql.ObjectResult[*LLM]) (snapshotEdge, error) {
+	p, err := freezeBatteryCut(cut, tips, func(l dagql.ObjectResult[*LLM]) (snapshotEdge, error) {
 		w.agentHandle = l.Self().OwnerAgentHandle
 		return w.edge(ctx, l)
 	})
@@ -127,8 +137,17 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return loadBattery(ctx, q, store, name, false)
+}
+
+func loadBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, name string, automatic bool) (string, error) {
 	rev, data, blobs, err := store.LoadScoped(ctx, name)
 	if err != nil {
+		if automatic && errors.Is(err, os.ErrNotExist) {
+			// Only LoadScoped's missing head is a miss. A missing backing
+			// input during reconstruction must not trigger a legacy fallback.
+			return "", nil
+		}
 		return "", err
 	}
 	var img batteryImage
@@ -169,7 +188,11 @@ func LoadBattery(ctx context.Context, q *Query, name string) (string, error) {
 		return "", fmt.Errorf("checkpoint graph must root at a roster")
 	}
 	r := &BatteryReader{srv: srv, store: blobs, seen: map[uint64]dagql.AnyObjectResult{}}
-	err = RestoreBatteryAgents(ctx, root.State, func(ctx context.Context, e snapshotEdge) (dagql.ObjectResult[*LLM], error) {
+	var base checkpointBase
+	if automatic {
+		base = checkpointBase{name, rev}
+	}
+	err = restoreBatteryAgents(ctx, root.State, base, func(ctx context.Context, e snapshotEdge) (dagql.ObjectResult[*LLM], error) {
 		return thawEdge[*LLM](ctx, r, e)
 	})
 	return rev.String(), err

@@ -244,11 +244,15 @@ func (ars *AgentRuntimes) closeControl(ctx context.Context, cause error) (map[st
 	defer ars.closeMu.Unlock()
 	ars.mu.Lock()
 	ars.closing = true
+	writer := ars.checkpoint.Swap(nil)
 	entries := make([]*AgentRuntime, 0, len(ars.entries))
 	for _, rt := range ars.entries {
 		entries = append(entries, rt)
 	}
 	ars.mu.Unlock()
+	if writer != nil {
+		writer.stop()
+	}
 	var stopErrs error
 	// Freeze every endpoint before stopping any: teardown notifications must
 	// not enqueue new work and change another agent's pre-teardown state.

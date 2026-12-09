@@ -80,6 +80,10 @@ func (ars *AgentRuntimes) captureBatteryAgents(put func(dagql.ObjectResult[*LLM]
 	if err != nil {
 		return nil, err
 	}
+	return freezeBatteryCut(graph, tips, put)
+}
+
+func freezeBatteryCut(graph batteryRoster, tips []dagql.ObjectResult[*LLM], put func(dagql.ObjectResult[*LLM]) (snapshotEdge, error)) (*batteryRoster, error) {
 	if err := graph.validateFacts(); err != nil {
 		return nil, err
 	}
@@ -107,7 +111,7 @@ func (ars *AgentRuntimes) batteryCut() (batteryRoster, []dagql.ObjectResult[*LLM
 	for _, k := range keys {
 		rt := ars.entries[k]
 		if !rt.mu.TryLock() {
-			return graph, nil, fmt.Errorf("agent %q busy; retry at quiescence", k)
+			return graph, nil, fmt.Errorf("agent %q: %w", k, errCheckpointBusy)
 		}
 		defer rt.mu.Unlock()
 	}
@@ -338,6 +342,10 @@ func BatteryAgentID(ctx context.Context, handle string) (*call.ID, error) {
 // get is a synchronous private decoder; it must not publish partial values or
 // leave work using staged bindings running on return, including on error.
 func RestoreBatteryAgents(ctx context.Context, r *batteryRoster, get func(context.Context, snapshotEdge) (dagql.ObjectResult[*LLM], error)) error {
+	return restoreBatteryAgents(ctx, r, checkpointBase{}, get)
+}
+
+func restoreBatteryAgents(ctx context.Context, r *batteryRoster, base checkpointBase, get func(context.Context, snapshotEdge) (dagql.ObjectResult[*LLM], error)) error {
 	if r == nil {
 		return errors.New("missing battery roster")
 	}
@@ -454,8 +462,8 @@ func RestoreBatteryAgents(ctx context.Context, r *batteryRoster, get func(contex
 	}
 	ars.mu.Lock()
 	defer ars.mu.Unlock()
-	if ars.closing || len(ars.entries) != 0 {
-		return errors.New("agent registry changed during battery restore")
+	if ars.closing || len(ars.entries) != 0 || (base.name != "" && ars.checkpoint.Load() != nil) {
+		return errors.New("agent registry changed or checkpoint writer started during battery restore")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -476,7 +484,7 @@ func RestoreBatteryAgents(ctx context.Context, r *batteryRoster, get func(contex
 			rt.subs[h].last = s.Last
 		}
 	}
-	ars.entries, ars.incarnation = entries, ns.Incarnation
+	ars.entries, ars.incarnation, ars.restoredCheckpoint = entries, ns.Incarnation, base
 	published = true
 	return nil
 }

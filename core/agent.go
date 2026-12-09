@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dagger/dagger/engine/agentcontrol"
@@ -376,6 +377,11 @@ type AgentRuntimes struct {
 	incarnation string
 	// Writer-only projection hints for the previous successful battery save.
 	batteryMemo batterySaveMemo // guarded by mu
+	// Installed only by the main client of a private checkpoint session.
+	// Notify under entry locks without taking the registry lock.
+	checkpoint atomic.Pointer[agentCheckpointWriter]
+	// Exact local receipt installed with the roster, guarded by mu.
+	restoredCheckpoint checkpointBase
 	// controlTorn records, under closeMu, why teardown closed the publishers
 	// without a fixed cut. No later expectation witness can be trusted.
 	controlTorn error
@@ -488,6 +494,7 @@ func (ars *AgentRuntimes) beginAgentWait(ctx context.Context, target *AgentRunti
 		} else {
 			ars.waits[waiterID][target.key] = edges
 		}
+		ars.notifyCheckpoint()
 	}, nil
 }
 
@@ -734,6 +741,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	}
 	rt.control = newAgentControlPublisher(ctx)
 	ars.entries[key] = rt
+	ars.notifyCheckpoint()
 	// Creation and initial publication are complete before exposing the entry.
 	rt.mu.Lock()
 	rt.publishControlLocked()
@@ -1049,6 +1057,7 @@ func (rt *AgentRuntime) installSubscriptionLocked(subscriber string, set map[Age
 	if immediate && set[cur] {
 		rt.queueEventLocked(subscriber, cur)
 	}
+	rt.ars.notifyCheckpoint()
 }
 
 // queueEventsLocked fans one projection transition out to every subscriber
@@ -1142,6 +1151,7 @@ func (rt *AgentRuntime) dispatchEvents() {
 		rt.mu.Lock()
 		if len(rt.eventQueue) == 0 {
 			rt.eventDispatchRunning = false
+			rt.ars.notifyCheckpoint()
 			rt.mu.Unlock()
 			return
 		}
@@ -1408,6 +1418,9 @@ func (rt *AgentRuntime) transitionLocked(mut func()) {
 	if state != rt.lastEventState {
 		rt.lastEventState = state
 		rt.queueEventsLocked(state)
+	}
+	if state == AgentStateIdle || state == AgentStatePaused {
+		rt.ars.notifyCheckpoint()
 	}
 }
 
