@@ -70,6 +70,10 @@ func TestBatteryLiveConversation(t *testing.T) {
 	require.NoError(t, err)
 	_, err = w.conversation(WithBatteryModel(src, "", ""), defaultModel)
 	require.ErrorContains(t, err, "pin source model and provider")
+	ambiguous, err := batteryAttach(src, srv, llm.WithModel("recording/W10=", ""))
+	require.NoError(t, err)
+	_, err = w.conversation(WithBatteryModel(src, "", ""), ambiguous)
+	require.ErrorContains(t, err, "ambiguous recording-shaped model")
 
 	dst, env, _, srv := newSession("destination-session")
 	dmd, err := engine.ClientMetadataFromContext(dst)

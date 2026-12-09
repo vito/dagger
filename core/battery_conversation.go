@@ -92,23 +92,12 @@ func (w *BatteryWriter) conversation(ctx context.Context, res dagql.ObjectResult
 			return nil, fmt.Errorf("battery: pin source model and provider before capturing a default route")
 		}
 		if l.provider == "" && new(LLMRouter).isRecording(l.model) {
-			// Only the source's memo can distinguish a recording from a
-			// local provider serving a recording-shaped model name. Read
-			// its kind, never its endpoint configuration or credentials.
-			l.endpointMtx.Lock()
-			route := l.endpoint
-			l.endpointMtx.Unlock()
-			if route == nil || route.Model != l.model {
-				return nil, fmt.Errorf("battery: pin source provider before capturing an ambiguous route")
-			}
-			if _, recording := route.Client.(*RecordedResponseProvider); recording {
-				d.Model, d.Effort = l.model, l.reasoningEffort
-			} else {
-				d.Live = true
-			}
-		} else {
-			d.Live = true
+			// This name may have been served by a local provider. Neither
+			// the current config nor an endpoint memo from before a retry
+			// can attest which backend returned the response.
+			return nil, fmt.Errorf("battery: ambiguous recording-shaped model; pin the live provider or use a recording-only engine")
 		}
+		d.Live = true
 	} else {
 		if _, err := batteryRecordingEndpoint(l.model, l.provider, l.reasoningEffort); err != nil {
 			return nil, err
