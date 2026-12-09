@@ -71,17 +71,7 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 	require.NoError(t, err)
 	baseUpload := uploaded() - initial
 
-	// Build with only the local stdlib. This yields a real executable and a
-	// real, gzipped pprof protobuf (not a large synthetic file named .gz).
-	run := func(prog string, args ...string) {
-		cmd := exec.CommandContext(ctx, prog, args...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", out)
-	}
-	run("go", "test", "-c", "-o", "probe.test", ".")
-	run(filepath.Join(dir, "probe.test"), "-test.run=^TestProfile$", "-test.memprofile=heap.pprof.gz")
+	buildWorkspaceOCIProbe(ctx, t, dir)
 	require.NoError(t, os.Remove(filepath.Join(dir, "obsolete")))
 	status := git("status", "--ignored", "--porcelain", "--", "selected")
 	require.Contains(t, status, "!! selected/probe.test")
@@ -216,6 +206,21 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 	require.NoError(t, err)
 	require.Equal(t, "fresh engine\n", continued)
 	t.Logf("continued=%s delta=%s blob upload=%d", thirdRef, third.Layers[2].Digest, thirdUpload)
+}
+
+// Build with only the local stdlib. This yields a real executable and a
+// real, gzipped pprof protobuf (not a synthetic file named .gz).
+func buildWorkspaceOCIProbe(ctx context.Context, t *testctx.T, dir string) {
+	t.Helper()
+	run := func(prog string, args ...string) {
+		cmd := exec.CommandContext(ctx, prog, args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+	}
+	run("go", "test", "-c", "-o", "probe.test", ".")
+	run(filepath.Join(dir, "probe.test"), "-test.run=^TestProfile$", "-test.memprofile=heap.pprof.gz")
 }
 
 const workspaceOCIProbe = `package probe
