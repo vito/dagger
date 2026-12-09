@@ -216,10 +216,12 @@ func (w *BatteryWriter) gitWorkspaceImage(ctx context.Context, pinned, before da
 			}
 			*views = append(*views, v)
 			key := projectionKey(before, "workspace-image:"+w.agentHandle)
+			key.variant = projectionKey(after, "").result
 			pinnedID := projectionKey(pinned, "").result
-			memoize := w.agentHandle != "" && key.result != 0 && pinnedID != 0 && top.snap != nil
-			if prev := w.previous[key].workspace; memoize && prev != nil && prev.pinned == pinnedID && prev.selected == top.path && prev.layers[0].Digest == b.Digest {
-				inherited, err := w.extendWorkspaceImage(ctx, prev, top, root, upper)
+			memoize := w.agentHandle != "" && key.result != 0 && key.variant != 0 && pinnedID != 0 && top.snap != nil
+			if memoize {
+				candidates := w.previous.workspaceCandidates(key, pinnedID, top.path, b)
+				inherited, err := w.extendWorkspaceImage(ctx, candidates, top, root, upper)
 				if err != nil {
 					return err
 				}
@@ -251,9 +253,12 @@ func (w *BatteryWriter) gitWorkspaceImage(ctx context.Context, pinned, before da
 // Only mount the previous selection if the current immutable snapshot proves
 // it owns that ancestor. Do not use producer recipes or walk snapshot diffs:
 // their roots can contain unrelated siblings and hidden file versions.
-func (w *BatteryWriter) extendWorkspaceImage(ctx context.Context, prev *workspaceImageProjection, top workspaceImageTree, base, upper string) (layers []oci.Descriptor, rerr error) {
+func (w *BatteryWriter) extendWorkspaceImage(ctx context.Context, candidates map[string]*workspaceImageProjection, top workspaceImageTree, base, upper string) (layers []oci.Descriptor, rerr error) {
+	if len(candidates) == 0 {
+		return nil, nil
+	}
 	id := top.snap.SnapshotID()
-	if id == prev.snapshot {
+	if prev := candidates[id]; prev != nil {
 		return prev.layers, nil // includes no-op saves at the depth limit
 	}
 	q, err := CurrentQuery(ctx)
@@ -266,11 +271,12 @@ func (w *BatteryWriter) extendWorkspaceImage(ctx context.Context, prev *workspac
 		if err != nil || id == "" {
 			return nil, ctx.Err()
 		}
-		if id == prev.snapshot {
+		if candidates[id] != nil {
 			break
 		}
 	}
-	if id != prev.snapshot {
+	prev := candidates[id]
+	if prev == nil {
 		return nil, nil
 	}
 	ancestor, err := manager.GetBySnapshotID(ctx, id)
@@ -356,8 +362,11 @@ func independentWorkspaceEdit(ctx context.Context, base, lower, upper string, ca
 			}
 			if linked || (!old.IsDir() && oldStat.Nlink > 1) {
 				a, b := inode{uint64(oldStat.Dev), oldStat.Ino}, inode{uint64(st.Dev), st.Ino}
-				if dest, ok := forward[a]; ok && dest != b {
-					return compact // split
+				if dest, ok := forward[a]; ok {
+					if dest != b {
+						return compact // split
+					}
+					return nil // both inodes' contents already compared through another alias
 				}
 				if src, ok := reverse[b]; ok && src != a {
 					return compact // join

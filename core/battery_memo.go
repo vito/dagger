@@ -12,8 +12,9 @@ import (
 const maxBatteryProjections = 64
 
 type batteryProjectionKey struct {
-	result uint64
-	kind   string
+	result  uint64
+	kind    string
+	variant uint64 // selected after result, for multiple images of one base
 }
 
 type batteryProjection struct {
@@ -46,13 +47,32 @@ func projectionKey(obj dagql.AnyObjectResult, kind string) batteryProjectionKey 
 	if err != nil || id == nil {
 		return batteryProjectionKey{}
 	}
-	return batteryProjectionKey{id.EngineResultID(), kind}
+	return batteryProjectionKey{result: id.EngineResultID(), kind: kind}
 }
 
 func (m batteryProjections) record(k batteryProjectionKey, p batteryProjection) {
 	if k.result != 0 && m != nil && len(m) < maxBatteryProjections {
 		m[k] = p
 	}
+}
+
+// Multiple workspaces in a cut may share an agent and base. Offer all their
+// matching selections, not just the last one frozen. The caller looks up a
+// candidate by exact snapshot ID while walking the current snapshot's parents.
+func (m batteryProjections) workspaceCandidates(key batteryProjectionKey, pinned uint64, selected string, base oci.Descriptor) map[string]*workspaceImageProjection {
+	out := map[string]*workspaceImageProjection{}
+	for k, p := range m {
+		v := p.workspace
+		if k.result != key.result || k.kind != key.kind || v == nil || v.pinned != pinned || v.selected != selected || v.layers[0].Digest != base.Digest {
+			continue
+		}
+		// Distinct Directory results can represent one snapshot. Any is
+		// authoritative; prefer the shortest chain that preserves it.
+		if old := out[v.snapshot]; old == nil || len(v.layers) < len(old.layers) {
+			out[v.snapshot] = v
+		}
+	}
+	return out
 }
 
 // The caller has verified the previous revision via Store.Load. Lost/stale

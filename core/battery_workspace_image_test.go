@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -270,6 +271,21 @@ func TestBatteryWorkspaceImageAppend(t *testing.T) {
 				require.NoError(t, err)
 				require.NotContains(t, string(bytes), body)
 			}
+		}
+	})
+	t.Run("multiple tips sharing a base", func(t *testing.T) {
+		sibling, _ := s.Build(t, base, "view/sibling", "different artifact")
+		other := save(saved{}, sibling, "/view", "a", before)
+		cut := saved{memo: maps.Clone(other.memo)}
+		maps.Copy(cut.memo, dirty.memo)
+		for _, c := range []struct {
+			parent bkcache.ImmutableRef
+			prefix saved
+		}{{sibling, other}, {first, dirty}} {
+			child, _ := s.Build(t, c.parent, "view/edit", "x")
+			out := save(cut, child, "/view", "a", before)
+			require.Len(t, out.layers, 3)
+			require.Equal(t, c.prefix.layers, out.layers[:2])
 		}
 	})
 	t.Run("other agent or checkout", func(t *testing.T) {

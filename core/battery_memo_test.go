@@ -40,7 +40,7 @@ func TestBatteryProjectionMemoScope(t *testing.T) {
 	require.Equal(t, desc, got)
 	require.Len(t, w.next, 1)
 	for i := range maxBatteryProjections * 2 {
-		w.next.record(batteryProjectionKey{uint64(i + 1), "bounded"}, batteryProjection{layer: desc.Digest})
+		w.next.record(batteryProjectionKey{result: uint64(i + 1), kind: "bounded"}, batteryProjection{layer: desc.Digest})
 	}
 	require.Len(t, w.next, maxBatteryProjections)
 	ars.rememberProjections("new", rev, w)
