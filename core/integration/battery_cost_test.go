@@ -186,6 +186,12 @@ exec /usr/local/bin/dagger-entrypoint.sh "$@"`
 			t.Logf("BENCH warm_engine connect=%s load=%s loaded_to_stateful_reply=%s connect_to_stateful_reply=%s", connected.Sub(start), ready.Sub(connected), done.Sub(ready), done.Sub(start))
 			_ = warm.Close()
 		}
+		// On this arm's disposable engine only, distinguish scratch on disk
+		// from bytes still held by the live writer. Keep the original session
+		// open. The matched samples follow (and exclude) warm-load timing.
+		sample("before-live-prune", false)
+		require.NoError(t, src.Engine().LocalCache().Prune(ctx))
+		sample("after-live-prune", false)
 		_, err = svc.Stop(ctx, core.ServiceStopOpts{Kill: true})
 		require.NoError(t, err)
 		_, _ = tunnel.Stop(ctx)
@@ -415,6 +421,9 @@ func costTransfer(t *testing.T, ctx context.Context) {
 		if i == 0 || i == 100 || i == 200 {
 			t.Logf("TRANSFER through_revision=%d missing_bytes_copied=%d already_present_bytes=%d all_required_body_bytes=%d distinct_cumulative=%d", i+1, fresh, hit, fresh+hit, len(seen))
 			t.Logf("LAYERS through_revision=%d threshold=32MiB distinct_new=%d new_bytes=%d already_present=%d", i+1, largeNew, largeNewBytes, largeHit)
+			if i > 0 {
+				require.Zero(t, largeNew, "unchanged saves and marker replacements must not store another base-sized blob")
+			}
 			fresh, hit, largeNew, largeNewBytes, largeHit = 0, 0, 0, 0, 0
 		}
 	}
