@@ -97,6 +97,22 @@ func (o *batteryOpeningCheckout) resolve(ctx context.Context, srv *dagql.Server,
 	if err := want.validate(); err != nil {
 		return v, err
 	}
+	if _, err := o.snapshot(ctx, srv); err != nil {
+		return v, err
+	}
+	if o.match != want {
+		return v, errors.New("opening checkout commit, content or configuration does not match checkpoint")
+	}
+	return o.value, nil
+}
+
+// Shared by workspace and tool binding checks: one noninteractive read of
+// independently selected inputs for the cut. Refresh user configuration so
+// an old session's cached overrides cannot approve a mismatched reconnect.
+func (o *batteryOpeningCheckout) snapshot(ctx context.Context, srv *dagql.Server) (v dagql.ObjectResult[*Workspace], err error) {
+	if o == nil {
+		return v, errors.New("checkpoint requires a local opening checkout")
+	}
 	if o.value.Self() == nil {
 		var live dagql.ObjectResult[*Workspace]
 		if err := srv.Select(ctx, srv.Root(), &live, dagql.Selector{Field: "currentWorkspace"}); err != nil {
@@ -105,7 +121,7 @@ func (o *batteryOpeningCheckout) resolve(ctx context.Context, srv *dagql.Server,
 		// The live workspace's user-config key names origin, not necessarily
 		// the remote its branch tracks. Compare the actual captured remote.
 		probeCtx := context.WithValue(ctx, cleanOpeningCaptureKey{}, true)
-		if err := srv.Select(probeCtx, live, &v, dagql.Selector{Field: "snapshot"}); err != nil {
+		if err := srv.Select(probeCtx, live, &v, dagql.Selector{Field: "snapshot"}, dagql.Selector{Field: "withUserConfig"}); err != nil {
 			return v, fmt.Errorf("snapshot opening checkout: %w", err)
 		}
 		match, err := checkoutMatch(ctx, v.Self())
@@ -113,9 +129,6 @@ func (o *batteryOpeningCheckout) resolve(ctx context.Context, srv *dagql.Server,
 			return v, err
 		}
 		o.value, o.match = v, match
-	}
-	if o.match != want {
-		return v, errors.New("opening checkout commit, content or configuration does not match checkpoint")
 	}
 	return o.value, nil
 }

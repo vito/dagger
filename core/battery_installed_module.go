@@ -54,7 +54,7 @@ func describeInstalledModule(ctx context.Context, mod dagql.ObjectResult[*Module
 		return nil, errors.New("missing installed module definition")
 	}
 	src := m.GetSource()
-	if src == nil || src.SDK == nil || src.SDK.Source != "dang" || src.SDK.Debug || src.Kind != ModuleSourceKindGit || src.Git == nil || src.Git.Commit == "" || !m.ContextSource.Valid || m.ContextSource.Value.Self() != src {
+	if src == nil || src.SDK == nil || src.SDK.Source != "dang" || src.SDK.Debug || src.Entrypoint != nil || src.Kind != ModuleSourceKindGit || src.Git == nil || src.Git.Commit == "" || !m.ContextSource.Valid || m.ContextSource.Value.Self() != src {
 		return nil, fmt.Errorf("unsupported source or context for installed module %q", m.Name())
 	}
 	implementation, err := src.SourceImplementationDigest(ctx)
@@ -95,7 +95,7 @@ func (s *checkpointModuleSet) describe(ctx context.Context, m dagql.ObjectResult
 	return d, nil
 }
 
-func (s *checkpointModuleSet) resolve(ctx context.Context, srv *dagql.Server, d *batteryDangModule) (zero dagql.ObjectResult[*Module], _ error) {
+func (s *checkpointModuleSet) resolve(ctx context.Context, srv *dagql.Server, opening *batteryOpeningCheckout, d *batteryDangModule) (zero dagql.ObjectResult[*Module], _ error) {
 	if err := d.validate(ctx); err != nil {
 		return zero, err
 	}
@@ -103,8 +103,8 @@ func (s *checkpointModuleSet) resolve(ctx context.Context, srv *dagql.Server, d 
 		// Exactly the workspace selection used by normal `dagger agent`.
 		// Inputs come from the destination client, never the receipt. Discover
 		// definitions, not artifact values, constructors, or @agent methods.
-		var ws dagql.ObjectResult[*Workspace]
-		if err := srv.Select(ctx, srv.Root(), &ws, dagql.Selector{Field: "currentWorkspace"}, dagql.Selector{Field: "snapshot"}); err != nil {
+		ws, err := opening.snapshot(ctx, srv)
+		if err != nil {
 			return zero, fmt.Errorf("snapshot destination workspace for checkpoint tools: %w", err)
 		}
 		installed, err := LoadWorkspaceModules(dagql.ContextWithServer(ctx, srv), ws)
@@ -164,6 +164,9 @@ func checkpointPlainValue(v any) (any, error) {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, item := range x {
+			if _, err := checkpointPlainValue(k); err != nil {
+				return nil, fmt.Errorf("invalid module state map key: %w", err)
+			}
 			if k == collectionBaseField {
 				return nil, errors.New("unsupported collection base in module state")
 			}

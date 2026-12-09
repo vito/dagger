@@ -21,7 +21,7 @@ func TestInstalledCheckpointBoundToLocalWorkspace(t *testing.T) {
 	require.Error(t, d.validate(ctx))
 	d.Name = "dang-dev"
 	s := &checkpointModuleSet{modules: &InstalledWorkspaceModules{}}
-	_, err := s.resolve(ctx, nil, d)
+	_, err := s.resolve(ctx, nil, nil, d)
 	require.ErrorContains(t, err, "not installed")
 	p := &batteryExpertise{Module: d, Identity: "role", URI: "dag://dang-dev/agent"}
 	field, err := p.checkedField()
@@ -52,7 +52,7 @@ func TestInstalledCheckpointPrivateState(t *testing.T) {
 	require.Equal(t, input, got)
 	id, err := call.NewEngineResultID(42, call.NewType((&Agent{}).Type())).Encode()
 	require.NoError(t, err)
-	for _, bad := range []any{map[string]any{"nested": []any{id}}, &Secret{}, map[string]any{collectionBaseField: nil}} {
+	for _, bad := range []any{map[string]any{"nested": []any{id}}, &Secret{}, map[string]any{collectionBaseField: nil}, map[string]any{id: true}} {
 		_, err := checkpointPlainValue(bad)
 		require.Error(t, err)
 	}

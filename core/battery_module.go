@@ -101,13 +101,22 @@ func batteryCheckDangFile(b []byte, want string) error {
 
 func (w *BatteryWriter) describeModule(ctx context.Context, mod dagql.ObjectResult[*Module]) (*batteryDangModule, error) {
 	if acceptsInstalledModules(ctx) {
+		// A restored portable pin has the inert, unversioned source from
+		// batteryInertDangSource, not the destination's normal installation.
+		// Keep that representation on subsequent saves, rechecking the pin.
+		if m := mod.Self(); m != nil && m.GetSource() != nil {
+			src := m.GetSource()
+			if p, ok := batteryDangPins[m.Name()]; ok && src.DangVersion == "" && src.Git != nil && src.Git.Commit == p.commit {
+				return w.pinnedDangModule(ctx, mod)
+			}
+		}
 		d, err := w.installed.describe(ctx, mod)
 		if err != nil {
 			return nil, err
 		}
 		// An agent can install its own modules. Don't authorize a park if
 		// the reconnecting client's selection cannot reconstruct this one.
-		if _, err := w.installed.resolve(ctx, w.srv, d); err != nil {
+		if _, err := w.installed.resolve(ctx, w.srv, w.opening, d); err != nil {
 			return nil, err
 		}
 		return d, nil
@@ -188,7 +197,7 @@ func (data *batteryDangModule) checkedPin() (batteryDangPin, error) {
 
 func (r *BatteryReader) pinnedDangModule(ctx context.Context, data *batteryDangModule) (mod dagql.ObjectResult[*Module], err error) {
 	if data != nil && data.Installed != "" {
-		return r.installed.resolve(ctx, r.srv, data)
+		return r.installed.resolve(ctx, r.srv, r.opening, data)
 	}
 	p, err := data.checkedPin()
 	if err != nil {
