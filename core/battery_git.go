@@ -75,25 +75,20 @@ func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitR
 	}
 	key := projectionKey(obj, "git-pack")
 	prior, reuse := w.previous[key]
-	var snap bkcache.ImmutableRef
-	defer func() {
-		if snap != nil {
-			rerr = errors.Join(rerr, snap.Release(context.WithoutCancel(ctx)))
-		}
-	}()
-	err = ref.Backend.mount(ctx, 0, false, func(ctx context.Context, git *gitutil.GitCLI) error {
-		if _, local := ref.Backend.(*LocalGitRef); local {
-			// Run even on reuse, after a legitimate owned shallow base has
-			// hydrated. Never reinterpret a grafted/replaced local history.
-			if err := workspaceExportBaseStorageReady(ctx, git, ref.Ref.SHA); err != nil {
-				return err
+	// Only hold the source (possibly a locked, shared remote mirror) for
+	// validation and packing, not for snapshot allocation or commit.
+	packHistory := func(root string) error {
+		return ref.Backend.mount(ctx, 0, false, func(ctx context.Context, git *gitutil.GitCLI) error {
+			if _, local := ref.Backend.(*LocalGitRef); local {
+				// Run even on reuse, after a legitimate owned shallow base has
+				// hydrated. Never reinterpret a grafted/replaced local history.
+				if err := workspaceExportBaseStorageReady(ctx, git, ref.Ref.SHA); err != nil {
+					return err
+				}
 			}
-		}
-		if reuse {
-			return nil
-		}
-		var err error
-		snap, err = batteryGitSnapshot(ctx, q, func(root string) error {
+			if reuse {
+				return nil
+			}
 			if err := writeBatteryGitPack(ctx, git, ref.Ref.SHA, root); err != nil {
 				return err
 			}
@@ -108,10 +103,6 @@ func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitR
 			}
 			return checkBatteryTree(filepath.Join(root, "history.pack"))
 		})
-		return err
-	})
-	if err != nil {
-		return nil, fmt.Errorf("checkpoint Git history: %w", err)
 	}
 	// The generated file has no session authority. Only its bytes are
 	// reusable: attach fresh rows and bind the GitRef's current peer edges.
@@ -119,11 +110,19 @@ func (w *BatteryWriter) gitRef(ctx context.Context, obj dagql.ObjectResult[*GitR
 	spec := batteryFilesystem{Kind: "File", Name: "history.pack"}
 	var leaf dagql.AnyObjectResult
 	if reuse {
+		if err := packHistory(""); err != nil {
+			return nil, fmt.Errorf("checkpoint Git history: %w", err)
+		}
 		spec.Bundle = prior.bundle
 		w.required[spec.Bundle], w.required[prior.layer] = true, true
 		w.next.record(key, prior)
 		leaf, err = freezePayload(packCtx, w, &spec)
 	} else {
+		snap, snapErr := batteryGitSnapshot(ctx, q, packHistory)
+		if snapErr != nil {
+			return nil, fmt.Errorf("checkpoint Git history: %w", snapErr)
+		}
+		defer func() { rerr = errors.Join(rerr, snap.Release(context.WithoutCancel(ctx))) }()
 		leaf, err = w.freezeSnapshotProjection(packCtx, snap, q.Platform(), spec, key)
 	}
 	if err != nil {

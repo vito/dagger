@@ -72,6 +72,10 @@ func CaptureBatteryAgents(ctx context.Context, put func(dagql.ObjectResult[*LLM]
 	if err != nil {
 		return nil, err
 	}
+	return ars.captureBatteryAgents(put)
+}
+
+func (ars *AgentRuntimes) captureBatteryAgents(put func(dagql.ObjectResult[*LLM]) (snapshotEdge, error)) (*batteryRoster, error) {
 	graph, tips, err := ars.batteryCut()
 	if err != nil {
 		return nil, err

@@ -104,12 +104,12 @@ func TestBatteryGitExportLifetime(t *testing.T) {
 	graph, err := dagql.NewCache(ctx, "", nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, graph.Close(context.Background())) })
-	frozen, err := frozenSchema(dagql.ContextWithCache(ctx, graph), q)
+	frozenSrv, err := frozenSchema(dagql.ContextWithCache(ctx, graph), q)
 	require.NoError(t, err)
 	checkpointDir := filepath.Join(t.TempDir(), "checkpoints")
 	store, err := agentcheckpoint.Open(checkpointDir)
 	require.NoError(t, err)
-	w := &BatteryWriter{srv: srv, frozen: frozen, graphCache: graph, store: store, required: map[digest.Digest]bool{}, next: batteryProjections{}}
+	w := &BatteryWriter{srv: srv, frozen: frozenSrv, graphCache: graph, store: store, required: map[digest.Digest]bool{}, next: batteryProjections{}}
 	borrowed, err := source.Manager.GetBySnapshotID(ctx, base.SnapshotID())
 	require.NoError(t, err)
 	selected := attachTransferObject(t, ctx, cache, srv, "save", "selected", partTestDirectory(borrowed, "/selected"))
@@ -174,10 +174,15 @@ func TestBatteryGitExportLifetime(t *testing.T) {
 			ars.rememberProjections("pack", rev, w)
 			rev, _, err = store.Load(ctx, "pack")
 			require.NoError(t, err)
-			reuse := &BatteryWriter{frozen: frozen, graphCache: graph, store: store, previous: ars.previousProjections("pack", rev), next: batteryProjections{}, required: map[digest.Digest]bool{}}
+			reuse := &BatteryWriter{frozen: frozenSrv, graphCache: graph, store: store, previous: ars.previousProjections("pack", rev), next: batteryProjections{}, required: map[digest.Digest]bool{}}
 			tracker.committed = nil
-			_, err = reuse.gitRef(ctx, obj)
+			got, err := reuse.gitRef(ctx, obj)
 			require.NoError(t, err)
+			warmGit, ok := dagql.UnwrapAs[*frozen[*batteryGitRef]](got)
+			require.True(t, ok)
+			warmFile, ok := dagql.UnwrapAs[*frozen[*batteryFilesystem]](warmGit.State.Pack.value)
+			require.True(t, ok)
+			require.Equal(t, &batteryFilesystem{Kind: "File", Name: "history.pack", Bundle: p.bundle}, warmFile.State)
 			require.Empty(t, tracker.committed)
 			require.Equal(t, p, reuse.next[key])
 			require.Equal(t, map[digest.Digest]bool{p.bundle: true, p.layer: true}, reuse.required)
