@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"dagger.io/dagger"
+	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/archive"
 	"github.com/stretchr/testify/require"
 )
@@ -27,6 +28,15 @@ func checkpointTestClient(t *testing.T, reply func(dagger.Request) (int, string)
 	return dag
 }
 
+type checkpointTestFrontend struct {
+	*restoreTestFrontend
+	messages []idtui.CheckpointTranscript
+}
+
+func (f *checkpointTestFrontend) ShowCheckpointHistory(messages []idtui.CheckpointTranscript) {
+	f.messages = messages
+}
+
 func TestResumeAgentTracePrefersCheckpointWithoutReplay(t *testing.T) {
 	req := restoreRequest()
 	// No bootstrap, archive or Cloud source. Even if the archive has
@@ -38,6 +48,8 @@ func TestResumeAgentTracePrefersCheckpointWithoutReplay(t *testing.T) {
 			case strings.Contains(q.Query, "__agentCheckpointRestore"):
 				require.Equal(t, map[string]any{"trace": req.traceID}, q.Variables)
 				return 200, `{"data":{"revision":"latest"}}`
+			case strings.Contains(q.Query, "messages"):
+				return 200, `{"data":{"agents":[{"handle":"c","name":"chief","snapshot":{"messages":[{"role":"USER","content":[{"kind":"TEXT","text":"remember"}]},{"role":"ASSISTANT","content":[{"kind":"THINKING","text":"private"},{"kind":"TEXT","text":"done"}]}]}}]}}`
 			case strings.Contains(q.Query, "__agentCheckpointAgents"):
 				return 200, `{"data":{"agents":[{"handle":"w","name":"assistant","id":"new-worker","parent":{"handle":"c"}},{"handle":"c","name":"chief","id":"new-chief"}]}}`
 			default:
@@ -46,8 +58,13 @@ func TestResumeAgentTracePrefersCheckpointWithoutReplay(t *testing.T) {
 			}
 		})
 		req.agent = focus
-		cleanup, err := resumeAgentTrace(t.Context(), dag, newRestoreTestFrontend(), dst, req)
+		fe := &checkpointTestFrontend{restoreTestFrontend: newRestoreTestFrontend()}
+		cleanup, err := resumeAgentTrace(t.Context(), dag, fe, dst, req)
 		require.NoError(t, err)
+		require.Equal(t, []idtui.CheckpointTranscript{
+			{Agent: "c", Name: "chief", Role: "user", Text: "remember"},
+			{Agent: "c", Name: "chief", Role: "assistant", Text: "done"},
+		}, fe.messages)
 		cleanup()
 		want := "c"
 		if focus != "" {

@@ -10,6 +10,7 @@ import (
 	"dagger.io/dagger"
 	"github.com/Khan/genqlient/graphql"
 	"github.com/dagger/dagger/dagql/dagui"
+	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/archive"
 	"github.com/dagger/dagger/engine/slog"
 )
@@ -92,6 +93,61 @@ func attachCheckpointAgents(ctx context.Context, dag *dagger.Client, target rest
 		restoreNotice(ctx, notice)
 	}
 	return target.Focus(ctx, selected.entry, selected.agentID)
+}
+
+// displayCheckpointHistory reads only the installed snapshots. A retained
+// archive may include messages after the last durable cut; none belong in
+// this conversation. An in-process rejoin already has its transcript.
+func displayCheckpointHistory(ctx context.Context, dag *dagger.Client, fe archiveFrontend) error {
+	display, ok := fe.(interface {
+		ShowCheckpointHistory([]idtui.CheckpointTranscript)
+	})
+	if !ok {
+		return nil
+	}
+	var res struct {
+		Agents []struct {
+			Handle, Name string
+			Snapshot     struct {
+				Messages []struct {
+					Role    string
+					Content []struct{ Kind, Text, ToolName string }
+				}
+			}
+		}
+	}
+	if err := dag.Do(ctx, &dagger.Request{Query: `{agents:__agentCheckpointAgents {handle name snapshot {messages {role content {kind text toolName}}}}}`}, &dagger.Response{Data: &res}); err != nil {
+		return err
+	}
+	var transcripts []idtui.CheckpointTranscript
+	for _, a := range res.Agents {
+		for _, m := range a.Snapshot.Messages {
+			if m.Role != "USER" && m.Role != "ASSISTANT" {
+				continue
+			}
+			for _, b := range m.Content {
+				text := b.Text
+				role := strings.ToLower(m.Role)
+				switch b.Kind {
+				case "TEXT":
+				case "TOOL_CALL":
+					text = "Tool call: " + b.ToolName
+				case "TOOL_RESULT":
+					text = "Tool result: " + text
+					role = "tool"
+				case "IMAGE", "AUDIO", "DOCUMENT":
+					text = "[" + strings.ToLower(b.Kind) + "]"
+				default:
+					continue // omit private reasoning and opaque provider data
+				}
+				if text != "" {
+					transcripts = append(transcripts, idtui.CheckpointTranscript{Agent: a.Handle, Name: a.Name, Role: role, Text: text})
+				}
+			}
+		}
+	}
+	display.ShowCheckpointHistory(transcripts)
+	return nil
 }
 
 // checkpointSessions augments the archive picker. A checkpoint does not

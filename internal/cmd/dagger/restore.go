@@ -91,7 +91,13 @@ func resumeAgentTrace(ctx context.Context, dag *dagger.Client, fe archiveFronten
 			if err := attachCheckpointAgents(ctx, dag, target, req.agent); err != nil {
 				return nil, fmt.Errorf("attach to checkpoint %s: %w", revision, err)
 			}
-			return checkpointHistory(ctx, fe, req), nil
+			if err := displayCheckpointHistory(ctx, dag, fe); err != nil {
+				return nil, fmt.Errorf("read committed conversation from checkpoint %s: %w", revision, err)
+			}
+			if req.backfill {
+				restoreNotice(ctx, "showing the checkpoint's committed history; use dagger trace to inspect the original telemetry")
+			}
+			return func() {}, nil
 		}
 	}
 	return restoreTraceSources(ctx, fe, target, req)
