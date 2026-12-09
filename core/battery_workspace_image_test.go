@@ -173,7 +173,11 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 
 func TestBatteryWorkspaceImageRejectsBaseDrift(t *testing.T) {
 	store := testutil.NewStore(t)
-	base, _ := store.Build(t, nil, "file", "aaa")
+	base, _ := store.BuildWith(t, nil, func(root string) {
+		p := filepath.Join(root, "file")
+		require.NoError(t, os.WriteFile(p, []byte("aaa"), 0640))
+		require.NoError(t, os.Chmod(p, 0640))
+	})
 	orig := workspaceImageTree{snap: base, path: "/"}
 	for _, tc := range []struct {
 		name string
@@ -213,6 +217,19 @@ func TestBatteryWorkspaceImageOpensOnlyStoredSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "/selected", got.path)
 	require.Equal(t, snap.SnapshotID(), got.snap.SnapshotID())
+	// A part demand may win the race with whole-value restore. Opening
+	// the lazy body afterwards must not acquire and overwrite its handle.
+	other := partTestDirectory(nil, "/selected")
+	other.Snapshot = new(LazyAccessor[bkcache.ImmutableRef, *Directory])
+	other.stored = d.stored
+	other.storedDiagnostics = newStoredSnapshotDiagnostics()
+	other.Lazy = &DirectoryRestoreLazy{LazyState: NewLazyState()}
+	require.NoError(t, other.OpenPart(ctx, dagql.PersistedPartAddress{Part: "snapshot"}))
+	opened, _ := other.Snapshot.Peek()
+	require.NoError(t, other.Lazy.Evaluate(ctx, other))
+	active, _ := other.Snapshot.Peek()
+	require.Same(t, opened, active)
+	require.NoError(t, other.OnRelease(ctx))
 	pending := partTestDirectory(nil, "/")
 	pending.Lazy = &DirectoryGitTreeLazy{LazyState: NewLazyState()}
 	result, err := dagql.NewObjectResultForCall(pending, srv, volumeTestCall("pending", pending))

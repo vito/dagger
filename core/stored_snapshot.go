@@ -20,15 +20,11 @@ type FileRestoreLazy struct{ LazyState }
 
 func (lazy *DirectoryRestoreLazy) Evaluate(ctx context.Context, dir *Directory) error {
 	return dir.evaluateLazy(ctx, &lazy.LazyState, "Directory.restore", func(ctx context.Context) error {
-		query, err := CurrentQuery(ctx)
-		if err != nil {
+		// A concurrent part demand and whole-value restore share ownership
+		// of one handle. The guarded opener rechecks after taking its lock.
+		if err := dir.OpenPart(ctx, dagql.PersistedPartAddress{Part: "snapshot"}); err != nil {
 			return err
 		}
-		snapshot, err := query.SnapshotManager().GetBySnapshotID(ctx, dir.stored.SnapshotID, bkcache.NoUpdateLastUsed)
-		if err != nil {
-			return err
-		}
-		dir.SetSnapshot(snapshot)
 		dir.storedDiagnostics.opened()
 		return nil
 	})
