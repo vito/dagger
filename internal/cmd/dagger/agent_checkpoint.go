@@ -32,6 +32,11 @@ func startAgentCheckpoints(ctx context.Context, dag *dagger.Client) (bool, error
 	if missingCheckpointField(err, "__agentCheckpointStart") {
 		return false, nil
 	}
+	if err == nil && res.Enabled {
+		// Never promise a saveable checkpoint from a pre-baseline writer. Validate
+		// the protocol without reading any workspaces (including dormant workers).
+		err = dag.Do(ctx, &dagger.Request{Query: `{__agentCheckpointAgents @skip(if:true) {__agentWorkspaceBaseline {id}}}`}, &dagger.Response{})
+	}
 	return res.Enabled, err
 }
 
@@ -94,6 +99,9 @@ func restoreAgentCheckpoint(ctx context.Context, dag *dagger.Client, traceID str
 // The registry and its mailbox/subscription graph have already been
 // installed atomically. Only bind client-side conversations and select focus.
 func attachCheckpointAgents(ctx context.Context, dag *dagger.Client, target restoreTarget, focus string) error {
+	if live, ok := target.(*sessionRestore); ok {
+		live.session.checkpointBaselines = true
+	}
 	var res struct {
 		Agents []struct {
 			ID, Handle, Name string

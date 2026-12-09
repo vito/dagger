@@ -1587,6 +1587,9 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 			return fmt.Errorf("start automatic agent checkpoints: %w", err)
 		}
 	}
+	if checkpoints {
+		handler.llmSession.checkpointBaselines = true
+	}
 	if parker := newAgentParker(ctx, opts.engine, handler, opts.idleDisconnect); parker != nil {
 		parker.checkpoints = checkpoints
 		handler.parker = parker

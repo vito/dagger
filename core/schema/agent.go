@@ -35,6 +35,9 @@ func (s agentSchema) Install(srv *dagql.Server) {
 	}.Install(srv)
 
 	dagql.Fields[*core.Agent]{
+		dagql.NodeFunc("__agentWorkspaceBaseline", s.workspaceBaseline).DoNotCache("Reads the runtime's save boundary.").Reevaluate(),
+		dagql.NodeFunc("__exportWorkspace", s.exportWorkspace).DoNotCache("Saves edits to the main client's checkout.").Reevaluate(),
+		dagql.NodeFunc("__reloadWorkspace", s.reloadWorkspace).DoNotCache("Updates the agent and its save boundary.").Reevaluate(),
 		// Private CLI control protocol: edits suspend at a step boundary, not
 		// by injecting a prompt or abandoning the consumed turn via reseed.
 		dagql.NodeFunc("__beginEdit", s.beginEdit).

@@ -132,7 +132,7 @@ func TestAutomaticAgentCheckpoint(t *testing.T) {
 // test-only row, never a source engine ID; the runtime test needn't export or
 // duplicate the projection codec.
 func testBatteryRegistry[R any, E comparable](t *testing.T,
-	capture func(context.Context, func(dagql.ObjectResult[*core.LLM]) (E, error)) (*R, error),
+	capture func(context.Context, func(string, dagql.AnyObjectResult) (E, error)) (*R, error),
 	restore func(context.Context, *R, func(context.Context, E) (dagql.ObjectResult[*core.LLM], error)) error,
 ) {
 	makeCache := func() *dagql.Cache {
@@ -166,8 +166,8 @@ func testBatteryRegistry[R any, E comparable](t *testing.T,
 		require.Equal(t, agent.Self().Handle, h)
 	}
 	owners := map[E]string{}
-	put := func(llm dagql.ObjectResult[*core.LLM]) (E, error) {
-		h := llm.Self().OwnerAgentHandle
+	put := func(h string, value dagql.AnyObjectResult) (E, error) {
+		require.Equal(t, h, value.(dagql.ObjectResult[*core.LLM]).Self().OwnerAgentHandle)
 		for edge, owner := range owners {
 			if h == owner {
 				return edge, nil

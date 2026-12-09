@@ -95,8 +95,8 @@ func saveBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, na
 		return "", err
 	}
 	w := &BatteryWriter{previous: ars.previousProjections(name, prev), next: batteryProjections{}, graphCache: graph, srv: srv, frozen: s, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
-	p, err := freezeBatteryCut(cut, tips, func(l dagql.ObjectResult[*LLM]) (snapshotEdge, error) {
-		w.agentHandle = l.Self().OwnerAgentHandle
+	p, err := freezeBatteryCut(cut, tips, func(slot string, l dagql.AnyObjectResult) (snapshotEdge, error) {
+		w.agentHandle = slot
 		return w.edge(ctx, l)
 	})
 	if err != nil {
@@ -194,6 +194,8 @@ func loadBattery(ctx context.Context, q *Query, store *agentcheckpoint.Store, na
 	}
 	err = restoreBatteryAgents(ctx, root.State, base, func(ctx context.Context, e snapshotEdge) (dagql.ObjectResult[*LLM], error) {
 		return thawEdge[*LLM](ctx, r, e)
+	}, func(ctx context.Context, e snapshotEdge) (dagql.ObjectResult[*Workspace], error) {
+		return thawEdge[*Workspace](ctx, r, e)
 	})
 	return rev.String(), err
 }
@@ -402,6 +404,11 @@ func thawEdge[T dagql.Typed](ctx context.Context, r *BatteryReader, e snapshotEd
 func (*batteryRoster) snapshotName() string { return "FrozenRoster" }
 func (p *batteryRoster) snapshotEdges(visit snapshotEdgeVisitor) error {
 	for i := range p.Agents {
+		if edge := p.Agents[i].Baseline; edge != nil {
+			if err := visit(edge, "Workspace"); err != nil {
+				return err
+			}
+		}
 		if err := visit(&p.Agents[i].Conversation, "LLM"); err != nil {
 			return err
 		}

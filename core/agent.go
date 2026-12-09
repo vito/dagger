@@ -1294,6 +1294,12 @@ type AgentRuntime struct {
 
 	mu sync.Mutex
 
+	// The client synchronization boundary is independent of both seed and last.
+	// Guarded by mu. A pending export excludes checkpoint cuts until the host
+	// operation has settled and this boundary has been advanced or retained.
+	syncedWorkspace dagql.ObjectResult[*Workspace]
+	exporting       bool
+
 	// Facts, guarded by mu. State() is a pure projection of these.
 	composing     bool                     // spawn is still composing the initial seed
 	composeErr    error                    // initial composition failed: the entry is a tombstone that can never run
@@ -1524,6 +1530,9 @@ func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.Obje
 	}
 	rt.self = self
 	rt.seed = seed
+	if seed.Self() != nil && seed.Self().mcp != nil {
+		rt.syncedWorkspace = seed.Self().Workspace()
+	}
 	rt.transitionLocked(func() {
 		// commitLast leaves the seed's pending input unheld: spawn's contract
 		// is that input pending on the conversation is stepped when the loop
@@ -2698,6 +2707,15 @@ func (rt *AgentRuntime) Resume(ctx context.Context) error {
 // rather than being answered on their own. Resume leaves held input held, so
 // a resume-then-send caller still gets a single turn opened by its message.
 func (rt *AgentRuntime) Reseed(ctx context.Context, next dagql.ObjectResult[*LLM]) error {
+	return rt.reseed(ctx, next, false)
+}
+
+// ReloadWorkspace records an explicit checkout import together with its conversation.
+func (rt *AgentRuntime) ReloadWorkspace(ctx context.Context, next dagql.ObjectResult[*LLM]) error {
+	return rt.reseed(ctx, next, true)
+}
+
+func (rt *AgentRuntime) reseed(ctx context.Context, next dagql.ObjectResult[*LLM], reload bool) error {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if rt.edit != nil {
@@ -2715,6 +2733,9 @@ func (rt *AgentRuntime) Reseed(ctx context.Context, next dagql.ObjectResult[*LLM
 	case AgentStateRunning:
 		return fmt.Errorf("agent %q is mid-turn; wait for the turn to finish (or interrupt it) before reseeding", rt.name)
 	}
+	if reload && rt.exporting {
+		return errors.New("a workspace export is in progress")
+	}
 	if rt.draining {
 		// PAUSED can still have a popped prompt being recorded outside the
 		// mutex. That drain must finish before replacing the history it read.
@@ -2731,6 +2752,9 @@ func (rt *AgentRuntime) Reseed(ctx context.Context, next dagql.ObjectResult[*LLM
 			}
 			rt.consumed = nil
 			rt.turnOpen = false
+		}
+		if reload {
+			rt.syncedWorkspace = next.Self().Workspace()
 		}
 		rt.publishRewindLocked(ctx, next)
 		rt.commitLast(ctx, next)

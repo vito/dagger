@@ -64,9 +64,11 @@ func (m interpreterMode) ContentType() string {
 // destination from what happens to be running, because with a roster the
 // busy agent and the focused agent are routinely different agents.
 type LLMSession struct {
-	frontend idtui.Frontend
-	dag      *dagger.Client
-	shell    *shellCallHandler
+	// The engine checkpoints the actual save boundary independently from the tip.
+	checkpointBaselines bool
+	frontend            idtui.Frontend
+	dag                 *dagger.Client
+	shell               *shellCallHandler
 
 	// agents are the session's conversations, in the order they joined, and
 	// target is the one prompts go to. Guarded by mu: a focus keypress and a
@@ -384,14 +386,22 @@ func (s *LLMSession) attach(ctx context.Context, agentHandle, name, encodedID st
 	// seed field. Both are pinned by ID so later comparisons and exports
 	// reference the value rather than re-shipping a recipe. A later explicit
 	// save/reset advances the baseline.
-	for _, workspace := range []*core.Workspace{rt.agent.Seed().Workspace(), snapshot.Workspace()} {
-		id, err := workspace.ID(ctx)
+	if s.checkpointBaselines {
+		baseline, err := rt.workspaceBoundary(ctx)
 		if err != nil {
-			slog.Debug("attached agent workspace is not a usable synchronization baseline", "error", err)
-			continue
+			return nil, fmt.Errorf("read synchronization baseline for %q: %w", name, err)
 		}
-		attached.setLastSynced(core.Ref[*core.Workspace](core.NewQuery(s.dag), id))
-		break
+		attached.setLastSynced(baseline) // nil means unknown; never substitute the edited snapshot
+	} else {
+		for _, workspace := range []*core.Workspace{rt.agent.Seed().Workspace(), snapshot.Workspace()} {
+			id, err := workspace.ID(ctx)
+			if err != nil {
+				slog.Debug("attached agent workspace is not a usable synchronization baseline", "error", err)
+				continue
+			}
+			attached.setLastSynced(core.Ref[*core.Workspace](core.NewQuery(s.dag), id))
+			break
+		}
 	}
 	if err := attached.setLLM(snapshot); err != nil {
 		return nil, fmt.Errorf("attach to agent %q: %w", name, err)

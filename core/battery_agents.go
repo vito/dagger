@@ -33,6 +33,7 @@ type batteryAgent struct {
 	Name          string                         `json:"name"`
 	Parent        string                         `json:"parent,omitempty"`
 	Conversation  snapshotEdge                   `json:"conversation"`
+	Baseline      *snapshotEdge                  `json:"baseline,omitempty"`
 	State         AgentState                     `json:"state"`
 	Held          bool                           `json:"held,omitempty"`
 	IdleEventDue  bool                           `json:"idleEventDue,omitempty"`
@@ -58,12 +59,14 @@ type batteryMessage struct {
 	Reply    string               `json:"reply,omitempty"`
 }
 
-// CaptureBatteryAgents never calls put under registry or entry locks. A
-// committed LLM is immutable; the mailbox cut and these exact LLM tips are
-// captured together. An active step, edit, turn or event dispatch is refused.
-// The storage layer must keep each referenced tip immutable and publish its
-// containing roster only once every put succeeds.
-func CaptureBatteryAgents(ctx context.Context, put func(dagql.ObjectResult[*LLM]) (snapshotEdge, error)) (*batteryRoster, error) {
+// Immutable references selected under the same locks as the mailbox facts.
+// The baseline describes a client synchronization, not the agent's latest edit.
+type batteryTip struct {
+	conversation dagql.ObjectResult[*LLM]
+	baseline     dagql.ObjectResult[*Workspace]
+}
+
+func CaptureBatteryAgents(ctx context.Context, put func(string, dagql.AnyObjectResult) (snapshotEdge, error)) (*batteryRoster, error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
@@ -72,23 +75,27 @@ func CaptureBatteryAgents(ctx context.Context, put func(dagql.ObjectResult[*LLM]
 	if err != nil {
 		return nil, err
 	}
-	return ars.captureBatteryAgents(put)
-}
-
-func (ars *AgentRuntimes) captureBatteryAgents(put func(dagql.ObjectResult[*LLM]) (snapshotEdge, error)) (*batteryRoster, error) {
-	graph, tips, err := ars.batteryCut()
+	cut, tips, err := ars.batteryCut()
 	if err != nil {
 		return nil, err
 	}
-	return freezeBatteryCut(graph, tips, put)
+	return freezeBatteryCut(cut, tips, put)
 }
 
-func freezeBatteryCut(graph batteryRoster, tips []dagql.ObjectResult[*LLM], put func(dagql.ObjectResult[*LLM]) (snapshotEdge, error)) (*batteryRoster, error) {
+func freezeBatteryCut(graph batteryRoster, tips []batteryTip, put func(string, dagql.AnyObjectResult) (snapshotEdge, error)) (*batteryRoster, error) {
 	if err := graph.validateFacts(); err != nil {
 		return nil, err
 	}
 	for i, tip := range tips {
-		ref, err := put(tip)
+		a := &graph.Agents[i]
+		if tip.baseline.Self() != nil {
+			ref, err := put(a.Handle+":baseline", tip.baseline)
+			if err != nil {
+				return nil, fmt.Errorf("agent %q synchronization baseline: %w", a.Name, err)
+			}
+			a.Baseline = &ref
+		}
+		ref, err := put(a.Handle, tip.conversation)
 		if err != nil {
 			return nil, fmt.Errorf("agent %q conversation: %w", graph.Agents[i].Name, err)
 		}
@@ -100,7 +107,7 @@ func freezeBatteryCut(graph batteryRoster, tips []dagql.ObjectResult[*LLM], put 
 	return &graph, nil
 }
 
-func (ars *AgentRuntimes) batteryCut() (batteryRoster, []dagql.ObjectResult[*LLM], error) {
+func (ars *AgentRuntimes) batteryCut() (batteryRoster, []batteryTip, error) {
 	var graph batteryRoster
 	ars.mu.Lock()
 	defer ars.mu.Unlock()
@@ -121,7 +128,7 @@ func (ars *AgentRuntimes) batteryCut() (batteryRoster, []dagql.ObjectResult[*LLM
 		return graph, nil, errors.New("agent waits are in flight")
 	}
 	graph.Version = batteryRosterVersion
-	var tips []dagql.ObjectResult[*LLM]
+	var tips []batteryTip
 	for _, k := range keys {
 		rt := ars.entries[k]
 		a, err := rt.batteryAgentLocked()
@@ -129,7 +136,7 @@ func (ars *AgentRuntimes) batteryCut() (batteryRoster, []dagql.ObjectResult[*LLM
 			return graph, nil, fmt.Errorf("agent %q: %w", rt.name, err)
 		}
 		graph.Agents = append(graph.Agents, a)
-		tips = append(tips, rt.last)
+		tips = append(tips, batteryTip{rt.last, rt.syncedWorkspace})
 	}
 	return graph, tips, nil
 }
@@ -138,6 +145,8 @@ func (rt *AgentRuntime) batteryAgentLocked() (batteryAgent, error) {
 	state := rt.stateLocked()
 	a := batteryAgent{Handle: rt.key, Name: rt.name, Parent: rt.parentHandle, State: state, Held: rt.held, IdleEventDue: rt.idleEventDue}
 	switch {
+	case rt.exporting:
+		return a, errors.New("workspace export in progress")
 	case rt.closing || rt.stopRequested || rt.done:
 		return a, errors.New("cannot checkpoint a closing or terminal agent")
 	case rt.composing || rt.composeErr != nil:
@@ -342,10 +351,10 @@ func BatteryAgentID(ctx context.Context, handle string) (*call.ID, error) {
 // get is a synchronous private decoder; it must not publish partial values or
 // leave work using staged bindings running on return, including on error.
 func RestoreBatteryAgents(ctx context.Context, r *batteryRoster, get func(context.Context, snapshotEdge) (dagql.ObjectResult[*LLM], error)) error {
-	return restoreBatteryAgents(ctx, r, checkpointBase{}, get)
+	return restoreBatteryAgents(ctx, r, checkpointBase{}, get, nil)
 }
 
-func restoreBatteryAgents(ctx context.Context, r *batteryRoster, base checkpointBase, get func(context.Context, snapshotEdge) (dagql.ObjectResult[*LLM], error)) error {
+func restoreBatteryAgents(ctx context.Context, r *batteryRoster, base checkpointBase, get func(context.Context, snapshotEdge) (dagql.ObjectResult[*LLM], error), getWorkspace func(context.Context, snapshotEdge) (dagql.ObjectResult[*Workspace], error)) error {
 	if r == nil {
 		return errors.New("missing battery roster")
 	}
@@ -439,6 +448,15 @@ func restoreBatteryAgents(ctx context.Context, r *batteryRoster, base checkpoint
 		self := peers[a.Handle]
 		rt := newAgentRuntime(ars, a.Handle, self)
 		rt.seed, rt.last = llm, llm
+		if a.Baseline != nil {
+			if getWorkspace == nil {
+				return errors.New("missing workspace baseline decoder")
+			}
+			rt.syncedWorkspace, err = getWorkspace(loadCtx, *a.Baseline)
+			if err != nil {
+				return fmt.Errorf("restore agent %q synchronization baseline: %w", a.Name, err)
+			}
+		}
 		rt.parentHandle = a.Parent
 		rt.restored = true
 		rt.controlNamespace, rt.controlOrigin = ns, md.ClientID

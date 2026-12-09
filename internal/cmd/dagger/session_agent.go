@@ -1401,6 +1401,16 @@ func (a *sessionAgent) ExportChanges(ctx context.Context) (rerr error) {
 	if !ok {
 		return fmt.Errorf("saving requires a local checkout")
 	}
+	if rt, ok := a.runtime().(liveAgent); ok && a.session.checkpointBaselines {
+		saved, err := rt.exportWorkspace(ctx, root)
+		if err != nil {
+			return switchedWorkspace(ctx, llm.Workspace(), err)
+		}
+		a.setLastSynced(saved)
+		a.scheduleUIRefresh()
+		a.session.stepped(a)
+		return nil
+	}
 	// Pin exactly what is exported. The save boundary remains in the agent's
 	// history even when export cherry-picks its commits onto different host IDs.
 	sourceID, err := llm.Workspace().ID(ctx)
@@ -1460,7 +1470,17 @@ func (a *sessionAgent) ResetWorkspace(ctx context.Context) (rerr error) {
 	if err != nil {
 		return fmt.Errorf("reset workspace: %w", err)
 	}
-	if err := a.updateSyncedLLM(reset, baseline); err != nil {
+	if rt, ok := a.runtime().(liveAgent); ok && a.session.checkpointBaselines {
+		model, err := resolveCommandModel(ctx, reset)
+		if err != nil {
+			return err
+		}
+		if err := rt.reloadWorkspace(ctx, reset); err != nil {
+			return err
+		}
+		a.setLastSynced(baseline)
+		a.adoptLLM(reset, model)
+	} else if err := a.updateSyncedLLM(reset, baseline); err != nil {
 		return err
 	}
 	a.session.stepped(a)
