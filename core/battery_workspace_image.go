@@ -5,7 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
 	"reflect"
+	"strings"
+	"time"
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/pkg/archive"
@@ -13,6 +19,7 @@ import (
 	"github.com/dagger/dagger/engine/contenthash"
 	bkcache "github.com/dagger/dagger/engine/snapshots"
 	"github.com/dagger/dagger/engine/snapshots/fsdiff"
+	fscopy "github.com/dagger/dagger/internal/fsutil/copy"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -86,7 +93,39 @@ func (t workspaceImageTree) checkGitBase(ctx context.Context, git workspaceImage
 	return nil
 }
 
-func (w *BatteryWriter) gitWorkspaceImage(ctx context.Context, pinned, before dagql.ObjectResult[*Directory], overlay *WorkspaceSourceOverlay) (desc oci.Descriptor, err error) {
+// The selected directory's name and mtime belong to the live Directory view.
+// OCI appliers ignore headers for their own mount root.
+type workspaceImageView struct {
+	Name  string    `json:"name"`
+	Mtime time.Time `json:"mtime"`
+}
+
+func (v workspaceImageView) validate() error {
+	if v.Name == "/" || v.Name == "." {
+		return nil
+	}
+	if !fs.ValidPath(v.Name) || strings.ContainsAny(v.Name, "/\\\x00") || strings.HasPrefix(v.Name, ".wh.") || strings.EqualFold(v.Name, ".git") {
+		return errors.New("battery: invalid workspace image view name")
+	}
+	return nil
+}
+
+func (t workspaceImageTree) view(root string) (workspaceImageView, error) {
+	v := workspaceImageView{Name: path.Base(t.path), Mtime: time.Unix(0, 0).UTC()}
+	if err := v.validate(); err != nil {
+		return v, err
+	}
+	if t.snap != nil {
+		st, err := os.Stat(root)
+		if err != nil {
+			return v, err
+		}
+		v.Mtime = st.ModTime().UTC()
+	}
+	return v, nil
+}
+
+func (w *BatteryWriter) gitWorkspaceImage(ctx context.Context, pinned, before dagql.ObjectResult[*Directory], overlay *WorkspaceSourceOverlay, views *[]workspaceImageView) (desc oci.Descriptor, err error) {
 	var after dagql.ObjectResult[*Directory]
 	if overlay != nil {
 		before, after = overlay.Changes.Self().Before, overlay.Changes.Self().After
@@ -128,6 +167,11 @@ func (w *BatteryWriter) gitWorkspaceImage(ctx context.Context, pinned, before da
 		if err := base.checkGitBase(ctx, git); err != nil {
 			return err
 		}
+		v, err := base.view(root)
+		if err != nil {
+			return err
+		}
+		*views = []workspaceImageView{v}
 		b, hit := w.cachedWorkspaceBase(before)
 		if !hit {
 			b, err = w.workspaceImageLayer(ctx, "", root)
@@ -149,6 +193,11 @@ func (w *BatteryWriter) gitWorkspaceImage(ctx context.Context, pinned, before da
 			return errors.New("battery: differing workspace image platforms")
 		}
 		return top.withRoot(ctx, func(upper string) error {
+			v, err := top.view(upper)
+			if err != nil {
+				return err
+			}
+			*views = append(*views, v)
 			d, err := w.workspaceImageLayer(ctx, root, upper)
 			if err == nil {
 				layers = append(layers, d)
@@ -171,7 +220,7 @@ func (w *BatteryWriter) workspaceImageLayer(ctx context.Context, lower, upper st
 	go func() {
 		defer close(done)
 		tar := archive.NewChangeWriter(pipe, upper)
-		err := fsdiff.WalkChanges(ctx, lower, upper, fsdiff.CompareContentOnMetadataMatch, tar.HandleChange)
+		err := fsdiff.WalkChanges(ctx, lower, upper, fsdiff.CompareArchive, tar.HandleChange)
 		_ = pipe.CloseWithError(errors.Join(err, tar.Close()))
 	}()
 	count := &countingReader{r: r}
@@ -183,6 +232,61 @@ func (w *BatteryWriter) workspaceImageLayer(ctx context.Context, lower, upper st
 	}
 	w.required[d] = true
 	return oci.Descriptor{MediaType: oci.MediaTypeImageLayer, Digest: d, Size: count.n}, nil
+}
+
+// Restore a Directory view without exposing anything beside its selection.
+// Root views only need a metadata-only copy-on-write child. A named selection
+// needs its basename back; copy its authorized bytes into an otherwise empty
+// snapshot, not into a directory beside its own contents.
+func (v workspaceImageView) apply(ctx context.Context, snap bkcache.ImmutableRef) (_ bkcache.ImmutableRef, selected string, rerr error) {
+	if err := v.validate(); err != nil {
+		return nil, "", err
+	}
+	q, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	rootView := v.Name == "." || v.Name == "/"
+	parent := snap
+	if !rootView {
+		parent = nil
+	}
+	mut, err := q.SnapshotManager().New(ctx, parent)
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() {
+		if mut != nil {
+			rerr = errors.Join(rerr, mut.Release(context.WithoutCancel(ctx)))
+		}
+	}()
+	err = MountRef(ctx, mut, func(dst string, _ *mount.Mount) error {
+		p := dst
+		if !rootView {
+			p = filepath.Join(dst, v.Name)
+			if err := os.Mkdir(p, 0755); err != nil {
+				return err
+			}
+			if err := MountRef(ctx, snap, func(src string, _ *mount.Mount) error {
+				return fscopy.Copy(ctx, src, "/", dst, "/"+v.Name, fscopy.WithCopyInfo(fscopy.CopyInfo{CopyDirContents: true}))
+			}, mountRefAsReadOnly); err != nil {
+				return err
+			}
+		}
+		return os.Chtimes(p, v.Mtime, v.Mtime)
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	out, err := mut.Commit(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	mut = nil
+	if rootView {
+		return out, v.Name, nil
+	}
+	return out, "/" + v.Name, nil
 }
 
 func (r *BatteryReader) restoreGitWorkspaceImage(ctx context.Context, ws *Workspace, p *batteryWorkspace) error {
@@ -197,6 +301,21 @@ func (r *BatteryReader) restoreGitWorkspaceImage(ctx context.Context, ws *Worksp
 		tree := workspaceImageTree{snap, "/", platform}
 		if err := tree.withRoot(ctx, func(string) error { return nil }); err != nil {
 			return out, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
+		}
+		if len(p.Views) > 0 {
+			i := 0
+			if prefix == -1 {
+				i = len(p.Views) - 1
+			}
+			view, selected, err := p.Views[i].apply(ctx, snap)
+			if err != nil {
+				return out, errors.Join(err, d.OnRelease(context.WithoutCancel(ctx)))
+			}
+			if err := snap.Release(context.WithoutCancel(ctx)); err != nil {
+				return out, errors.Join(err, view.Release(context.WithoutCancel(ctx)))
+			}
+			d.SetPath(selected)
+			d.SetSnapshot(view)
 		}
 		out, err = batteryAttach(ctx, r.srv, d)
 		if err != nil {

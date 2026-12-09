@@ -19,6 +19,12 @@ func samePathInfo(
 	p1, p2 string,
 	comparison Comparison,
 ) (bool, error) {
+	if comparison == CompareArchive {
+		if f1.IsDir() && !f1.ModTime().Equal(f2.ModTime()) || isLinked(f1) || isLinked(f2) {
+			return false, nil
+		}
+		comparison = CompareContentOnMetadataMatch
+	}
 	if os.SameFile(f1, f2) {
 		return true, nil
 	}

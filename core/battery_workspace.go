@@ -26,8 +26,9 @@ type batteryWorkspace struct {
 	// Image holds the selected Git working tree, not its checkout ancestry.
 	// Overlay distinguishes a pending Changeset from a pristine workspace,
 	// even when no file changed. Git still names the exact pinned history.
-	Image   *oci.Descriptor `json:"image,omitempty"`
-	Overlay bool            `json:"overlay,omitempty"`
+	Image   *oci.Descriptor      `json:"image,omitempty"`
+	Overlay bool                 `json:"overlay,omitempty"`
+	Views   []workspaceImageView `json:"views,omitempty"` // selected directory metadata outside the image rootfs
 
 	Cwd           string              `json:"cwd"`
 	ConfigFile    string              `json:"configFile,omitempty"`
@@ -44,6 +45,16 @@ func (p *batteryWorkspace) checkBacking() error {
 	}
 	if p.Image != nil && (p.Git.Empty() || !p.Changes.Empty()) || p.Overlay && p.Image == nil {
 		return fmt.Errorf("inconsistent checkpoint workspace image and base")
+	}
+	if len(p.Views) != 0 {
+		if p.Image == nil || (len(p.Views) != 1 && !p.Overlay) || (len(p.Views) != 2 && p.Overlay) {
+			return errors.New("invalid workspace image views")
+		}
+		for _, v := range p.Views {
+			if err := v.validate(); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -199,7 +210,7 @@ func (w *BatteryWriter) workspace(ctx context.Context, obj dagql.ObjectResult[*W
 		if err != nil {
 			return nil, err
 		}
-		image, err := w.gitWorkspaceImage(ctx, pinned, ws.rootfs, overlay)
+		image, err := w.gitWorkspaceImage(ctx, pinned, ws.rootfs, overlay, &p.Views)
 		if err != nil {
 			return nil, fmt.Errorf("checkpoint workspace image: %w", err)
 		}

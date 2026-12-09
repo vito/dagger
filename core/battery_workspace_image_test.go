@@ -24,9 +24,10 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 	writer := &BatteryWriter{store: cas, required: map[digest.Digest]bool{}}
 	platform := Platform{OS: "linux", Architecture: "amd64"}
 	var image oci.Descriptor
+	var views []workspaceImageView
 	const unchanged = "unchanged"
 	populate := func(dir string) {
-		for name, val := range map[string]string{"same-size": "abc", "gone": "rm", "tree/a": "old", unchanged: "unchanged base content"} {
+		for name, val := range map[string]string{"same-size": "abc", "gone": "rm", "tree/a": "old", "touch-dir/a": "keep", "links/a": "same", "links/b": "same", unchanged: "unchanged base content"} {
 			p := filepath.Join(dir, name)
 			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0755))
 			require.NoError(t, os.WriteFile(p, []byte(val), 0644))
@@ -50,6 +51,9 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 			require.NoError(t, os.RemoveAll(filepath.Join(selected, "tree")))
 			require.NoError(t, os.WriteFile(filepath.Join(selected, "tree"), []byte("now file"), 0755))
 			require.NoError(t, os.Symlink("tree", filepath.Join(selected, "link")))
+			require.NoError(t, os.Remove(filepath.Join(selected, "links/b")))
+			require.NoError(t, os.Link(filepath.Join(selected, "links/a"), filepath.Join(selected, "links/b")))
+			require.NoError(t, os.Chtimes(filepath.Join(selected, "touch-dir"), time.Unix(42, 0), time.Unix(42, 0)))
 		})
 		dir := func(ref bkcache.ImmutableRef) dagql.ObjectResult[*Directory] {
 			d := partTestDirectory(ref, "/selected")
@@ -64,14 +68,14 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		ch, err := batteryAttach(ctx, srv, change)
 		require.NoError(t, err)
 		overlay := &WorkspaceSourceOverlay{Changes: ch}
-		_, err = writer.gitWorkspaceImage(ctx, after, before, overlay)
+		_, err = writer.gitWorkspaceImage(ctx, after, before, overlay, &views)
 		require.ErrorContains(t, err, "does not match pinned Git tree")
-		image, err = writer.gitWorkspaceImage(ctx, before, before, overlay)
+		image, err = writer.gitWorkspaceImage(ctx, before, before, overlay, &views)
 		require.NoError(t, err)
 		img, err := verifyFilesystemImage(ctx, cas, image)
 		require.NoError(t, err)
 		require.Len(t, img.chain.Layers, 2)
-		clean, err := writer.gitWorkspaceImage(ctx, before, before, nil)
+		clean, err := writer.gitWorkspaceImage(ctx, before, before, nil, new([]workspaceImageView))
 		require.NoError(t, err)
 		baseImg, err := verifyFilesystemImage(ctx, cas, clean)
 		require.NoError(t, err)
@@ -109,7 +113,7 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		require.NoError(t, err)
 		ws := &Workspace{rootfs: root, source: &WorkspaceSourceGitRef{}}
 		r := &BatteryReader{store: cas, srv: srv}
-		require.NoError(t, r.restoreGitWorkspaceImage(ctx, ws, &batteryWorkspace{Image: &image, Overlay: true}))
+		require.NoError(t, r.restoreGitWorkspaceImage(ctx, ws, &batteryWorkspace{Image: &image, Overlay: true, Views: views}))
 		pending, ok := ws.OverlayChanges()
 		require.True(t, ok)
 		require.Same(t, ws.rootfs.Self(), pending.Self().Before.Self())
@@ -118,7 +122,7 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		after, ok := pending.Self().After.Self().Snapshot.Peek()
 		require.True(t, ok)
 		contents := func(ref bkcache.ImmutableRef, name, want string) {
-			b, err := os.ReadFile(filepath.Join(testutil.Root(t, ref), name))
+			b, err := os.ReadFile(filepath.Join(testutil.Root(t, ref), "selected", name))
 			require.NoError(t, err)
 			require.Equal(t, want, string(b))
 		}
@@ -126,10 +130,24 @@ func TestBatteryWorkspaceImage(t *testing.T) {
 		contents(after, "same-size", "xyz")
 		contents(after, "tree", "now file")
 		contents(after, "link", "now file")
-		final := testutil.Root(t, after)
+		final := filepath.Join(testutil.Root(t, after), "selected")
+		info, err := os.Stat(final)
+		require.NoError(t, err)
+		require.True(t, info.ModTime().Equal(views[1].Mtime))
+		selected, ok := pending.Self().After.Self().Dir.Peek()
+		require.True(t, ok)
+		require.Equal(t, "/selected", selected)
+		a, err := os.Stat(filepath.Join(final, "links/a"))
+		require.NoError(t, err)
+		b, err := os.Stat(filepath.Join(final, "links/b"))
+		require.NoError(t, err)
+		require.True(t, os.SameFile(a, b))
+		touch, err := os.Stat(filepath.Join(final, "touch-dir"))
+		require.NoError(t, err)
+		require.True(t, touch.ModTime().Equal(time.Unix(42, 0)))
 		require.NoFileExists(t, filepath.Join(final, "gone"))
 		require.NoFileExists(t, filepath.Join(final, "sibling"))
-		info, err := os.Stat(filepath.Join(final, "tree"))
+		info, err = os.Stat(filepath.Join(final, "tree"))
 		require.NoError(t, err)
 		require.Equal(t, os.FileMode(0755), info.Mode().Perm())
 	})

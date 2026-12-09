@@ -16,4 +16,7 @@ const (
 	// inspections. Distinct backing files always count as potentially changed,
 	// even if all their metadata matches.
 	CompareInodeOnly
+	// CompareArchive preserves directory mtimes and rewrites multiply-linked
+	// files, even on a content/metadata match, to encode their link groups.
+	CompareArchive
 )
