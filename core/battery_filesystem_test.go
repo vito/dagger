@@ -134,8 +134,12 @@ func TestBatteryGitExportLifetime(t *testing.T) {
 			// Fail the CAS put after the temporary snapshot and its export chain exist.
 			require.NoError(t, os.RemoveAll(filepath.Join(checkpointDir, "blobs")))
 		}
-		_, gitErr := w.gitRef(ctx, obj)
-		_, dirErr := w.filesystem(ctx, selected)
+		// In the engine the save's operation lease remains valid until the
+		// call ends. Leaf handles and transfer leases must close earlier.
+		opCtx, endSave, err := bkcache.WithLazyLease(ctx, source.Leases)
+		require.NoError(t, err)
+		_, gitErr := w.gitRef(opCtx, obj)
+		_, dirErr := w.filesystem(opCtx, selected)
 		if fail {
 			require.ErrorIs(t, gitErr, os.ErrNotExist)
 			require.ErrorIs(t, dirErr, os.ErrNotExist)
@@ -144,12 +148,15 @@ func TestBatteryGitExportLifetime(t *testing.T) {
 			require.NoError(t, dirErr)
 		}
 		require.ElementsMatch(t, beforeLeases, transferLeases())
-		source.GC(t)
 		require.Len(t, tracker.committed, 2, "pack and selected directory")
 		for _, ref := range tracker.committed {
 			_, err := ref.Mount(ctx, true)
 			require.ErrorContains(t, err, "invalid immutable ref")
-			_, err = source.Snapshots.Stat(ctx, ref.SnapshotID())
+		}
+		require.NoError(t, endSave(ctx))
+		source.GC(t)
+		for _, ref := range tracker.committed {
+			_, err := source.Snapshots.Stat(ctx, ref.SnapshotID())
 			require.ErrorIs(t, err, errdefs.ErrNotFound)
 		}
 		require.Equal(t, before, batteryExportSessionRows(t, cache, "save"))
