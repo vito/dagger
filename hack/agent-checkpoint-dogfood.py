@@ -1,0 +1,291 @@
+"""Opt-in same-engine checkpoint acceptance test (Linux, Python 3 + git).
+
+Run ONLY in a disposable dev engine image with a private empty /var/lib/dagger
+mount and root capabilities. Runs the image's CLI and engine, binds a local
+HTTP provider, creates a fixture Git checkout. No Cloud/account/config needed.
+See --help. Build pulls the repo's pinned public Go SDK image; continuations
+run the restored static executable on scratch. No model network traffic leaves
+loopback. The control is a fresh CLI session with no user turn.
+
+For example from this repo, with DangEval:
+
+    let dev = engineDev(ws: ws).incrementSubnet
+    let b = container.from("cgr.dev/chainguard/wolfi-base")
+    let py = b.withExec(["apk", "add", "python-3.12"]).rootfs
+    let ctr = dev.container.withDirectory("/", b.rootfs.diff(py))
+      .withFile("/usr/local/bin/dagger", cli(ws: ws, source: ws.directory("/")).binary)
+      .withFile("/dogfood.py", ws.file("hack/agent-checkpoint-dogfood.py"))
+      .withMountedCache("/var/lib/dagger", cacheVolume("dogfood-" + Random.string))
+    print(ctr.withExec(["python3.12", "-u", "/dogfood.py"],
+      insecureRootCapabilities: true, disableDaggerInDagger: true).stdout)
+"""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import URLError
+from urllib.request import urlopen
+
+DEBUG = 'http://127.0.0.1:6060'
+CONSOLE = 'http://127.0.0.1:6061'
+BUILD_IMAGE = 'golang:1.27-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb'
+EDIT = 'ws = ws.withNewFile("main.go", "package main\\nfunc main() { println(\\"LANTERN-BINARY\\") }\\n")'
+BUILD = f'''let exe = container.from("{BUILD_IMAGE}")
+  .withFile("/work/main.go", ws.file("main.go"))
+  .withEnvVariable("CGO_ENABLED", "0")
+  .withExec(["go", "build", "-o", "/out", "/work/main.go"]).file("/out")
+ws = ws.withFile("out", exe)'''
+VERIFY = '''let f = ws.file("out")
+print("head=" + ws.git.head.commit)
+print("modified=" + JSON.encode(ws.git.uncommitted.modifiedPaths))
+print("added=" + JSON.encode(ws.git.uncommitted.addedPaths))
+print("mode=" + toString(f.stat.permissions))
+print("digest=" + f.digest(excludeMetadata: true))
+print(container.withFile("/out", f).withExec(["/out"]).stderr)'''
+
+
+def request(url, data=None):
+    with urlopen(url, data=data.encode() if data is not None else None, timeout=15) as r:
+        return r.read().decode('utf-8', 'replace')
+
+
+def until(probe, timeout=45):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            result = probe()
+            if result:
+                return result
+        except URLError:
+            pass
+        time.sleep(0.15)
+    raise TimeoutError(f'timed out waiting for {probe}')
+
+
+def git(*args):
+    return subprocess.check_output(['git', *args], text=True).strip()
+
+
+class Provider(BaseHTTPRequestHandler):
+    def do_POST(self):
+        try:
+            assert self.path == '/v1/chat/completions', self.path
+            state = self.server
+            assert self.headers['Authorization'] == 'Bearer ' + state.key
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            assert not body.get('stream')
+            messages = body['messages']
+            last_prompt = next(m['content'] for m in reversed(messages) if m['role'] == 'user')
+            if isinstance(last_prompt, list):
+                last_prompt = ''.join(part.get('text', '') for part in last_prompt)
+            calls = []
+            if 'Create a concise title' in last_prompt:
+                text = 'Checkpoint Dogfood'
+            else:
+                label = state.label
+                assert label in last_prompt, (label, last_prompt)
+                if state.prior:
+                    assert any(m['role'] == 'assistant' and m.get('content') == state.prior for m in messages), state.prior
+                actions = [EDIT, BUILD, VERIFY] if label == 'build' else [VERIFY]
+                if messages[-1]['role'] == 'tool':
+                    result = messages[-1]['content']
+                    print(f'tool result {label}/{state.step}: {result[:800]}', flush=True)
+                    assert not result.startswith('error:') and 'error:' not in result[:200], result
+                    if state.step == len(actions):
+                        assert f'head={state.head}' in result and 'modified=["main.go"]' in result, result
+                        assert 'added=[]' in result and 'mode=493' in result and 'LANTERN-BINARY' in result, result
+                        digest = re.search(r'digest=(\S+)', result)[1]
+                        if state.digest:
+                            assert state.digest == digest, (state.digest, digest)
+                        state.digest = digest
+                if state.step < len(actions):
+                    calls = [{'type': 'function', 'id': f'{label}-{state.step}', 'function': {'name': 'DangEval', 'arguments': json.dumps({'source': actions[state.step]})}}]
+                    text = None
+                else:
+                    text = 'VERIFIED-' + label
+                state.step += 1
+            msg = {'role': 'assistant', 'content': text}
+            if calls:
+                msg['tool_calls'] = calls
+            data = json.dumps({'id': 'dogfood', 'object': 'chat.completion', 'model': body['model'], 'choices': [{'index': 0, 'finish_reason': 'tool_calls' if calls else 'stop', 'message': msg}]}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except Exception:
+            self.server.failure = traceback.format_exc()
+            self.send_error(400, 'unexpected model exchange')
+
+
+def lifecycle():
+    return json.loads(request(DEBUG + '/debug/client-lifecycle'))
+
+
+def sample(label, pid, alive):
+    # Read actual /proc PID RSS, not Go's Sys or an entire container cgroup.
+    status = Path(f'/proc/{pid}/status')
+    def rss():
+        return int(re.search(r'^VmRSS:\s+(\d+) kB', status.read_text(), re.M)[1])
+    before = rss()
+    request(DEBUG + '/debug/gc')  # runtime.GC plus FreeOSMemory
+    heap = json.loads(request(DEBUG + '/debug/vars'))['memstats']['HeapAlloc']
+    life = lifecycle()
+    sessions = [s['session_id'] for s in life['sessions'] or []]
+    installs = life.get('result_install_sets') or {}
+    print(json.dumps(dict(label=label, engine_pid=pid, rss_before_gc_kib=before,
+                         rss_post_gc_kib=rss(), heap_post_gc_bytes=heap, sessions=sessions,
+                         records=life['records'], runtimes=life['runtimes'], dbs=life['open_client_dbs'],
+                         result_install_sets=installs)), flush=True)
+    if alive:
+        assert len(sessions) == 1 and installs[sessions[0]] > 0
+    else:
+        assert not sessions and not installs and life['records'] == life['runtimes'] == life['open_client_dbs'] == 0
+    return sessions
+
+
+def committed_turn(store, marker):
+    """Observe (never request) publication of the assistant's unique reply."""
+    for head in store.glob('heads/trace-*'):
+        revision = head.read_text().strip()
+        receipt = json.loads((store / 'revisions' / revision.split(':')[1]).read_bytes())
+        graph = json.loads(base64.b64decode(receipt['manifest']))['graph']
+        contents = (store / 'blobs' / graph.split(':')[1]).read_bytes()
+        if marker.encode() in contents:
+            print('pre-exit checkpoint', head.name, revision, marker, flush=True)
+            return head.name.removeprefix('trace-')
+
+
+def session(server, env, pid, label, trace=None):
+    server.label, server.step, server.failure = label, 0, None
+    server.key = f'fake-only-{label}'
+    args = ['dagger', 'agent'] + (['-r', trace] if trace else [])
+    with tempfile.TemporaryFile() as log:
+        p = subprocess.Popen(args, env={**env, 'OPENAI_API_KEY': server.key}, stdout=log, stderr=log)
+        def healthy():
+            if p.poll() is not None:
+                raise RuntimeError(f'{args} exited early: {p.returncode}')
+            if server.failure:
+                raise RuntimeError(server.failure)
+            return True
+        try:
+            until(lambda: healthy() and request(CONSOLE + '/toolset'))
+            if trace:
+                # The model validates the same boundary independently on the wire.
+                until(lambda: healthy() and server.prior in request(CONSOLE + '/screen'), 12)
+                print('restored UI:', server.prior, flush=True)
+            if label != 'control':
+                request(CONSOLE + '/type', label)
+                request(CONSOLE + '/key', 'enter')
+                until(lambda: healthy() and 'VERIFIED-' + label in request(CONSOLE + '/screen'), 150)
+                server.prior = 'VERIFIED-' + label
+                if not server.smoke:
+                    live_trace = until(lambda: committed_turn(Path(env['HOME']) / 'checkpoints', server.prior), 12)
+            sample(label + '-live', pid, True)
+            request(CONSOLE + '/type', '/exit')
+            try:
+                request(CONSOLE + '/key', 'enter')
+                # The console stays open after the command finishes (also see
+                # TestInitConsoleShowsCommands). Interrupt only that final view,
+                # *after* the ordinary /exit has torn down the engine session.
+                until(lambda: not lifecycle()['sessions'])
+                if p.poll() is None:
+                    p.send_signal(signal.SIGINT)
+            except (URLError, ConnectionError):
+                pass  # CLI may have already exited
+            assert p.wait(20) == 0
+        except Exception:
+            if p.poll() is None:
+                try:
+                    print('last screen:', request(CONSOLE + '/screen'), flush=True)
+                finally:
+                    p.kill()
+                    p.wait()
+            log.seek(0)
+            print('CLI tail:', log.read()[-3000:].decode(errors='replace'), flush=True)
+            raise
+        log.seek(0)
+        output = log.read().decode(errors='replace')
+    until(lambda: not lifecycle()['sessions'] and not lifecycle()['open_client_dbs'])
+    sample(label + '-released', pid, False)
+    if label != 'control':
+        m = re.search(r'dagger agent --resume ([a-f0-9]{32})', output)
+        assert m, 'no resume hint: ' + output[-1000:]
+        if not server.smoke:
+            assert m[1] == live_trace, (m[1], live_trace)
+        return m[1]
+
+
+def run(home, cycles, smoke):
+    repo = Path(home) / 'checkout'
+    repo.mkdir()
+    os.chdir(repo)
+    Path('dagger.toml').touch()
+    Path('.gitignore').write_text('/out\n')
+    Path('main.go').write_text('package main\nfunc main() {}\n')
+    git('init', '-q', '-b', 'main')
+    git('add', '.')
+    git('-c', 'user.name=test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base')
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+    server.smoke = smoke
+    server.head, server.digest, server.prior = git('rev-parse', 'HEAD'), None, None
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    cli_env = {'HOME': home, 'PATH': os.environ['PATH'], 'DAGGER_PROGRESS': 'tty',
+               'DAGGER_TUI_CONSOLE': '127.0.0.1:6061', '_EXPERIMENTAL_DAGGER_RUNNER_HOST': 'tcp://127.0.0.1:1234',
+               'OPENAI_MODEL': 'dogfood', 'OPENAI_SMALL_MODEL': 'dogfood', 'OPENAI_DISABLE_STREAMING': 'true',
+               'OPENAI_BASE_URL': f'http://127.0.0.1:{server.server_port}/v1'}
+    state_dir = Path('/var/lib/dagger')
+    if not state_dir.is_dir() or any(state_dir.iterdir()):
+        raise RuntimeError('test requires an empty disposable /var/lib/dagger mount')
+    if not smoke:
+        # Make the optional archive manager unavailable at startup. Any path
+        # using archive reconstruction rather than the receipt must fail.
+        (state_dir / 'telemetry').mkdir()
+        (state_dir / 'telemetry/archives').touch()
+    engine_env = {'PATH': os.environ['PATH'], 'HOME': home, '_DAGGER_AGENT_CHECKPOINT_DIR': home + '/checkpoints'}
+    with tempfile.TemporaryFile() as log:
+        engine = subprocess.Popen(['dagger-entrypoint.sh', '--network-name', 'dogfood', '--network-cidr', '10.90.0.0/16', '--addr', 'tcp://127.0.0.1:1234', '--debugaddr', '127.0.0.1:6060'], env=engine_env, stdout=log, stderr=log)
+        try:
+            until(lambda: request(DEBUG + '/debug/vars'), 20)
+            pid, = [int(p.parent.name) for p in Path('/proc').glob('[0-9]*/comm') if p.read_text().strip() == 'dagger-engine']
+            sample('baseline', pid, False)
+            session(server, cli_env, pid, 'control')
+            trace = session(server, cli_env, pid, 'build')
+            assert not Path('out').exists() and not git('status', '--porcelain')
+            if not smoke:
+                list_env = {k: v for k, v in cli_env.items() if k != 'DAGGER_TUI_CONSOLE'}
+                listing = subprocess.check_output(['dagger', 'agent', '-r', '--progress=plain'], env=list_env, text=True, timeout=30, stderr=subprocess.STDOUT)
+                assert re.search(rf'{trace}\s+checkpoint', listing), listing
+                print('bare -r lists checkpoint:', trace, flush=True)
+                for i in range(cycles):
+                    trace = session(server, cli_env, pid, f'resume-{i+1}', trace)
+            print('PASS', flush=True)
+        except Exception:
+            log.seek(0)
+            logs = log.read().decode(errors='replace').splitlines()
+            print('checkpoint log:', '\n'.join(s for s in logs if 'checkpoint' in s.lower())[-3500:], flush=True)
+            print('heads:', [(p.name, p.read_text()) for p in Path(home).glob('checkpoints/heads/trace-*')], flush=True)
+            print('engine tail:', '\n'.join(logs[-5:]), flush=True)
+            raise
+        finally:
+            engine.terminate()
+            engine.wait(30)
+            server.server_close()
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--cycles', type=int, default=3)
+    parser.add_argument('--smoke', action='store_true', help='test the workload only; no restore')
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as home:
+        run(home, args.cycles, args.smoke)
