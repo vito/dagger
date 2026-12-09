@@ -254,6 +254,9 @@ func TestBatterySyncSidecar(t *testing.T) {
 			uploaded += body.n
 			_ = f.Close()
 		}
+		// Even a completely staged, valid revision requires a verified publisher.
+		s.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusForbidden)
+		s.request(ctx, t, "GET", "heads/"+syncName, nil, http.StatusNotFound)
 		raw := publisher.request(ctx, t, "POST", "heads/"+syncName, bytes.NewReader(p), http.StatusOK)
 		var receipt struct {
 			Revision  digest.Digest
