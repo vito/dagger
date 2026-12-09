@@ -2,6 +2,7 @@ package core
 
 import (
 	"archive/tar"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -27,7 +28,7 @@ import (
 
 // TestWorkspaceOCILayerRecovery saves materialized files, not the Workspace
 // recipe or a Git patch. Neither a checkout nor an engine cache is a restore
-// input. Both pushes use the same disposable registry repository.
+// input. All pushes use the same disposable registry repository.
 func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *testctx.T) {
 	const host = "workspace-registry:5000"
 	const repo = "dagger/selected"
@@ -50,7 +51,7 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 	write := func(name, content string) {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0644))
 	}
-	write(".gitignore", "base.bin\nprobe.test\n")
+	write(".gitignore", "base.bin\nprobe.test\n!heap.pprof.gz\n")
 	write("go.mod", "module example.test/probe\n\ngo 1.22\n")
 	write("probe_test.go", workspaceOCIProbe)
 	write("obsolete", "old\n")
@@ -91,15 +92,19 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 		return b
 	}
 	pprof := read("heap.pprof.gz")
-	require.Equal(t, []byte{0x1f, 0x8b}, pprof[:2])
+	require.True(t, bytes.HasPrefix(pprof, []byte{0x1f, 0x8b}), "expected a gzip profile")
 	parsed, err := profile.ParseData(pprof)
 	require.NoError(t, err)
 	require.NotEmpty(t, parsed.Sample)
-	want := map[string]string{}
-	for _, file := range []string{"probe.test", "heap.pprof.gz", "base.bin"} {
+	sourceFiles, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	var paths, want []string
+	for _, entry := range sourceFiles {
+		file := entry.Name()
+		paths = append(paths, file)
 		st, err := os.Stat(filepath.Join(dir, file))
 		require.NoError(t, err)
-		want[file] = fmt.Sprintf("%s sha256=%x mode=%04o", file, sha256.Sum256(read(file)), st.Mode().Perm())
+		want = append(want, fmt.Sprintf("%s sha256=%x mode=%04o", file, sha256.Sum256(read(file)), st.Mode().Perm()))
 	}
 
 	// A new client sees the changed checkout. Apply its selected Directory
@@ -141,7 +146,7 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 		require.Equal(t, types.OCIManifestSchema1, m.MediaType)
 		return m, img
 	}
-	baseManifest, _ := inspect(baseRef)
+	baseManifest, seedImage := inspect(baseRef)
 	nextManifest, img := inspect(nextRef)
 	require.Len(t, baseManifest.Layers, 1)
 	require.Len(t, nextManifest.Layers, 2)
@@ -150,24 +155,33 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 	require.Equal(t, baseManifest.Layers[0].Size+baseManifest.Config.Size, baseUpload)
 	require.Equal(t, delta.Size+nextManifest.Config.Size, deltaUpload)
 	t.Logf("base=%s layer=%s blob upload=%d; next=%s delta=%s blob upload=%d", baseRef, baseManifest.Layers[0].Digest, baseUpload, nextRef, delta.Digest, deltaUpload)
-	layer, err := img.LayerByDigest(delta.Digest)
-	require.NoError(t, err)
-	r, err := layer.Uncompressed()
-	require.NoError(t, err)
-	defer r.Close()
-	tr := tar.NewReader(r)
-	var entries []string
-	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
+	layerEntries := func(img v1.Image, d v1.Descriptor) []string {
+		t.Helper()
+		layer, err := img.LayerByDigest(d.Digest)
 		require.NoError(t, err)
-		if path.Clean(h.Name) != "." {
-			entries = append(entries, path.Clean(h.Name))
+		r, err := layer.Uncompressed()
+		require.NoError(t, err)
+		defer r.Close()
+		tr := tar.NewReader(r)
+		var entries []string
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				return entries
+			}
+			require.NoError(t, err)
+			if path.Clean(h.Name) != "." {
+				entries = append(entries, path.Clean(h.Name))
+			}
 		}
 	}
-	require.ElementsMatch(t, []string{".wh.obsolete", "probe.test", "heap.pprof.gz"}, entries)
+	require.ElementsMatch(t, []string{".wh.obsolete", "probe.test", "heap.pprof.gz"}, layerEntries(img, delta))
+
+	// Move the mutable tag away. A consumer that falls back to the tag
+	// instead of loading the requested digest won't find the executable.
+	moved, err := name.NewTag(registryAddr+"/"+repo+":save", name.Insecure)
+	require.NoError(t, err)
+	require.NoError(t, remote.Tag(moved, seedImage, remote.WithContext(ctx), remote.WithAuth(authn.Anonymous)))
 
 	_, _, dest := startArchiveEngine(ctx, t, outer, newEngine()) // unique /var/lib/dagger
 	q = core.NewQuery(isolatedWorkspaceClient(ctx, t, dest, t.TempDir(), nil))
@@ -175,8 +189,8 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 	restored := q.Container().From(host + "/" + repo + "@" + dgst)
 	files, err := restored.Rootfs().Entries(ctx)
 	require.NoError(t, err)
-	require.ElementsMatch(t, []string{".gitignore", "go.mod", "probe_test.go", "base.bin", "heap.pprof.gz", "probe.test"}, files)
-	out, err := restored.WithExec([]string{"/probe.test", "-test.v", "-test.run=^TestRecovered$"}).Stdout(ctx)
+	require.ElementsMatch(t, paths, files)
+	out, err := restored.WithExec(append([]string{"/probe.test", "-test.v", "-test.run=^TestRecovered$"}, paths...)).Stdout(ctx)
 	require.NoError(t, err)
 	require.Contains(t, out, "--- PASS: TestRecovered")
 	for _, line := range want {
@@ -192,11 +206,11 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 	thirdRef, err := restored.WithRootfs(parent.WithChanges(edit.Changes(parent))).Publish(ctx, tag)
 	require.NoError(t, err)
 	thirdUpload := uploaded() - before
-	third, _ := inspect(thirdRef)
+	third, thirdImage := inspect(thirdRef)
 	require.Len(t, third.Layers, 3)
 	require.Equal(t, nextManifest.Layers, third.Layers[:2])
 	require.Equal(t, third.Layers[2].Size+third.Config.Size, thirdUpload)
-	require.Less(t, thirdUpload, int64(4<<10), "a tiny edit should not even repack the test binary")
+	require.ElementsMatch(t, []string{"continued.txt"}, layerEntries(thirdImage, third.Layers[2]))
 	continued, err := q.Container().From(thirdRef).File("/continued.txt").Contents(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "fresh engine\n", continued)
@@ -204,12 +218,31 @@ func (WorkspaceSuite) TestWorkspaceOCILayerRecovery(ctx context.Context, t *test
 }
 
 const workspaceOCIProbe = `package probe
-import ("crypto/sha256"; "os"; "testing")
-func TestProfile(t *testing.T) { _, err := os.ReadFile("base.bin"); if err != nil { t.Fatal(err) } }
+
+import (
+	"crypto/sha256"
+	"flag"
+	"os"
+	"testing"
+)
+
+func TestProfile(t *testing.T) {
+	if _, err := os.ReadFile("base.bin"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRecovered(t *testing.T) {
- for _, name := range []string{"probe.test", "heap.pprof.gz", "base.bin"} {
-  b, err := os.ReadFile(name); if err != nil { t.Fatal(err) }
-  st, err := os.Stat(name); if err != nil { t.Fatal(err) }
-  t.Logf("%s sha256=%x mode=%04o", name, sha256.Sum256(b), st.Mode().Perm())
- }
-}`
+	for _, name := range flag.Args() {
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := os.Stat(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s sha256=%x mode=%04o", name, sha256.Sum256(b), st.Mode().Perm())
+	}
+}
+`
