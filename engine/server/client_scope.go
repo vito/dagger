@@ -12,6 +12,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/engine"
 	"github.com/dagger/dagger/engine/slog"
 )
@@ -271,6 +272,7 @@ func (srv *Server) registerNestedClientTransportWith(
 		telemetryUnread:           telemetryUnread,
 	}
 	client := &clientRuntime{
+		valueWorkspaceLock:     core.ValueWorkspaceLockFromContext(ctx),
 		clientRecord:           record,
 		state:                  clientStateUninitialized,
 		lifecycleLeases:        make(map[uint64]clientLifecycleLeaseRecord),

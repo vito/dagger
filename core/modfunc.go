@@ -898,6 +898,13 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
+	// A cached method may return the result of an implicit tag lookup without
+	// running its body again. Separate that result just as we do the lookup.
+	if lock := ValueWorkspaceLockFromContext(ctx); lock != nil {
+		if err := req.SetImplicitInput(ctx, valueWorkspaceLockInput, dagql.String(lock.Scope)); err != nil {
+			return err
+		}
+	}
 	clientsDigest, err := fn.declaredClientsDigest(ctx)
 	if err != nil {
 		return err

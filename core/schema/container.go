@@ -1320,6 +1320,9 @@ func fromLockScope(ctx context.Context, args map[string]dagql.Input) (string, er
 	if !ok {
 		return "", fmt.Errorf("unexpected cache scope input type %T", rawCacheScope)
 	}
+	if lock := core.ValueWorkspaceLockFromContext(ctx); lock != nil {
+		return ":" + hashutil.HashStrings("fromLockScope", lock.Scope, cacheScope.String()).String(), nil
+	}
 	query, err := core.CurrentQuery(ctx)
 	if err != nil {
 		return "", err

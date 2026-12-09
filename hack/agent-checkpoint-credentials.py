@@ -387,6 +387,13 @@ class Away(Credentials):
         shutil.rmtree(alt)
 
         self.other.mkdir()
+        # Same input, different pin. A session reaching for B's lock cannot
+        # run the fixture image. Also observe reads, even if a later lookup
+        # ignores their result and the lockfile bytes never change.
+        lock = Path('dagger.lock').read_text()
+        self.other_lock = self.other / 'dagger.lock'
+        self.other_lock.write_text(re.sub(r'sha256:[a-f0-9]{64}', 'sha256:' + 'b' * 64, lock))
+        assert self.other_lock.read_text() != lock
         (self.other / 'dagger.toml').write_text(Path('dagger.toml').read_text().replace('vito/agents#' + PIN, 'other/agents#' + alt_pin))
         (self.other / 'main.go').write_text('B committed\n')
         git('-C', self.other, 'init', '-q', '-b', 'other')
@@ -405,6 +412,10 @@ class Away(Credentials):
         with lock.open('a') as f:
             f.write(f'["","oci-sha",["docker.io/library/unrelated:test"],"sha256:{image_hash}"]\n')
         self.lock = lock.read_text()
+        # This tag is not served by the registry. Only the overlay written
+        # AFTER the first resume supplies it, not the opening snapshot or B.
+        self.continued_lock = self.lock + f'["","oci-sha",["docker.io/library/alpine:receipt"],"sha256:{image_hash}"]\n'
+        self.image['unpinned'] = self.image['3.22']
         self.toml = Path('dagger.toml').read_text()
         assert git('diff', '--name-only') == 'dagger.lock'
         assert git('check-ignore', 'out') == 'out'
@@ -419,13 +430,17 @@ class Away(Credentials):
                   ('ws.file("main.go").contents', self.edit),
                   ('ws.file("out").contents', 'pending\0binary'),
                   ('ws.file("out").stat.permissions', 0o755),
-                  ('ws.file("dagger.lock").contents', self.lock),
+                  ('ws.file("dagger.lock").contents', self.lock if label == 'source' else self.continued_lock),
                   ('ws.file("dagger.toml").contents', self.toml),
                   ('ws.directory("/").exists("untracked")', False)]
         if label == 'approved':
-            actions.append(('DangEval', {'source': 'ws = ws.withNewFile("continued", "after first resume")'}, 'ws written'))
+            update = 'ws = ws.withNewFile("continued", "after first resume").withNewFile("dagger.lock", ' + json.dumps(self.continued_lock) + ')'
+            actions.append(('DangEval', {'source': update}, 'ws written'))
         if label != 'source':
             checks.append(('ws.file("continued").contents', 'after first resume'))
+            checks.append(('container.from("alpine:receipt").file("/bin/apk").contents', '#!/bin/sh\n[ "$*" = "add --no-cache git jq" ]\n'))
+        if label == 'readded':
+            checks.append(('container.from("alpine:unpinned").file("/bin/apk").contents', '#!/bin/sh\n[ "$*" = "add --no-cache git jq" ]\n'))
         verify = '\n'.join(f'print("SNAPSHOT=" + JSON.encode({expr}))' for expr, _ in checks)
         actions.append(('DangEval', {'source': verify}, [expected for _, expected in checks]))
         return actions
@@ -445,9 +460,21 @@ class Away(Credentials):
                     for root in (self.source, self.empty, self.other) if root.exists()
                     for p in (root, *root.rglob('*'))}
         before = snapshot()
+        # IN_ACCESS also detects read-only lookups; exclude our own before
+        # and after snapshots by watching only while the CLI runs.
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        assert fd >= 0 and libc.inotify_add_watch(fd, os.fsencode(self.other_lock), 1) >= 0
         try:
             yield
+            try:
+                events = os.read(fd, 4096)
+            except BlockingIOError:
+                events = b''
+            assert not events, f'{label}: CLI read B lockfile'
         finally:
+            os.close(fd)
             after = snapshot()
             changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
             assert not changed, f'{label}: CLI wrote host paths: {changed}'
