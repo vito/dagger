@@ -205,6 +205,8 @@ func TestBatteryFilesystemImage(t *testing.T) {
 	t.Run("portable tar members", func(t *testing.T) {
 		for _, hdr := range []*tar.Header{
 			{Name: "entry", Typeflag: tar.TypeFifo},
+			{Name: "nested/.Git/config", Typeflag: tar.TypeReg},
+			{Name: "entry", Typeflag: tar.TypeLink, Linkname: ".git/config"},
 			{Name: "entry", Typeflag: tar.TypeReg, PAXRecords: map[string]string{"SCHILY.xattr.user.example": "test"}},
 		} {
 			var b bytes.Buffer

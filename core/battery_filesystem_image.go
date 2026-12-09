@@ -161,6 +161,15 @@ func (verified filesystemTarSizes) verifyFilesystemImage(ctx context.Context, bl
 	return img, nil
 }
 
+func workspaceTarGitPath(name string) bool {
+	for part := range strings.SplitSeq(name, "/") {
+		if strings.EqualFold(part, ".git") {
+			return true
+		}
+	}
+	return false
+}
+
 func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, d oci.Descriptor) (rerr error) {
 	f, err := blobs.OpenBlob(ctx, d.Digest)
 	if err != nil {
@@ -223,6 +232,12 @@ func verifyFilesystemTar(ctx context.Context, blobs agentcheckpoint.BlobReader, 
 		}
 		if err != nil {
 			return fmt.Errorf("battery: invalid OCI filesystem tar: %w", err)
+		}
+		// Every layer is exported, including members a later delta removes.
+		// Apply the writer's .git exclusion to member names, not symlink
+		// values (those are data and are never followed by the writer).
+		if workspaceTarGitPath(h.Name) || h.Typeflag == tar.TypeLink && workspaceTarGitPath(h.Linkname) {
+			return errors.New("battery: raw Git metadata in workspace image")
 		}
 		for key := range h.PAXRecords {
 			if strings.HasPrefix(key, "GNU.sparse.") {
