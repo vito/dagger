@@ -103,6 +103,7 @@ func NewModFunction(
 }
 
 type CallOpts struct {
+	dispatch       *ModuleFunction // set by Call, never taken from the receiver or receipt
 	Inputs         []CallInput
 	ParentTyped    dagql.AnyResult
 	ParentFields   map[string]any
@@ -709,7 +710,7 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	agentConcurrencyKey(ctx, req)
 	if parent != nil {
 		if obj, ok := dagql.UnwrapAs[*ModuleObject](parent); ok && obj.restoredSlot != nil {
-			secret, err := obj.restoredSlot.resolve(ctx)
+			secret, err := fn.checkpointCredential(ctx, obj)
 			if err != nil {
 				return err
 			}
@@ -1138,7 +1139,9 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		}
 	}()
 
-	parentJSON, err := moduleFunctionReceiverJSON(ctx, opts)
+	receiverOpts := *opts
+	receiverOpts.dispatch = fn
+	parentJSON, err := moduleFunctionReceiverJSON(ctx, &receiverOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -1372,7 +1375,7 @@ func moduleFunctionReceiverFields(ctx context.Context, opts *CallOpts) (map[stri
 	}
 	typ := &ModuleObjectType{mod: receiver.Module, typeDef: receiver.TypeDef}
 	if slot := receiver.restoredSlot; slot != nil {
-		sec, err := slot.resolve(ctx)
+		sec, err := opts.dispatch.checkpointCredential(ctx, receiver)
 		if err != nil {
 			return nil, err
 		}

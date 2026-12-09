@@ -312,6 +312,34 @@ func (r *CheckpointSnapshotReader) prepareCredentialSlots(ctx context.Context, r
 	return nil
 }
 
+// Both call preparation and SDK conversion must check the actual function
+// being dispatched. The class name of a rewrapped receiver is not authority.
+func (fn *ModuleFunction) checkpointCredentialFor(obj *ModuleObject) (*restoredCheckpointSlot, error) {
+	if obj == nil || obj.restoredSlot == nil {
+		return nil, nil
+	}
+	if fn == nil || fn.metadata == nil || fn.mod.Self() == nil || fn.mod.Self() != obj.Module.Self() || fn.objDef == nil || fn.objDef.Name != "Contributor" {
+		return nil, errors.New("restored credential receiver requires its verified module implementation")
+	}
+	switch fn.metadata.OriginalName {
+	case "gh", "reviewComments":
+		return obj.restoredSlot, nil
+	case "comment", "updateComment", "gistSync":
+		if readonly, ok := obj.Fields["readOnlyMode"].(bool); ok && !readonly {
+			return obj.restoredSlot, nil
+		}
+	}
+	return nil, nil
+}
+
+func (fn *ModuleFunction) checkpointCredential(ctx context.Context, obj *ModuleObject) (s dagql.ObjectResult[*Secret], err error) {
+	slot, err := fn.checkpointCredentialFor(obj)
+	if err != nil || slot == nil {
+		return s, err
+	}
+	return slot.resolve(ctx)
+}
+
 // Only this incarnation of a restored receiver holds a grant. A new restore
 // always starts empty, including after a missing setting or a denial.
 type restoredCheckpointSlot struct {

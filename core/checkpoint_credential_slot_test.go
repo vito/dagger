@@ -9,6 +9,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRestoredCredentialDispatch(t *testing.T) {
+	f := newModuleOwnershipTest(t)
+	m := newTypeDefDetachedResult(t, f.dag, "verified-contributor", &Module{NameField: "contributor"})
+	other := newTypeDefDetachedResult(t, f.dag, "other-contributor", &Module{NameField: "contributor"})
+	o := &ModuleObject{Module: m, restoredSlot: &restoredCheckpointSlot{}, Fields: map[string]any{"readOnlyMode": false}}
+	fn := &ModuleFunction{mod: m, objDef: &ObjectTypeDef{Name: "Contributor"}, metadata: &Function{}}
+	for _, name := range []string{"gh", "comment", "updateComment", "gistSync", "reviewComments"} {
+		fn.metadata.OriginalName = name
+		slot, err := fn.checkpointCredentialFor(o)
+		require.NoError(t, err)
+		require.Same(t, o.restoredSlot, slot)
+	}
+	for _, name := range []string{"pushBranch", "unmount", "mount", "checkout", "agent", "readonly", "asReadOnly"} {
+		fn.metadata.OriginalName = name
+		slot, err := fn.checkpointCredentialFor(o)
+		require.NoError(t, err)
+		require.Nil(t, slot)
+	}
+	o.Fields["readOnlyMode"] = true
+	fn.metadata.OriginalName = "comment"
+	slot, err := fn.checkpointCredentialFor(o)
+	require.NoError(t, err)
+	require.Nil(t, slot)
+	fn.mod = other
+	fn.metadata.OriginalName = "gh"
+	slot, err = fn.checkpointCredentialFor(o)
+	require.Error(t, err)
+	require.Nil(t, slot)
+}
+
 func TestCheckpointConfiguredSecretVariant(t *testing.T) {
 	variant := func(token, remote string) string {
 		cfg := map[string]any{"remote": remote}
