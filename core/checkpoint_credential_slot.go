@@ -12,15 +12,80 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/util/hashutil"
+	"github.com/opencontainers/go-digest"
 )
 
 // A direct optional constructor input, not a URI or a resource handle.
 // The receipt only names the setting and its position in the receiver.
 type checkpointCredentialSlot struct {
-	Setting string `json:"setting"`
-	Field   string `json:"field"`
+	Setting string                     `json:"setting"`
+	Field   string                     `json:"field"`
+	Scope   *checkpointCredentialScope `json:"scope,omitempty"`
+}
+
+// Comparisons against keys in the new owner's config. Neither a path to
+// read, a secret locator, nor a selector for loading the owner's module.
+// The conversation may have changed workspaces since it acquired this tool.
+type checkpointCredentialScope struct {
+	Origin digest.Digest `json:"origin"`
+	Env    digest.Digest `json:"env,omitempty"`
+}
+
+func checkpointOwnerScope(ws *Workspace) *checkpointCredentialScope {
+	origin := WorkspaceOrigin(ws)
+	if origin == "" {
+		return nil
+	}
+	s := &checkpointCredentialScope{Origin: digest.FromString(origin)}
+	if env := ws.SelectedEnv(); env != "" {
+		s.Env = digest.FromString(env)
+	}
+	return s
+}
+
+func (s *checkpointCredentialScope) valid() bool {
+	return s != nil && s.Origin.Validate() == nil && s.Origin.Algorithm() == digest.SHA256 && (s.Env == "" || s.Env.Validate() == nil && s.Env.Algorithm() == digest.SHA256)
+}
+
+func (s *checkpointCredentialScope) address(cfg *workspace.UserConfig) (string, error) {
+	if cfg == nil {
+		return "", nil
+	}
+	var match *workspace.UserWorkspaceOverlay
+	for key, overlay := range cfg.Workspaces {
+		origin := workspace.NormalizeGitRemote(key)
+		if origin != "" && digest.FromString(origin) == s.Origin {
+			if match != nil {
+				return "", errors.New("ambiguous workspace credential scope")
+			}
+			match = &overlay
+		}
+	}
+	return s.overlayAddress(match)
+}
+
+func (s *checkpointCredentialScope) overlayAddress(overlay *workspace.UserWorkspaceOverlay) (string, error) {
+	if overlay == nil {
+		return "", nil
+	}
+	settings := maps.Clone(overlay.Modules["contributor"].Settings)
+	for env, e := range overlay.Env {
+		if digest.FromString(env) == s.Env {
+			if settings == nil {
+				settings = map[string]any{}
+			}
+			maps.Copy(settings, e.Modules["contributor"].Settings)
+			break
+		}
+	}
+	addr, ok := directCheckpointSecret(settings, "githubToken")
+	if !ok {
+		return "", errors.New("invalid owner credential setting")
+	}
+	return addr, nil
 }
 
 // Dang's private field layout is not part of GraphQL's type information.
@@ -120,18 +185,23 @@ func checkpointSecretSetting(m *Module) (slot, addr string, ok bool) {
 	if slot != "githubToken" || !checkpointContributorLayout(m) {
 		return "", "", false
 	}
-	for k, v := range m.WorkspaceConfig {
+	addr, ok = directCheckpointSecret(m.WorkspaceConfig, slot)
+	return slot, addr, ok
+}
+
+func directCheckpointSecret(settings map[string]any, slot string) (addr string, ok bool) {
+	for k, v := range settings {
 		if !strings.EqualFold(k, slot) {
 			continue
 		}
 		s, yes := v.(string)
 		scheme, path, _ := strings.Cut(s, "://")
 		if !yes || addr != "" || path == "" || strings.Contains(s, "?") || (scheme != "cmd" && scheme != "file" && scheme != "env") {
-			return "", "", false
+			return "", false
 		}
 		addr = s
 	}
-	return slot, addr, true
+	return addr, true
 }
 
 // Recognize exactly the normal workspace asModule options. If a new option
@@ -203,7 +273,17 @@ func sourceCheckpointSlot(ctx context.Context, obj dagql.AnyObjectResult) (*chec
 		return nil, nil
 	}
 	fn := &ModuleFunction{mod: m.Module, objDef: main, metadata: ctor}
-	if proof != fn.newUserDefault(arg.Self(), addr).constructorSecretSlot(ctx) {
+	q, err := CurrentQuery(ctx)
+	if err != nil {
+		return nil, nil
+	}
+	ws, err := q.Server.CurrentWorkspace(ctx)
+	if err != nil || ws == nil || proof != fn.newUserDefault(arg.Self(), addr).constructorSecretSlot(ctx, ws) {
+		return nil, nil
+	}
+	scope := checkpointOwnerScope(ws)
+	ownerAddr, err := scope.overlayAddress(ws.UserConfigOverlay())
+	if err != nil || ownerAddr != addr {
 		return nil, nil
 	}
 	var row uint64
@@ -225,7 +305,7 @@ func sourceCheckpointSlot(ctx context.Context, obj dagql.AnyObjectResult) (*chec
 		}
 		id, err := s.ID()
 		if err == nil && id != nil && id.EngineResultID() == row {
-			return &checkpointCredentialSlot{setting, name}, s.Self()
+			return &checkpointCredentialSlot{Setting: setting, Field: name, Scope: scope}, s.Self()
 		}
 	}
 	return nil, nil
@@ -278,6 +358,17 @@ func (r *CheckpointSnapshotReader) prepareCredentialSlots(ctx context.Context, r
 			}
 			if p.Credential.Field != "token" || p.Credential.Setting != "githubToken" || p.Module.Name != "contributor" {
 				return errors.New("unsupported configured credential layout")
+			}
+			if p.Module.Captured != nil {
+				// moduleObject checks the actual captured implementation, layout
+				// and empty field; no destination discovery or host reads here.
+				if !p.Credential.Scope.valid() {
+					return errors.New("invalid captured credential scope")
+				}
+				continue
+			}
+			if p.Credential.Scope != nil {
+				return errors.New("unexpected scope on legacy credential slot")
 			}
 			slots[p.Module.Name] = p.Credential.Setting
 			r.opening.slots = slots
@@ -337,14 +428,28 @@ func (fn *ModuleFunction) checkpointCredential(ctx context.Context, obj *ModuleO
 	if err != nil || slot == nil {
 		return s, err
 	}
-	return slot.resolve(ctx)
+	return slot.resolve(ctx, fn)
+}
+
+type checkpointDispatchKey struct{}
+
+// RestoredCredentialRequester identifies the verified function actually
+// receiving the held Secret. Ordinary binding/recipe loads have no such
+// requester: the module driving the agent loop is not its tool module.
+func RestoredCredentialRequester(ctx context.Context) (dagql.ObjectResult[*Module], string) {
+	if fn, ok := ctx.Value(checkpointDispatchKey{}).(*ModuleFunction); ok {
+		return fn.mod, fn.objDef.Name + "." + fn.metadata.OriginalName
+	}
+	return dagql.ObjectResult[*Module]{}, ""
 }
 
 // Only this incarnation of a restored receiver holds a grant. A new restore
 // always starts empty, including after a missing setting or a denial.
 type restoredCheckpointSlot struct {
 	slot                  checkpointCredentialSlot
-	addr                  string
+	legacy                bool
+	addr                  string // only legacy exact-installation receipts
+	missing               bool   // freeze absence too: call key and SDK conversion must agree
 	mu                    sync.Mutex
 	session, owner, agent string
 	secret                dagql.ObjectResult[*Secret]
@@ -355,8 +460,8 @@ func (s *restoredCheckpointSlot) current() *Secret {
 	defer s.mu.Unlock()
 	return s.secret.Self()
 }
-func (s *restoredCheckpointSlot) resolve(ctx context.Context) (out dagql.ObjectResult[*Secret], err error) {
-	if s.addr == "" {
+func (s *restoredCheckpointSlot) resolve(ctx context.Context, fn *ModuleFunction) (out dagql.ObjectResult[*Secret], err error) {
+	if s.legacy && s.addr == "" {
 		return out, nil
 	}
 	q, err := CurrentQuery(ctx)
@@ -367,20 +472,36 @@ func (s *restoredCheckpointSlot) resolve(ctx context.Context) (out dagql.ObjectR
 	if !ok || agent.Self() == nil {
 		return out, errors.New("restored credential requires an agent")
 	}
-	md, err := q.NonModuleParentClientMetadata(ctx)
+	md, err := q.SecretOwnerMetadata(ctx)
 	if err != nil {
 		return out, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.secret.Self() != nil {
+	if s.secret.Self() != nil || s.missing {
 		if md.SessionID != s.session || md.ClientID != s.owner || agent.Self().Handle != s.agent {
 			return out, errors.New("restored credential belongs to another caller")
 		}
 		return s.secret, nil
 	}
+	addr := s.addr
+	if !s.legacy {
+		cfg, err := ReadClientUserConfig(ctx, q, md)
+		if err != nil {
+			return out, errors.New("restored credential owner config unavailable")
+		}
+		addr, err = s.slot.Scope.address(cfg)
+		if err != nil {
+			return out, err
+		}
+		if addr == "" {
+			s.missing, s.session, s.owner, s.agent = true, md.SessionID, md.ClientID, agent.Self().Handle
+			return out, nil
+		}
+	}
 	err = q.WithHostlessClient(ctx, func(child context.Context) error {
 		child = ContextWithRestoredBindingLoad(AgentToContext(child, agent))
+		child = context.WithValue(child, checkpointDispatchKey{}, fn)
 		deps, err := q.DefaultDeps(child)
 		if err != nil {
 			return err
@@ -389,11 +510,11 @@ func (s *restoredCheckpointSlot) resolve(ctx context.Context) (out dagql.ObjectR
 		if err != nil {
 			return err
 		}
-		if err = srv.Select(child, srv.Root(), &out, dagql.Selector{Field: "secret", Args: []dagql.NamedInput{{Name: "uri", Value: dagql.String(s.addr)}}}); err != nil {
+		if err = srv.Select(child, srv.Root(), &out, dagql.Selector{Field: "secret", Args: []dagql.NamedInput{{Name: "uri", Value: dagql.String(addr)}}}); err != nil {
 			return err
 		}
 		held, err := resolveSessionSecret(child, out.Self())
-		if err != nil || held == nil || !held.PlaintextHeld || held.URIVal != s.addr {
+		if err != nil || held == nil || !held.PlaintextHeld || held.URIVal != addr {
 			return errors.New("restored credential not approved")
 		}
 		return nil

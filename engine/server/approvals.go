@@ -155,6 +155,15 @@ func (srv *Server) requestApproval(ctx context.Context, client, owner *clientRun
 		module:  resolvedModuleLoadIdentity(requester.module),
 		subject: spec.Subject,
 	}
+	if spec.Kind == approvalKindSecret && core.IsRestoredBindingLoad(ctx) {
+		if mod, fn := core.RestoredCredentialRequester(ctx); mod.Self() != nil {
+			requester.module, requester.function = mod, fn
+			// Keep these local grants distinct from a normal module read (or
+			// an unattributed recipe load) in this same session.
+			key.module = resolvedModuleLoadIdentity(mod)
+			key.kind = "restored-tool-secret"
+		}
+	}
 	action := spec.Action
 	if action == "" {
 		action = spec.Question

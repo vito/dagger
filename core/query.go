@@ -149,6 +149,10 @@ type Server interface {
 	// IsRestoredBindingLoad): no approval carries over a resume.
 	AuthorizeSecret(context.Context, string) (*engine.ClientMetadata, error)
 
+	// The host whose user config supplies a destination credential setting.
+	// This is the owner AuthorizeSecret would ask, not an approval to read it.
+	SecretOwnerMetadata(context.Context) (*engine.ClientMetadata, error)
+
 	// AuthorizeHostSocket returns the trusted owner whose host
 	// Host.unixSocket(path:) forwards its socket from, once the owner
 	// approved it for the agent driving a client that has no host of its

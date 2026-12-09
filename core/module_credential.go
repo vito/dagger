@@ -3,12 +3,44 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 	"strings"
 
+	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
 	"github.com/dagger/dagger/engine"
 	"github.com/opencontainers/go-digest"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+// ReadClientUserConfig reads only the config file declared by the given
+// host client. The caller must resolve that client's metadata independently
+// of any settings, paths or other inputs provided by a module or checkpoint.
+func ReadClientUserConfig(ctx context.Context, query *Query, hostMD *engine.ClientMetadata) (*workspace.UserConfig, error) {
+	if hostMD.UserConfigPath == "" {
+		return nil, nil
+	}
+	hostCtx := engine.ContextWithClientMetadata(ctx, hostMD)
+	bk, err := query.Engine(hostCtx)
+	if err != nil {
+		return nil, fmt.Errorf("engine client: %w", err)
+	}
+	data, err := bk.ReadCallerHostFile(hostCtx, hostMD.UserConfigPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || status.Code(err) == codes.NotFound {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("reading user config %s: %w", hostMD.UserConfigPath, err)
+	}
+	cfg, err := workspace.ParseUserConfig(data)
+	if err != nil {
+		return nil, fmt.Errorf("parsing user config %s: %w", hostMD.UserConfigPath, err)
+	}
+	return cfg, nil
+}
 
 // A comparison on a constructor call, not a property of a content-addressed
 // Secret. An explicitly supplied Secret can have exactly the same handle.
@@ -52,13 +84,13 @@ func (ud *UserDefault) configuredSecretProof(ctx context.Context, srv *dagql.Ser
 	if err != nil || sealed.InertAttachables {
 		return ""
 	}
-	return ud.constructorSecretSlot(ctx)
+	return ud.constructorSecretSlot(ctx, nil)
 }
 
 // The address must be the single direct workspace setting, not an artifact
 // recipe, .env expansion, fallback or cacheKey alias. No locator, locator
 // hash, token, resource handle or approval contributes to the stamp.
-func (ud *UserDefault) constructorSecretSlot(ctx context.Context) string {
+func (ud *UserDefault) constructorSecretSlot(ctx context.Context, ws *Workspace) string {
 	m := ud.Function.mod.Self()
 	src := m.GetSource()
 	if src == nil || src.Kind != ModuleSourceKindGit || src.Git == nil || !IsFullGitSHA(src.Git.Commit) || src.SDK == nil || src.SDK.Source != "dang" || src.SDK.Debug || src.Entrypoint != nil || !m.Definition.Valid || !m.ContextSource.Valid || m.ContextSource.Value.Self() != src {
@@ -86,16 +118,19 @@ func (ud *UserDefault) constructorSecretSlot(ctx context.Context) string {
 	if matches != 1 || path == "" || strings.Contains(ud.UserInput, "?") || (scheme != "env" && scheme != "file" && scheme != "cmd") {
 		return ""
 	}
-	q, err := CurrentQuery(ctx)
-	if err != nil {
-		return ""
+	// Bind to the constructor's original workspace context, independently of
+	// any workspace selected by the agent or a subsequent CLI session.
+	if ws == nil {
+		q, err := CurrentQuery(ctx)
+		if err != nil {
+			return ""
+		}
+		ws, err = q.Server.CurrentWorkspace(ctx)
+		if err != nil {
+			return ""
+		}
 	}
-	// fn.mod is the installation whose constructor is executing. Tools of
-	// a value workspace need not also be served as fields on its owner's
-	// CLI schema. This labels the call, not a destination grant: a restore
-	// must match its independently selected installation before asking.
-	ws, err := q.Server.CurrentWorkspace(ctx)
-	if err != nil || WorkspaceOrigin(ws) == "" {
+	if WorkspaceOrigin(ws) == "" {
 		return ""
 	}
 	// Observe only attached identities; never force another filesystem read.

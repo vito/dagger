@@ -65,6 +65,10 @@ func (*mockServer) AuthorizeGitRead(context.Context, string) (*engine.ClientMeta
 	panic("unexpected AuthorizeGitRead")
 }
 
+func (*mockServer) SecretOwnerMetadata(ctx context.Context) (*engine.ClientMetadata, error) {
+	return engine.ClientMetadataFromContext(ctx)
+}
+
 func (*mockServer) AuthorizeSecret(context.Context, string) (*engine.ClientMetadata, error) {
 	return nil, nil
 }

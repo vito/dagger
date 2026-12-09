@@ -358,7 +358,25 @@ func (r *CheckpointSnapshotReader) moduleObject(ctx context.Context, payload *ch
 		if err := verifyCheckpointContributor(ctx, srv, mod, fields, true); err != nil {
 			return nil, err
 		}
-		value.restoredSlot = &restoredCheckpointSlot{slot: *slot, addr: addr}
+		binding := &restoredCheckpointSlot{slot: *slot}
+		if payload.Module.Captured != nil {
+			if addr != "" || !slot.Scope.valid() {
+				return nil, fmt.Errorf("invalid captured credential slot")
+			}
+		} else {
+			// Legacy receipts selected the destination installation by exact
+			// match. Preserve that behavior for this opening; a subsequent
+			// save carries only the matched scope, never its current URI.
+			if slot.Scope != nil || r.opening == nil {
+				return nil, fmt.Errorf("invalid legacy credential slot")
+			}
+			binding.legacy, binding.addr = true, addr
+			binding.slot.Scope = checkpointOwnerScope(r.opening.value.Self())
+			if binding.slot.Scope == nil {
+				return nil, fmt.Errorf("missing legacy credential workspace")
+			}
+		}
+		value.restoredSlot = binding
 	}
 	frame := &dagql.ResultCall{Kind: dagql.ResultCallKindSynthetic, SyntheticOp: "checkpointModuleObject", Type: dagql.NewResultCallType(value.Type()), Module: provenance, Args: []*dagql.ResultCallArg{{Name: "instance", Value: &dagql.ResultCallLiteral{Kind: dagql.ResultCallLiteralKindString, StringValue: rand.Text()}}}}
 	detached, err := dagql.NewObjectResultForCall(value, srv, frame)

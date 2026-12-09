@@ -39,6 +39,56 @@ func TestRestoredCredentialDispatch(t *testing.T) {
 	require.Nil(t, slot)
 }
 
+func TestCheckpointSavedCredentialScope(t *testing.T) {
+	// The captured workspace is not the one selected by the restoring CLI.
+	ws := &Workspace{userConfigKey: "example.org/original", selectedEnv: "work"}
+	scope := checkpointOwnerScope(ws)
+	require.True(t, scope.valid())
+	cfg, err := workspace.ParseUserConfig([]byte(`
+[workspaces."example.org/new-checkout".modules.contributor.settings]
+githubToken = "env://WRONG_WORKSPACE"
+[workspaces."https://example.org/original.git".modules.contributor]
+source = "./unrelated-new-module"
+pin = "different-version"
+[workspaces."https://example.org/original.git".modules.contributor.settings]
+githubToken = "env://OWNER_DEFAULT"
+[workspaces."https://example.org/original.git".env.work.modules.contributor.settings]
+githubToken = "cmd://owner-work-provider"
+`))
+	require.NoError(t, err)
+	addr, err := scope.address(cfg)
+	require.NoError(t, err)
+	require.Equal(t, "cmd://owner-work-provider", addr)
+	ws.selectedEnv = "other"
+	addr, err = checkpointOwnerScope(ws).address(cfg)
+	require.NoError(t, err)
+	require.Equal(t, "env://OWNER_DEFAULT", addr)
+
+	wire, err := json.Marshal(checkpointCredentialSlot{Setting: "githubToken", Field: "token", Scope: scope})
+	require.NoError(t, err)
+	require.NotContains(t, string(wire), "provider")
+	require.NotContains(t, string(wire), "example.org")
+	require.NotContains(t, string(wire), "work")
+	var next checkpointCredentialSlot
+	require.NoError(t, json.Unmarshal(wire, &next))
+	require.Equal(t, scope, next.Scope)
+	// Missing settings remain optional; malformed/ambiguous owner settings
+	// do not fall through to a default provider or another workspace.
+	addr, err = scope.address(nil)
+	require.NoError(t, err)
+	require.Empty(t, addr)
+	cfg.Workspaces["example.org/original"] = workspace.UserWorkspaceOverlay{}
+	_, err = scope.address(cfg)
+	require.ErrorContains(t, err, "ambiguous")
+	delete(cfg.Workspaces, "https://example.org/original.git")
+	addr, err = scope.address(cfg)
+	require.NoError(t, err)
+	require.Empty(t, addr)
+	cfg.Workspaces["example.org/original"] = workspace.UserWorkspaceOverlay{Modules: map[string]workspace.EnvModuleOverlay{"contributor": {Settings: map[string]any{"githubToken": "https://not-a-secret"}}}}
+	_, err = scope.address(cfg)
+	require.ErrorContains(t, err, "invalid owner credential")
+}
+
 func TestCheckpointConfiguredSecretVariant(t *testing.T) {
 	variant := func(token, remote string) string {
 		cfg := map[string]any{"remote": remote}
