@@ -803,8 +803,9 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 
 		// Process user-defined user defaults for objects (and lists of objects)
 		type userDefaultArgInput struct {
-			argName string
-			val     dagql.Input
+			argName         string
+			val             dagql.Input
+			credentialProof string
 		}
 		userDefaultVals := make([]*userDefaultArgInput, len(userDefaults))
 		for i, userDefault := range userDefaults {
@@ -814,9 +815,16 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 					return err
 				}
 				arg := userDefault.Arg
+				var proof string
+				if fn.metadata.Name == "" && arg.TypeDef.Self().ToType().Name() == "Secret" {
+					if stamp, addr, ok := installedSecretSlot(ctx, fn.mod, arg.Name); ok && addr == userDefault.UserInput {
+						proof = stamp.String()
+					}
+				}
 				userDefaultVals[i] = &userDefaultArgInput{
-					argName: arg.Name,
-					val:     input,
+					credentialProof: proof,
+					argName:         arg.Name,
+					val:             input,
 				}
 				return nil
 			})
@@ -846,6 +854,14 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 		for _, arg := range userDefaultVals {
 			if arg != nil {
+				// Record the route on this call, never on a shared Secret row.
+				// Explicit arguments (even the very same ID) did not go through
+				// this branch. This is not evidence about the function's result.
+				if arg.credentialProof != "" {
+					if err := req.SetImplicitInput(ctx, configuredSecretInput+arg.argName, dagql.String(arg.credentialProof)); err != nil {
+						return err
+					}
+				}
 				args[arg.argName] = dagql.Opt(arg.val)
 				if err := req.SetArgInput(ctx, arg.argName, dagql.Opt(arg.val), false); err != nil {
 					return err
