@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -52,6 +53,51 @@ func TestRotationCutIsPerRequest(t *testing.T) {
 	_, err = w.flush(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, []bool{true, false}, cuts)
+}
+
+// Model the worker selecting the flush request while an ordinary wake is
+// ready. Driving that choice directly avoids racing a goroutine's select.
+func TestRotationCutPendingWake(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		before, during, reject, wantWake bool
+	}{
+		{"rejected with pending change", true, false, true, true},
+		{"accepted covers pending change", true, false, false, false},
+		{"accepted with later change", true, true, false, true},
+		{"rejected with both changes", true, true, true, true},
+		{"rejected without change", false, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &agentCheckpointWriter{wake: make(chan struct{}, 1)}
+			if tc.before {
+				w.notify()
+			}
+			save := func(ctx context.Context, _ digest.Digest) (string, error) {
+				if strict, _ := ctx.Value(rotationCutKey{}).(bool); strict {
+					if tc.during {
+						w.notify()
+					}
+					if tc.reject {
+						return "", errors.New("unsafe to rotate")
+					}
+					return "approved", nil
+				}
+				return "ordinary", nil
+			}
+			req := checkpointRequest{reply: make(chan checkpointResult, 1), rotation: true}
+			cut := w.takeCut(t.Context(), req, "", save)
+			require.Equal(t, tc.reject, cut.err != nil)
+			select {
+			case <-w.wake:
+				require.True(t, tc.wantWake)
+				ordinary := w.takeCut(t.Context(), checkpointRequest{}, digest.Digest(cut.revision), save)
+				require.Equal(t, checkpointResult{revision: "ordinary"}, ordinary)
+			default:
+				require.False(t, tc.wantWake, "ordinary checkpoint notification lost")
+			}
+		})
+	}
 }
 
 func TestCheckpointTeardownDeadline(t *testing.T) {

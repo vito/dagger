@@ -177,10 +177,7 @@ func flushAgentCheckpoint(ctx context.Context, q *Query, rotation bool) (string,
 func (ars *AgentRuntimes) notifyCheckpoint() {
 	if ars != nil {
 		if w := ars.checkpoint.Load(); w != nil {
-			select {
-			case w.wake <- struct{}{}:
-			default:
-			}
+			w.notify()
 		}
 	}
 }
@@ -218,44 +215,20 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 		defer release()
 		var fenced error
 		for ctx.Err() == nil {
-			var reply chan checkpointResult
-			saveCtx := ctx
+			var req checkpointRequest // zero for an automatic cut
 			select {
 			case <-ctx.Done():
 				return
 			case <-w.wake:
-			case req := <-w.requests:
-				reply = req.reply
-				if req.rotation {
-					saveCtx = context.WithValue(ctx, rotationCutKey{}, true)
-				}
-				// This fresh cut also covers notifications already queued. A
-				// notification arriving during the cut stays pending as usual.
-				select {
-				case <-w.wake:
-				default:
-				}
+			case req = <-w.requests:
 			}
 			if fenced != nil {
-				if reply != nil {
-					reply <- checkpointResult{err: fenced}
+				if req.reply != nil {
+					req.reply <- checkpointResult{err: fenced}
 				}
 				continue
 			}
-			var result checkpointResult
-			for {
-				result.revision, result.err = save(saveCtx, prev)
-				if !errors.Is(result.err, errCheckpointBusy) {
-					break
-				}
-				// Merely observing a dormant agent can briefly hold its mutex;
-				// that reader won't send a transition when it unlocks.
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(20 * time.Millisecond):
-				}
-			}
+			result := w.takeCut(ctx, req, prev, save)
 			if result.err == nil {
 				prev = digest.Digest(result.revision)
 			} else {
@@ -266,12 +239,51 @@ func newAgentCheckpointWriter(base context.Context, name string, prev digest.Dig
 				}
 				slog.Debug("automatic agent checkpoint not committed", "name", name, "error", result.err)
 			}
-			if reply != nil {
-				reply <- result
+			if req.reply != nil {
+				req.reply <- result
 			}
 		}
 	}()
 	return w
+}
+
+func (w *agentCheckpointWriter) notify() {
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (w *agentCheckpointWriter) takeCut(ctx context.Context, req checkpointRequest, prev digest.Digest, save func(context.Context, digest.Digest) (string, error)) checkpointResult {
+	if req.rotation {
+		ctx = context.WithValue(ctx, rotationCutKey{}, true)
+	}
+	// Coalesce notifications queued before the flush, never ones arriving
+	// during it. A rejected strict cut does not cover an ordinary wake.
+	var pending bool
+	if req.reply != nil {
+		select {
+		case <-w.wake:
+			pending = true
+		default:
+		}
+	}
+	for {
+		rev, err := save(ctx, prev)
+		if !errors.Is(err, errCheckpointBusy) {
+			if pending && req.rotation && err != nil {
+				w.notify()
+			}
+			return checkpointResult{revision: rev, err: err}
+		}
+		// Merely observing a dormant agent can briefly hold its mutex;
+		// that reader won't send a transition when it unlocks.
+		select {
+		case <-ctx.Done():
+			return checkpointResult{err: ctx.Err()}
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 // Flush takes a fresh cut after any save already in flight. A prior receipt
