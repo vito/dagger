@@ -14,6 +14,6 @@ func installAgentCheckpointDiscovery(srv *dagql.Server) {
 		}).DoNotCache("lists current local checkpoint heads").Reevaluate(),
 		dagql.Func("__agentCheckpointAgents", func(ctx context.Context, q *core.Query, _ struct{}) (dagql.ObjectResultArray[*core.Agent], error) {
 			return core.AgentCheckpointAgents(ctx, q)
-		}).DoNotCache("reads the destination session registry").Reevaluate(),
+		}).View(AfterVersion("v1.0.0-0")).DoNotCache("reads the destination session registry").Reevaluate(),
 	}.Install(srv)
 }
