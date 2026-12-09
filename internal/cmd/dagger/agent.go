@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -94,7 +95,8 @@ Use /help for everyday commands and advanced options.`,
 		// too: the history it shows, read from the archive on demand, is
 		// read through whichever session is connected, rejoining a closed
 		// one (commandEngine.archiveConn).
-		reconnectable := agentIdleDisconnect > 0 && (!listArchives || pickArchive) && !agentListMode
+		rotateTurns := agentRotateTurns(os.Getenv("_DAGGER_AGENT_ROTATE_TURNS"))
+		reconnectable := (agentIdleDisconnect > 0 || rotateTurns > 0) && (!listArchives || pickArchive) && !agentListMode
 		err = withReconnectableEngine(
 			cmd.Context(), params, reconnectable,
 			func(ctx context.Context, eng *commandEngine) error {
@@ -164,6 +166,7 @@ Use /help for everyday commands and advanced options.`,
 					generateSessionTitle: true,
 					engine:               eng,
 					idleDisconnect:       agentIdleDisconnect,
+					rotateTurns:          rotateTurns,
 					exitedResumable: func(traceID string) {
 						current := eng.Client()
 						if current == nil {

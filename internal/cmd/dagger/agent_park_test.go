@@ -1,12 +1,62 @@
 package daggercmd
 
 import (
+	"fmt"
 	"testing"
 	"time"
+
+	"dagger.io/dagger"
 
 	"github.com/dagger/dagger/engine/agentcontrol"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAgentRotateTurns(t *testing.T) {
+	for _, v := range []string{"", "0", "-1", "never", "999999999999999999999999"} {
+		require.Zero(t, agentRotateTurns(v))
+	}
+	require.Equal(t, 10, agentRotateTurns("10"))
+	p := &agentParker{rotateTurns: 10, active: 1, engine: &commandEngine{}}
+	for range 9 {
+		p.completedTurn()
+	}
+	p.leave()
+	require.Nil(t, p.timer, "idle disabled and not due")
+	h := &shellCallHandler{parker: p}
+	release := h.reserveRotationWork()
+	leave, err := p.enter(t.Context())
+	require.NoError(t, err)
+	p.completedTurn()
+	leave()
+	require.Nil(t, p.timer, "an already scheduled async edit holds the session open")
+	release()
+	require.NotNil(t, p.timer, "last admission schedules the due rotation even with idle disabled")
+	p.stop()
+}
+
+func TestCheckRotationRoster(t *testing.T) {
+	const route = `{"model":"local","provider":"openai","reasoningEffort":"low"}`
+	for _, tc := range []struct {
+		state, route string
+		safe         bool
+	}{
+		{"IDLE", route, true}, {"RUNNING", route, false}, {"PAUSED", route, false}, {"FAILED", route, false}, {"STOPPED", route, false},
+		{"IDLE", `{ "model":"other","provider":"openai","reasoningEffort":"low" }`, false},
+		{"IDLE", `{ "model":"local","provider":"other","reasoningEffort":"low" }`, false},
+		{"IDLE", `{ "model":"local","provider":"openai","reasoningEffort":"high" }`, false},
+	} {
+		dag := checkpointTestClient(t, func(req dagger.Request) (int, string) {
+			require.Contains(t, req.Query, "__agentCheckpointAgents")
+			return 200, fmt.Sprintf(`{"data":{"default":%s,"agents":[{"state":"IDLE","snapshot":%s},{"state":%q,"snapshot":%s}]}}`, route, route, tc.state, tc.route)
+		})
+		err := checkRotationRoster(t.Context(), dag)
+		if tc.safe {
+			require.NoError(t, err)
+		} else {
+			require.Error(t, err)
+		}
+	}
+}
 
 type fakeAgentControl struct {
 	agents []agentcontrol.Agent

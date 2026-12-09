@@ -1495,6 +1495,7 @@ type interactivePromptModeOpts struct {
 	// input (see agentParker).
 	engine         *commandEngine
 	idleDisconnect time.Duration
+	rotateTurns    int
 }
 
 func newInteractivePromptHandler(dag *dagger.Client, opts interactivePromptModeOpts) *shellCallHandler {
@@ -1590,8 +1591,7 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 	if checkpoints {
 		handler.llmSession.checkpointBaselines = true
 	}
-	if parker := newAgentParker(ctx, opts.engine, handler, opts.idleDisconnect); parker != nil {
-		parker.checkpoints = checkpoints
+	if parker := newAgentParker(ctx, opts.engine, handler, opts.idleDisconnect, opts.rotateTurns, checkpoints); parker != nil {
 		handler.parker = parker
 		parker.start()
 	}

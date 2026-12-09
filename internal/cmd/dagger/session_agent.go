@@ -1313,7 +1313,9 @@ func (a *sessionAgent) scheduleUIRefresh() {
 	}
 	a.refreshInFlight = true
 	a.refreshL.Unlock()
+	release := a.session.shell.reserveRotationWork()
 	go func() {
+		defer release()
 		for {
 			a.refreshUIFromRuntime()
 			a.refreshL.Lock()

@@ -566,7 +566,9 @@ func (h *shellCallHandler) QueuedPromptSummary() string {
 // nil error means the frontend may load the branched-from prompt's text.
 func (h *shellCallHandler) BranchFromID(ctx context.Context, encodedID string, summary idtui.BranchSummary) func() error {
 	target, err := h.focusedConversation()
+	release := h.reserveRotationWork()
 	return func() error {
+		defer release()
 		leave, enterErr := h.enterEngine(ctx)
 		if enterErr != nil {
 			return enterErr
@@ -624,7 +626,9 @@ func (h *shellCallHandler) EditFromID(ctx context.Context, encodedID string) fun
 	if target == nil {
 		return func() error { return fmt.Errorf("no LLM session active") }
 	}
+	release := h.reserveRotationWork()
 	return func() error {
+		defer release()
 		leave, err := h.enterEngine(ctx)
 		if err != nil {
 			return err
@@ -995,6 +999,9 @@ func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptI
 			}
 			_, selected := target.llmSnapshot()
 			h.noteModel(selected.Model)
+			if h.parker != nil {
+				h.parker.completedTurn()
+			}
 			return nil
 		}
 	}
@@ -1371,7 +1378,9 @@ func (h *shellCallHandler) ReactToInput(ctx context.Context, ev uv.KeyPressEvent
 // withEngine wraps a key's asynchronous work in enterEngine: work that reaches
 // the engine reconnects a session closed while idle, and holds it open.
 func (h *shellCallHandler) withEngine(ctx context.Context, work func()) func() {
+	release := h.reserveRotationWork()
 	return func() {
+		defer release()
 		leave, err := h.enterEngine(ctx)
 		if err != nil {
 			slog.Error("could not reconnect to the engine", "error", err)

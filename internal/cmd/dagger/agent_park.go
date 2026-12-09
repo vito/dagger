@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -70,6 +71,8 @@ type agentParker struct {
 	traceID     string
 	idle        time.Duration
 	checkpoints bool // when enabled, parking requires a durable cut
+	rotateTurns int  // private, checkpoint-only experiment; zero is off
+	turns       int  // successful user turns on this connection, capped at rotateTurns
 
 	// connMu serializes parking, rejoining, and work entering the engine.
 	connMu sync.Mutex
@@ -87,11 +90,21 @@ type agentParker struct {
 	stopped bool
 }
 
-// newAgentParker returns the parker of the session handler drives, or nil
-// when the session cannot park: its engine connection cannot be replaced,
-// idle is not positive, or the frontend cannot restore agents.
-func newAgentParker(ctx context.Context, eng *commandEngine, handler *shellCallHandler, idle time.Duration) *agentParker {
-	if eng == nil || !eng.Reconnectable() || idle <= 0 {
+// Invalid values fail closed. Rotation is a private local experiment, not a
+// change to the idle timeout or a fallback to telemetry-only restore.
+func agentRotateTurns(value string) int {
+	n, err := strconv.Atoi(value)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func newAgentParker(ctx context.Context, eng *commandEngine, handler *shellCallHandler, idle time.Duration, rotateTurns int, checkpoints bool) *agentParker {
+	if !checkpoints {
+		rotateTurns = 0
+	}
+	if eng == nil || !eng.Reconnectable() || (idle <= 0 && rotateTurns == 0) {
 		return nil
 	}
 	fe, ok := handler.frontend.(parkFrontend)
@@ -103,12 +116,14 @@ func newAgentParker(ctx context.Context, eng *commandEngine, handler *shellCallH
 		return nil
 	}
 	return &agentParker{
-		engine:  eng,
-		handler: handler,
-		fe:      fe,
-		ctx:     ctx,
-		traceID: traceID.String(),
-		idle:    idle,
+		engine:      eng,
+		handler:     handler,
+		fe:          fe,
+		ctx:         ctx,
+		traceID:     traceID.String(),
+		idle:        idle,
+		rotateTurns: rotateTurns,
+		checkpoints: checkpoints,
 	}
 }
 
@@ -162,13 +177,29 @@ func (p *agentParker) isParked() bool {
 }
 
 func (p *agentParker) armLocked(d time.Duration) {
-	if p.stopped {
+	p.scheduleLocked(d, false)
+}
+
+func (p *agentParker) scheduleLocked(d time.Duration, rotation bool) {
+	if p.stopped || (!rotation && p.idle <= 0) {
 		return
 	}
 	if p.timer != nil {
 		p.timer.Stop()
 	}
-	p.timer = time.AfterFunc(d, p.tryPark)
+	generation := p.generation
+	p.timer = time.AfterFunc(d, func() { p.tryPark(generation, rotation) })
+}
+
+// Called only after WithPromptInput returned successfully, while that input
+// still owns an engine admission. The final leave schedules the cut; a
+// concurrent command, turn, or frontend read gets to finish first.
+func (p *agentParker) completedTurn() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.turns < p.rotateTurns {
+		p.turns++
+	}
 }
 
 // enter marks the start of work that needs the engine, rejoining first when
@@ -204,12 +235,31 @@ func (p *agentParker) enter(ctx context.Context) (func(), error) {
 	return func() { once.Do(p.leave) }, nil
 }
 
+// reserveRotationWork covers the gap between scheduling asynchronous work
+// and its goroutine entering the engine. It never waits for a reconnect on
+// the event loop; the work itself still enters/rejoins as usual.
+func (h *shellCallHandler) reserveRotationWork() func() {
+	if h == nil || h.parker == nil || h.parker.rotateTurns == 0 {
+		return func() {}
+	}
+	p := h.parker
+	p.mu.Lock()
+	p.generation++
+	p.active++
+	p.mu.Unlock()
+	return p.leave
+}
+
 func (p *agentParker) leave() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.active--
 	if p.active == 0 && p.parked == "" {
-		p.armLocked(p.idle)
+		if p.rotateTurns > 0 && p.turns >= p.rotateTurns {
+			p.scheduleLocked(0, true)
+		} else {
+			p.armLocked(p.idle)
+		}
 	}
 }
 
@@ -217,13 +267,12 @@ func (p *agentParker) leave() {
 //
 // The checks run without connMu, so that input arriving meanwhile is not held
 // up by them; any work entering since they started calls the park off.
-func (p *agentParker) tryPark() {
+func (p *agentParker) tryPark(generation uint64, rotation bool) {
 	p.mu.Lock()
-	if p.stopped || p.parked != "" || p.active > 0 {
+	if p.stopped || p.parked != "" || p.active > 0 || p.generation != generation {
 		p.mu.Unlock()
 		return
 	}
-	generation := p.generation
 	p.mu.Unlock()
 	sess := p.engine.Client()
 	if sess == nil {
@@ -232,7 +281,17 @@ func (p *agentParker) tryPark() {
 	// The checks' engine calls are plumbing, like the sidebar's.
 	ctx, span := Tracer().Start(p.ctx, "checking whether the idle session can close", telemetry.Internal())
 	ctx, cancel := context.WithTimeout(ctx, agentParkCheckTimeout)
-	reason, retry := p.unparkable(ctx, sess.SessionID)
+	reason, retry := p.unparkable(ctx, sess.SessionID, rotation)
+	if rotation && reason == "" {
+		if err := checkRotationRoster(ctx, sess.Dagger()); err != nil {
+			reason = err.Error()
+		}
+	}
+	if rotation {
+		// A refusal is not a reason to run an idle-time park early. The
+		// next admission gets a new chance to settle the outstanding turn budget.
+		retry = p.idle
+	}
 	cancel()
 	span.End()
 	if reason != "" {
@@ -266,7 +325,7 @@ func (p *agentParker) tryPark() {
 			slog.Warn("keeping the idle session open: could not checkpoint", "error", err)
 			return
 		}
-		if p.generation != generation {
+		if p.generation != generation || p.ctx.Err() != nil {
 			p.mu.Unlock()
 			return // new work is waiting; keep the session connected
 		}
@@ -274,6 +333,7 @@ func (p *agentParker) tryPark() {
 	// Mark it parked before closing it: closing ends the session for good,
 	// even when it reports an error, so the next input must rejoin.
 	p.parked = sess.SessionID
+	p.turns = 0
 	p.mu.Unlock()
 	slog.Debug("closing the idle engine session", "session", sess.SessionID, "idle", p.idle)
 	// What the hint printed at exit tells the user to resume from: decided
@@ -285,9 +345,43 @@ func (p *agentParker) tryPark() {
 	}
 }
 
+// The trace can lag the registry, and portable live checkpoints intentionally
+// restore on the destination's default route. Inspect *all* live tips before
+// rotating. These three metadata fields use LLM.Route, not Endpoint: no secret
+// lookup, inference, or provider connection is involved.
+func checkRotationRoster(ctx context.Context, dag *dagger.Client) error {
+	type route struct{ Model, Provider, ReasoningEffort string }
+	var res struct {
+		Default route
+		Agents  []struct {
+			State    string
+			Snapshot route
+		}
+	}
+	err := dag.Do(ctx, &dagger.Request{Query: `{
+		default: llm { model provider reasoningEffort }
+		agents: __agentCheckpointAgents { state snapshot { model provider reasoningEffort } }
+	}`}, &dagger.Response{Data: &res})
+	if err != nil {
+		return fmt.Errorf("could not verify rotation roster: %w", err)
+	}
+	if len(res.Agents) == 0 || res.Default.Model == "" || res.Default.Provider == "" {
+		return errors.New("no verifiable agent roster or default model route")
+	}
+	for _, a := range res.Agents {
+		if a.State != "IDLE" {
+			return errors.New("not every agent is idle")
+		}
+		if a.Snapshot != res.Default {
+			return errors.New("agent uses a nondefault model, provider or reasoning effort")
+		}
+	}
+	return nil
+}
+
 // unparkable says why the session cannot park now, and when to look again;
 // "" when it can.
-func (p *agentParker) unparkable(ctx context.Context, sessionID string) (string, time.Duration) {
+func (p *agentParker) unparkable(ctx context.Context, sessionID string, rotation bool) (string, time.Duration) {
 	h := p.handler
 	s, err := h.llmMaybe()
 	if err != nil || s == nil || !s.Resumable() {
@@ -333,7 +427,7 @@ func (p *agentParker) unparkable(ctx context.Context, sessionID string) (string,
 	}
 	// Idle counts from the agents' last activity too: a worker may have
 	// finished long after the user last typed.
-	if since := time.Since(lastActivity); since < p.idle {
+	if since := time.Since(lastActivity); !rotation && since < p.idle {
 		return "an agent was active recently", p.idle - since
 	}
 

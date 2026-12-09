@@ -445,7 +445,9 @@ func (s *LLMSession) stepped(a *sessionAgent) {
 		return
 	}
 	a.stepWG.Add(1)
+	release := s.shell.reserveRotationWork()
 	go func() {
+		defer release()
 		defer a.stepWG.Done()
 		s.onStepL.Lock()
 		defer s.onStepL.Unlock()
