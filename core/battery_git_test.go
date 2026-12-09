@@ -1,6 +1,7 @@
 package core
 
 import (
+	"archive/tar"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -70,6 +71,107 @@ func TestBatteryOpeningCheckout(t *testing.T) {
 	_, err = (*batteryOpeningCheckout)(nil).resolve(ctx, nil, match)
 	require.ErrorContains(t, err, "requires the opening client")
 	require.ErrorContains(t, (&batteryWorkspace{Opening: &match, Cwd: "other"}).checkBacking(), "replacement state")
+}
+
+func TestBatteryOpeningCheckoutPendingEdits(t *testing.T) {
+	store := testutil.NewStore(t)
+	ctx, _, srv := transferCache(t, store, "", "opening-edits")
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Workspace]{}))
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Changeset]{}))
+	snapshotClasses["FrozenWorkspace"](srv)
+	cas, err := OpenBatteryStore(filepath.Join(t.TempDir(), "cas"))
+	require.NoError(t, err)
+	base, _ := store.BuildWith(t, nil, func(root string) {
+		require.NoError(t, os.Mkdir(filepath.Join(root, "dep"), 0755))
+		for p, data := range map[string]string{"tracked": "original", "gone": "deleted", ".gitignore": "out/\n", "dep/.git": "gitdir: ../.git/modules/dep", "dep/source": "unchanged"} {
+			require.NoError(t, os.WriteFile(filepath.Join(root, p), []byte(data), 0644))
+		}
+		require.NoError(t, normalizeGitCheckoutTimes(ctx, root, ""))
+	})
+	binary := []byte{0xff, 0, 1, 2, 0xff}
+	top, _ := store.BuildWith(t, base, func(root string) {
+		// The native test snapshotter creates fresh parent directory mtimes.
+		require.NoError(t, os.Chtimes(filepath.Join(root, "dep"), gitCheckoutTime, gitCheckoutTime))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "tracked"), []byte("updated"), 0644))
+		require.NoError(t, os.Remove(filepath.Join(root, "gone")))
+		require.NoError(t, os.Mkdir(filepath.Join(root, "out"), 0755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, "out", "bin"), binary, 0755))
+	})
+	dir := func(snap bkcache.ImmutableRef) dagql.ObjectResult[*Directory] {
+		res, err := batteryAttach(ctx, srv, partTestDirectory(snap, "/"))
+		require.NoError(t, err)
+		return res
+	}
+	before := dir(base)
+	changes := func(top bkcache.ImmutableRef) dagql.ObjectResult[*Changeset] {
+		ch, err := NewChangeset(ctx, before, dir(top))
+		require.NoError(t, err)
+		res, err := batteryAttach(ctx, srv, ch)
+		require.NoError(t, err)
+		return res
+	}
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRepository]{}))
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*GitRef]{}))
+	url, err := gitutil.ParseURL("https://example.com/repo.git")
+	require.NoError(t, err)
+	remote := &RemoteGitRepository{URL: url}
+	repo, err := batteryAttach(ctx, srv, &GitRepository{URL: dagql.NonNull(dagql.String(url.Remote())), Backend: remote})
+	require.NoError(t, err)
+	commit := &gitutil.Ref{Name: shaA, SHA: shaA}
+	ref, err := batteryAttach(ctx, srv, &GitRef{Repo: repo, Ref: commit, Backend: &RemoteGitRef{Ref: commit, repo: remote}})
+	require.NoError(t, err)
+	ws := gitRefWorkspace(ref.Result)
+	ws.SetRootfs(before)
+	ws.SetModuleClients(map[string][]string{".": {"tool"}})
+	match, err := checkoutMatch(ctx, ws)
+	require.NoError(t, err)
+	dest, err := dagql.NewObjectResultForCall(ws, srv, volumeTestCall("opening", ws))
+	require.NoError(t, err)
+	opening := &batteryOpeningCheckout{value: dest, match: match}
+	w := &BatteryWriter{opening: opening, srv: srv, frozen: srv, store: cas, required: map[digest.Digest]bool{}}
+	edited := ws.Clone()
+	edited.SetSource(NewWorkspaceSourceOverlay(ws.source, nil, nil, changes(top)))
+	edited.SetRootfs(dagql.ObjectResult[*Directory]{})
+	frozenRow, err := w.openingWorkspace(ctx, edited)
+	require.NoError(t, err)
+	payload, ok := dagql.UnwrapAs[*frozen[*batteryWorkspace]](frozenRow)
+	require.True(t, ok)
+	p := payload.State
+	require.Equal(t, match, *p.Opening)
+	require.Equal(t, map[digest.Digest]bool{p.Delta.Layer.Digest: true}, w.required)
+	var names []string
+	require.NoError(t, walkFilesystemTar(ctx, cas, p.Delta.Layer, func(h *tar.Header) { names = append(names, h.Name) }))
+	require.ElementsMatch(t, []string{"tracked", ".wh.gone", "out/", "out/bin"}, names)
+	r := &BatteryReader{opening: opening, srv: srv, store: cas}
+	restored, err := r.workspace(ctx, p)
+	require.NoError(t, err)
+	require.Empty(t, restored.Self().HostPath())
+	require.Equal(t, []string{"tool"}, restored.Self().ModuleClients("."))
+	_, ok = restored.Self().SourceGitRef()
+	require.True(t, ok)
+	pending, ok := restored.Self().OverlayChanges()
+	require.True(t, ok)
+	require.Same(t, before.Self(), pending.Self().Before.Self())
+	after, ok := pending.Self().After.Self().Snapshot.Peek()
+	require.True(t, ok)
+	read := func(snap bkcache.ImmutableRef, p string) []byte {
+		data, err := os.ReadFile(filepath.Join(testutil.Root(t, snap), p))
+		require.NoError(t, err)
+		return data
+	}
+	require.Equal(t, "updated", string(read(after, "tracked")))
+	require.Equal(t, binary, read(after, "out/bin"))
+	require.NoFileExists(t, filepath.Join(testutil.Root(t, after), "gone"))
+	require.Equal(t, "original", string(read(base, "tracked")))
+	require.Equal(t, "deleted", string(read(base, "gone")))
+	require.NoDirExists(t, filepath.Join(testutil.Root(t, base), "out"))
+	_, ok = ws.OverlayChanges()
+	require.False(t, ok)
+	inSubmodule, _ := store.BuildWith(t, base, func(root string) {
+		require.NoError(t, os.WriteFile(filepath.Join(root, "dep/source"), []byte("pending"), 0644))
+	})
+	_, err = w.openingDelta(ctx, changes(inSubmodule))
+	require.ErrorContains(t, err, "edits to submodule")
 }
 
 func TestBatteryGitPackLayerTimestamp(t *testing.T) {

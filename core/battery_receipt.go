@@ -112,6 +112,14 @@ func verifyBatteryManifest(ctx context.Context, manifest []byte, blobs agentchec
 			if p.Opening != nil && !acceptsInstalledModules(ctx) {
 				return errors.New("opening checkout is not a portable input")
 			}
+			if p.Delta != nil {
+				if err := p.checkBacking(); err != nil {
+					return err
+				}
+				if err := p.Delta.verify(ctx, blobs, nil); err != nil {
+					return err
+				}
+			}
 		case *batteryFilesystem:
 			if err := p.checkEntry(); err != nil {
 				return err

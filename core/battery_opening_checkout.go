@@ -134,12 +134,31 @@ func (o *batteryOpeningCheckout) snapshot(ctx context.Context, srv *dagql.Server
 }
 
 func (w *BatteryWriter) openingWorkspace(ctx context.Context, ws *Workspace) (dagql.AnyObjectResult, error) {
-	m, err := checkoutMatch(ctx, ws)
+	base := ws
+	overlay, dirty := ws.Source().(*WorkspaceSourceOverlay)
+	if dirty {
+		if len(overlay.TouchedPaths) != 0 || len(overlay.SeededPaths) != 0 || overlay.Changes.Self() == nil {
+			return nil, errors.New("incomplete or host-backed opening checkout overlay")
+		}
+		if _, err := workspaceImageSelection(ctx, overlay.Changes.Self().Before); err != nil {
+			return nil, err // never force an overlay producer to fingerprint it
+		}
+		base = ws.Clone()
+		base.source, base.rootfs = overlay.Base, overlay.Changes.Self().Before
+	}
+	m, err := checkoutMatch(ctx, base)
 	if err != nil {
 		return nil, err
 	}
 	if _, err := w.opening.resolve(ctx, w.srv, m); err != nil {
 		return nil, err
 	}
-	return freezePayload(ctx, w, &batteryWorkspace{Opening: &m})
+	p := &batteryWorkspace{Opening: &m}
+	if dirty {
+		p.Delta, err = w.openingDelta(ctx, overlay.Changes)
+		if err != nil {
+			return nil, fmt.Errorf("checkpoint opening checkout edits: %w", err)
+		}
+	}
+	return freezePayload(ctx, w, p)
 }

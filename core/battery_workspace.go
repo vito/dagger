@@ -20,6 +20,7 @@ import (
 // be pending after reopening, and after a disjoint cherry-pick.
 type batteryWorkspace struct {
 	Opening   *batteryCheckoutMatch `json:"opening,omitempty"` // local-only, never a locator
+	Delta     *openingCheckoutDelta `json:"delta,omitempty"`   // pending edits against Opening only
 	Git       snapshotEdge          `json:"git,omitzero"`
 	Directory snapshotEdge          `json:"directory,omitzero"`
 	Changes   snapshotEdge          `json:"changes,omitzero"` // directory bases and legacy Git receipts
@@ -45,7 +46,15 @@ func (p *batteryWorkspace) checkBacking() error {
 		if !p.Git.Empty() || !p.Directory.Empty() || !p.Changes.Empty() || p.Overlay || p.Image != nil || len(p.Views) != 0 || p.Cwd != "" || p.ConfigFile != "" || p.LockFile != "" || p.SelectedEnv != "" || len(p.ModuleClients) != 0 {
 			return errors.New("opening checkout cannot carry replacement state")
 		}
+		if p.Delta != nil {
+			if err := checkFilesystemDescriptor(p.Delta.Layer, oci.MediaTypeImageLayer); err != nil {
+				return err
+			}
+		}
 		return p.Opening.validate()
+	}
+	if p.Delta != nil {
+		return errors.New("checkpoint delta requires an opening checkout")
 	}
 	if p.Git.Empty() == p.Directory.Empty() {
 		return fmt.Errorf("checkpoint workspace requires exactly one base")
@@ -157,11 +166,18 @@ func checkBatteryWorkspaceChanges(ctx context.Context, ch dagql.ObjectResult[*Ch
 }
 
 func checkBatteryWorkspaceTree(root string) error {
+	return checkWorkspaceGitMetadata(root, nil)
+}
+
+func checkWorkspaceGitMetadata(root string, acceptMarker func(string) bool) error {
 	return filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if strings.EqualFold(e.Name(), ".git") {
+			if e.Type().IsRegular() && acceptMarker != nil && acceptMarker(p) {
+				return nil
+			}
 			return fmt.Errorf("raw Git metadata in checkpoint workspace; use a GitRef base")
 		}
 		if e.Name() == "HEAD" {
@@ -261,7 +277,13 @@ func (r *BatteryReader) workspace(ctx context.Context, p *batteryWorkspace) (out
 		}
 		// Each frozen row owns its peer edges. Never attach registry-scoped
 		// dependencies to the session's original current workspace.
-		return batteryAttach(ctx, r.srv, opening.Self().Clone())
+		ws := opening.Self().Clone()
+		if p.Delta != nil {
+			if err := r.restoreOpeningDelta(ctx, ws, p.Delta); err != nil {
+				return out, err
+			}
+		}
+		return batteryAttach(ctx, r.srv, ws)
 	}
 	ws := &Workspace{Cwd: p.Cwd, ConfigFile: p.ConfigFile, LockFile: p.LockFile, selectedEnv: p.SelectedEnv, moduleClients: cloneSnapshotModuleClients(p.ModuleClients)}
 	if !p.Git.Empty() {
