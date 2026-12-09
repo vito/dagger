@@ -107,6 +107,44 @@ func Open(baseDir string) (*Store, error) {
 	return &Store{base: base}, nil
 }
 
+// ListNames lists published heads by publication time (newest first), not
+// revisions or staged writes. It is a discovery operation: LoadScoped still
+// verifies the chosen head and its complete input closure before restore.
+func (s *Store) ListNames(ctx context.Context) ([]string, error) {
+	entries, err := os.ReadDir(filepath.Join(s.base, "heads"))
+	if err != nil {
+		return nil, err
+	}
+	type head struct {
+		name  string
+		mtime time.Time
+	}
+	heads := make([]head, 0, len(entries))
+	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !validName.MatchString(e.Name()) { // in particular, skip .pending-* files
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+			return nil, fmt.Errorf("%w: not a private regular head: %s", ErrCorrupt, e.Name())
+		}
+		heads = append(heads, head{e.Name(), info.ModTime()})
+	}
+	// ReadDir supplies name order for ties.
+	slices.SortStableFunc(heads, func(a, b head) int { return b.mtime.Compare(a.mtime) })
+	names := make([]string, len(heads))
+	for i, h := range heads {
+		names[i] = h.name
+	}
+	return names, nil
+}
+
 func syncDir(path string) error {
 	f, err := os.Open(path)
 	if err != nil {

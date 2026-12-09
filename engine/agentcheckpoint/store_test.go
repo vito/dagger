@@ -48,6 +48,24 @@ func assertLoad(t *testing.T, s *Store, rev digest.Digest, want string) {
 	require.Equal(t, []byte(want), body)
 }
 
+func TestListPublishedHeads(t *testing.T) {
+	s := newStore(t)
+	heads := filepath.Join(s.base, "heads")
+	for _, name := range []string{"a", "b"} {
+		_, err := s.Commit(t.Context(), name, "", []byte("cut"), nil)
+		require.NoError(t, err)
+	}
+	old := time.Unix(100, 0)
+	require.NoError(t, os.Chtimes(filepath.Join(heads, "a"), old, old))
+	require.NoError(t, os.WriteFile(filepath.Join(heads, ".pending-123"), []byte("unpublished"), 0600))
+	names, err := s.ListNames(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, []string{"b", "a"}, names)
+	require.NoError(t, os.Symlink("a", filepath.Join(heads, "link")))
+	_, err = s.ListNames(t.Context())
+	require.ErrorIs(t, err, ErrCorrupt)
+}
+
 func TestRoundTrip(t *testing.T) {
 	s := newStore(t)
 	d := putBlob(t, s, "payload")
