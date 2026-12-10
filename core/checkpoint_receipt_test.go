@@ -130,6 +130,27 @@ func TestCheckpointReceiptClosure(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, prev, got)
 	})
+	t.Run("selection root belongs to the selecting conversation", func(t *testing.T) {
+		file, err := freezePayload(ctx, w, &checkpointSelection{Parent: edge(fs), Kind: "File", Path: "file"})
+		require.NoError(t, err)
+		// The author already binds fs. The reader's tool selection must
+		// independently bind that exact Directory row, not just its bytes.
+		for _, parent := range []dagql.AnyObjectResult{second, fs} {
+			reader, err := freezePayload(ctx, w, &checkpointConversation{Owner: "reader", Tools: []checkpointTool{{Value: edge(file), Type: "File"}}, Skills: []checkpointSkill{{Value: edge(parent)}}})
+			require.NoError(t, err)
+			roster, err := freezePayload(ctx, w, &checkpointRoster{Version: checkpointRosterVersion, Agents: []checkpointAgent{{Handle: "author", State: AgentStateIdle, Conversation: edge(c)}, {Handle: "reader", State: AgentStateIdle, Conversation: edge(reader)}}})
+			require.NoError(t, err)
+			graph, err := cache.ExportMaterializedGraph(ctx, roster, snapshotPolicy)
+			require.NoError(t, err)
+			d, m := publishGraph(graph)
+			_, err = s.Commit(ctx, "owned-selection", "", m, []digest.Digest{pack, layer, d})
+			if edge(parent).Row != edge(fs).Row {
+				require.ErrorContains(t, err, "selection parent is not directly bound by its conversation")
+			} else {
+				require.NoError(t, err)
+			}
+		}
+	})
 	t.Run("typed operands", func(t *testing.T) {
 		// Keep exactly the same reachable ordinals, but put the skill's
 		// Directory in a slot that requires a Workspace.

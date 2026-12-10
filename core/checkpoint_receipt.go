@@ -167,6 +167,40 @@ func verifyCheckpointManifest(ctx context.Context, manifest []byte, blobs agentc
 			}
 		}
 	}
+	// A selection may reuse a tree bound by this conversation; it must not
+	// add a wider filesystem input merely to replay one subpath. All row
+	// ordinals and operand types have been checked above.
+	for _, p := range states[1:] {
+		c, ok := p.(*checkpointConversation)
+		if !ok {
+			continue
+		}
+		roots := map[uint64]bool{}
+		var selections []*checkpointSelection
+		binding := func(row uint64) {
+			switch v := states[row].(type) {
+			case *checkpointFilesystem:
+				if v.Kind == "Directory" {
+					roots[row] = true
+				}
+			case *checkpointSelection:
+				selections = append(selections, v)
+			}
+		}
+		for _, t := range c.Tools {
+			binding(t.Value.Row)
+		}
+		for _, s := range c.Skills {
+			if !s.Unavailable {
+				binding(s.Value.Row)
+			}
+		}
+		for _, s := range selections {
+			if !roots[s.Parent.Row] {
+				return errors.New("checkpoint selection parent is not directly bound by its conversation")
+			}
+		}
+	}
 	for _, a := range states[root].(*checkpointRoster).Agents {
 		conversation, ok := states[a.Conversation.Row].(*checkpointConversation)
 		if !ok || conversation.Owner != a.Handle {
