@@ -1,6 +1,6 @@
 # Local megamerge branch
 
-Last rebuilt: 2026-12-07.
+Last rebuilt: 2026-12-07. Local commits added on top without a rebuild: 2026-12-10 (see **Local commits on top**).
 
 ## Handoff: what “recreate” means
 
@@ -36,6 +36,25 @@ Uncommitted files are not transported by this document or by pushing a branch. I
 Local `megamerge` is based on freshly fetched `origin/main` at `3f7c7fb77215c62040489101b3d9e3c5e42b4f92` (including upstream remote-cache PR #15273). Thirty-one tracked PRs remain open and are merged locally; 69 tracked PRs are inherited from upstream. This update adds the seven-layer stack #15294 → #15300 → #15257 → #15303 → #15304 → #15306 → #15307. The base and all 24 previously retained PR heads were unchanged, so their existing integration commits and local fixes were retained. #15320 remains at `7505676670af3fdeacd67a99665888570125e206`, and #15345 at `8211e08558325652e7974353958319288c295269`. The full approval/prompt stack and session-context lifetime fix remain included; the twelve-layer telemetry stack, #15250, and #15283 remain inherited. `origin` is `dagger/dagger`; `vito` is the fork.
 
 The previous branch is preserved at `backup/megamerge-before-rebuild-20261207-153122` (`cf7beeaf58963f9ad13d75953e1eac3a57c8ecfc`). Tracked edits to `dagger.lock` and `dagql/idtui/zoomed_logs_test.go`, and untracked `dagql/idtui/background_check_repro_test.go`, `hack/repro-background-check-lag.sh`, `dang.toml`, and `prompt.dang` were preserved byte-for-byte. Original local contents and patch were saved outside the checkout at `/tmp/megamerge-20261207-153119`. All 92 existing stashes were preserved. Local `main` remains at `9f15293b2d3960d9eeee567d2e50bd60dcf0df80`. No upstream PR or source branch was changed, and nothing was pushed. The fork's `megamerge` remains the handoff publication destination when explicitly requested.
+
+## Local commits on top: agent sessions prototype
+
+Added 2026-12-10, without a rebuild: the base, the 31 PR heads and their local merges above are unchanged. The agent-sessions prototype sits on top of megamerge's previous tip `1b3cdb693b00cbe2408a0729f1ff2890fe3c3345` as a linear run of ordinary commits, not as a merged PR head: it was developed against megamerge, not against `main`, so there is no upstream PR to record yet.
+
+```
+upstream main 3f7c7fb772
+  + 31 PR heads, one --no-ff merge each         <-- megamerge as rebuilt 2026-12-07 (tip 1b3cdb6)
+  + 0cff10e to 711c957  43 commits              <-- memory + resume; alone: vito/dagger tmp/agent-sessions
+  + 3bc6566 to bcad759   5 commits              <-- module identity across workspace edits
+  + this section                                <-- vito/dagger tmp/agent-sessions-module-identity
+```
+
+- What it is: engine memory released during a long `dagger agent` session (owner scopes for cache result ownership, per-step release, a committed conversation detached from its history, request-scope headers the TUI uses, workspace modules released with their memo, a larger per-entry prune estimate), resume that finds the conversation in the cache instead of replaying it and survives a killed engine process (`LLM` saved with the store, retained results saved while running, an `internal/fastbolt` redo journal), and modules shared across the versions of a Git value workspace.
+- Deploy the engine and the CLI together (`hack/dev`): an older CLI sends none of the request-scope headers.
+- The persistence schema version is still megamerge's (`27`), on purpose, although these commits add to what a store holds (an `LLM` payload family, held dependencies in the saved envelope, a second store for retained results): moving between megamerge and this engine on the same state resets nothing. An engine without these commits may fail to read what this one saved; clear its state by hand if it does. Raise the version when these become PRs against `main`.
+- Engine switches (environment, restart needed): `_DAGGER_NO_SCOPED_RELEASE=1`, `_DAGGER_NO_CONVERSATION_DETACH=1`, `_EXPERIMENTAL_DAGGER_CRASH_RECOVERY_TOKEN=` (empty: no journal, no crash recovery). The module-identity change has no switch: to go without it, use `tmp/agent-sessions` (711c957).
+- At the next recreate: these commits are not a PR head, so the rebuild procedure does not carry them. Either replay them onto the rebuilt branch (`git rebase --onto <new megamerge> 1b3cdb6 <this tip>`, or cherry-pick the range) and expect conflicts in `dagql/`, `core/` and `engine/server/` if the base moved there, or first split them into PRs against `main` and record those in the table like any other. Drop this section once they are PR heads.
+- Not validated here: no build or test was run when recording this. The tests named in the commits were run by the agents that wrote them, against megamerge `1b3cdb6`.
 
 ## Historical foundation
 
