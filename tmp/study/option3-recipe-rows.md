@@ -246,4 +246,154 @@ a design, not code that exists.)
 | Detach | `DetachReceiver` gives up a result's recipe (`dagql/cache_detach.go:20-31`). | Never runs on a recipe row (no resolver ran), so a recipe row cannot lose its recipe. Good, and one more reason not to fill it (section 3). | Inferred |
 | The other `noValueLocked` sites | About 40 lines outside tests: merge, stored bundles, stored sizes, list items, schema loader, run names, debug. | Each needs a look: most are Cloud paths where the wider predicate is harmless, but none was written with "has a frame and dependencies" in mind. | Unknown |
 
+## 4. Memory per row in the running engine
+
+### What is in memory today (Verified)
+
+Every `withTools` row holds **its own copy** of its recipe's frames. Nothing
+shares them across rows:
+
+- A replay builds the lazy argument's frames fresh for each `withTools` call:
+  `resultCallLiteralFromRecipeLiteral(state.ctx, arg.Value(), nil)`
+  (`dagql/server.go:2060-2074`); the `nil` memo becomes a new one per ID
+  (`dagql/call_request_input.go:83-85`). The memo "is created fresh per
+  top-level decode" (`:65-76`): it shares calls inside one recipe, not across.
+- Publication stores `req.ResultCall.clone()` (`dagql/cache.go:8627-8629`); a
+  clone keeps sharing inside itself and copies every frame
+  (`dagql/result_call_frame.go:95-104`, `:342-383`).
+- A restart reads each saved ID back by itself, with a new memo
+  (`dagql/result_call_saved_form.go:302-319`, `:321-324`).
+
+And the estimate that the memory prune works from does not see them. It
+counts entries, terms, classes and the **value's** payload bytes
+(`cache.go:7171-7188`); an entry's payload bytes come from its value
+(`cache.go:8616`) or its saved envelope (`dagql/cache_persistence_import.go:252`),
+never from its frame. So the memory these recipes take is, today, **outside
+the bound** the cache keeps.
+
+### Sizes (Verified by the test in section 8; amd64)
+
+```
+sharedResult        568 bytes   <-- one cache entry, before anything hangs off it
+ResultCall          352 bytes   <-- one frame, before its arguments
+ResultCallLiteral   192         ResultCallArg 40      ResultCallRef 24
+ResultCallType       32         ResultCallModule 56   egraphTerm 72
+```
+
+One frame with a receiver, a module and two arguments (**Inferred**, added up
+from the sizes above):
+
+```
+352 frame + 32 type + 24 receiver ref + 56 module + 24 its ref
++ 2 x (40 arg + 192 literal) + 24 one ID reference      = about 1.0 KB of structs
++ its strings (field, argument names, values, module ref/pin) and
+  the digests it memoizes (`result_call_frame.go:287-314`) = about 1.2 KB a frame
+```
+
+One recipe row (**Inferred**):
+
+```
+568   the entry
+1200  its frame (the same frame as today; references are 24 bytes either way)
+~200  its place in the entry map, its dependency list and reverse list,
+      its key in the recipe-row index
+----
+~2.0 KB        vs 8 KiB the cache assumes for a real entry (`cache.go:119-130`)
+               vs 1.2 KB for the bare frame today
++ ~1.3 KB if it is also given a term and a class
+  (the cache's own figures: 512 + 768, `cache.go:131-132`)
+```
+
+### The measured session (Inferred; the assumptions are the weak part)
+
+Given: about 13 distinct staff recipes of about 318 calls, near-identical step
+to step; about 60 smaller ones; about 300 rows carry a recipe; 10-16 MB on
+disk as IDs; 667 KB for a 318-call ID, so about 2.1 KB a call in ID form.
+
+```
+I = call copies held today    = 10-16 MB / 2.1 KB  = about 4,800 - 7,600
+                                (13 x 318 = 4,134 of them are the staff recipes)
+D = distinct calls            = 318 + 12 x d + the small recipes' own calls
+    d = calls that are new from one step's recipe to the next: NOT MEASURED
+    d = 10 -> ~440     d = 30 -> ~680     d = 100 -> ~1,500   (+ small recipes)
+    take D = about 500 - 2,500
+```
+
+| | Frames or rows held | Bytes | Seen by the estimate? |
+| --- | --- | --- | --- |
+| Today (option 2) | I copies x 1.2 KB | about 6 - 9 MB | No (counted as 0) |
+| Option 3 | D rows x 2.0 KB | about 1 - 5 MB | Yes, as D x 8 KiB = 4 - 20 MB unless it is taught the kind |
+| Frames shared by digest, no rows | D frames x 1.2 KB | about 0.6 - 3 MB | No, unless counted |
+| Calls by digest (disk only) | as today until a restart; as the line above after one, if the reader shares what it reads | 6 - 9 MB, then 0.6 - 3 MB | No |
+
+How it grows is the point, more than the totals:
+
+```
+today:            each new step's recipe costs a whole recipe again   (+318 frames, ~380 KB)
+shared, any form: each new step's recipe costs only what is new in it (+d frames)
+```
+
+Two things not in these numbers:
+
+- The LLM **value** also keeps each unloaded tool's recipe, as a `call.ID`
+  (`core/llm_persist.go:190-209` reads `bound.id`). Every option leaves that
+  as it is. Whether those IDs are shared between the LLM values of successive
+  steps was not read: **Unknown**.
+- Recipes written before sharing existed (the "251 million calls as a tree"
+  of `dagql/cache_persistence_walk.go:171-181`) are a JSON problem, not a
+  memory one: in memory a recipe has always been a DAG within one argument.
+
+## 5. Disk and Cloud bytes for the measured session
+
+### Disk (Inferred, same assumptions)
+
+```
+today:           I x 2.1 KB                  = 10 - 16 MB   (given)
+option 3:        D x (a results row ~0.1 KB
+                      + a record: frame JSON + a small envelope
+                      + ~3 dependency rows)
+                 = D x roughly 1 - 2 KB      = about 0.5 - 5 MB
+calls by digest: D x (frame JSON, digests for references)
+                 = D x roughly 1 - 2 KB      = about 0.5 - 5 MB
+```
+
+The two shared forms cost the same, 3 to 10 times less than today, and grow by
+`d` calls a step, not 318. The bytes of one frame as JSON with references by
+number or by digest were **not measured** (no sample was written): the
+"1 - 2 KB" is a guess bracketed by the 2.1 KB a call takes inside an ID.
+
+### A second copy nobody has counted (Verified that it exists)
+
+The LLM's own saved payload carries the recipe too. For every tool binding
+that is not loaded it writes the encoded recipe ID (`tool.ObjectID`,
+`core/llm_persist.go:200-205`; `PersistEncodeContext.CallID` is
+`id.Encode()`, `dagql/cache_persistence_codec.go:113-122`). It writes **all**
+the bindings of the LLM, unless they are the same as its receiver's, in which
+case it names the receiver (`core/llm_persist.go:153-173`, `:190`). A
+`withTools` call is the one call whose bindings differ from its receiver's,
+so each `withTools` row writes every unloaded recipe again, in `self_payload`.
+
+None of the three forms touches this. Whether the 10-16 MB figure counted
+`self_payload` is **Unknown**. If it did not, the true figure is higher, and
+this copy is the larger one for an LLM with several lazy tools.
+
+### Cloud (Verified for today; Unknown for the rest)
+
+- Today such rows do not travel. An engine's capture blocks a row whose frame
+  would write more than 1 MiB nested, "and the roots that reach it"
+  (`dagql/cache_value_capture.go:242-248`), because a bundle writes no IDs
+  (`dagql/cache_persistence_worker.go:255-257`). Cloud bytes: zero, and the
+  session's retained results are not there either.
+- Option 3 would send the recipe rows as rows. Export would need: the new
+  record kind in a bundle (version 13 -> 14,
+  `dagql/cache_transfer_types.go:352-368`); the capture to pass the size block
+  (the frames are small again); merge to install recipe rows as recipe rows;
+  the Cloud to store, count and place them. Held rows
+  (`cache_transfer_types.go:96-107`) might let a recipient that already has a
+  recipe row skip it; they are defined by "the recipient's own value", which a
+  recipe row does not have. **Unknown.**
+- Bytes on the Cloud would be about D compressed frames (the Cloud holds each
+  record's frame compressed, `cache_transfer_types.go:126-131`). Not
+  estimated further.
+
 <!-- more sections follow -->
