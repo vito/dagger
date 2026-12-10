@@ -396,4 +396,156 @@ this copy is the larger one for an LLM with several lazy tools.
   record's frame compressed, `cache_transfer_types.go:126-131`). Not
   estimated further.
 
+## 6. The middle form: calls by digest, on disk only
+
+### What it is
+
+One new table, and one new way for a saved frame to name an input that has
+no row:
+
+```
+CREATE TABLE recipe_calls (
+    digest     TEXT PRIMARY KEY,   <-- the call's recipe digest
+    frame_json TEXT NOT NULL       <-- the frame's JSON, as today, except that an
+) STRICT, WITHOUT ROWID;               input with no row is {"digest":"xxh3:..."}
+                                       where today it is {"call":{...nested...}}
+
+result_records(W1).call_frame_json:
+  {"kind":"field","field":"withTools",
+   "receiver":{"resultID":7},                 <-- a row, as today
+   "args":[{"name":"object","value":{"kind":"result_ref",
+            "resultRef":{"digest":"xxh3:c1"}}}]}   <-- a call, by digest
+```
+
+In memory nothing changes: a frame names such a call inline
+(`ResultCallRef.Call`), the digest form exists only in the JSON a save writes.
+
+It is not a new idea in this codebase. A recipe ID is already "calls by
+digest": `RecipeDAG{rootDigest, callsByDigest}`, each `Call` naming its
+receiver, module and ID arguments by digest
+(`dagql/call/callpbv1/call.proto:25-33`, `:48-107`, `:123-132`, `:151-153`).
+Option 2 writes one such map **per argument**. This form writes one **per
+store**. The store and the bundle already keep calls as text beside rows
+(`result_calls`, `TransferredCall`: section 1).
+
+Why the frame's own JSON and not `callpbv1.Call`: the frame carries what an
+ID has no place for, which is exactly option 2's list of exceptions
+(`dagql/result_call_saved_form.go:25-39`): a sensitive argument's mark,
+`ProfileSkip`, `FollowsFromInputs`, the content-preferred digest. Written as
+frames, those stop being exceptions, and there is nothing to decode and
+compare. (Reusing `callpbv1.Call` instead would keep the exceptions; that is
+the trade to weigh: **a question for Alex's "no parallel formats" taste**. The
+frame JSON is the format the store already uses for frames, so it is not a new
+one.)
+
+Still written nested, as today: an inline call that names a result by number
+(two calls of one digest can name different rows, so a digest-keyed table
+cannot hold a row number), and the detach stub (it shares its digest with the
+real call). Both are small.
+
+### What it touches
+
+| Part | Today (evidence) | Change |
+| --- | --- | --- |
+| Writer | `written.savedForm(ctx)` then `json.Marshal` (`dagql/cache_persistence_worker.go:252-266`). | Walk the frame's inline calls once (as `savedFormCalls.collect` does, `result_call_saved_form.go:254-273`), write each as JSON with digest references, `INSERT OR IGNORE` by digest. A call's digest needs no cache when it names no row (`:480` does the same). |
+| Count of what is still nested | `savedInlineCallBytes` (`:109-121`), read per entry on every save (`dagql/cache_persistence_walk.go:328-339`). | Same walk, simpler rule for what is left out of the count. |
+| Reader | Each row is decoded alone, then `loadCallIDs` (`dagql/cache_persistence_import.go:834-846`). | Read `recipe_calls` first into one map `digest -> frame`, linking references through the same map; then each row's digest references are map lookups. One frame per digest for the whole store. |
+| Cleanup of calls no frame names | Does not exist. Other per-entry rows go with their entry (`ON DELETE CASCADE`, `dagql/persistdb/schema.sql:26-31`, `:71-88`). | New, and the one real cost. The save already walks every entry's frame each time (`cache_persistence_walk.go:335`), so it can collect the digests still named and delete the rest at the end of a full save. A save of retained roots only (`:160-165`) must not delete. |
+| Old engines, without a schema bump | Option 2 makes an old engine refuse the record through a reference to row `^uint64(0)` (`result_call_saved_form.go:41-48`), because otherwise it "would read an argument that names nothing, and find that out only where it derives a digest". | The same trap exists: an old engine drops the unknown `"digest"` key and gets a reference that names nothing (`ResultCallRef.Validate`, `dagql/result_call_frame.go:1405-1417`). Either keep the marker trick, or **bump the schema version to 28**, which is what every earlier format change did (`dagql/cache.go:222-270`) and makes old and new engines start cold on each other's stores. The new table itself is invisible to old engines. |
+| Lookups, ownership, prune, estimate, merge, sessions | | Nothing. No new kind of entry exists. |
+
+(All "Change" cells are **Inferred**: a design.)
+
+### Against option 3
+
+```
+                      option 3 (rows)                    calls by digest
+disk bytes            each call once, store-wide         each call once, store-wide
+memory                shared across holders              unchanged; shared after a
+                                                         restart if the reader shares
+what must learn it    every path that answers with a     the save's writer and reader
+                      row; codec; import; merge; Cloud;
+                      estimate; ~40 no-value checks
+lifetime of a call    free: dependency edges             new: a sweep at full saves
+the 15bba91 invariant must be enforced by rule           holds by shape, as today
+renumbering           rows are renumbered per cache      digests need none
+                      and per bundle (existing code)
+```
+
+### Is it the natural Cloud bundle form?
+
+Likely yes (**Inferred**; Erik's call). Reasons, from the code:
+
+- A bundle already renumbers every row reference (`SenderNumbers`, ordinals:
+  `dagql/cache_transfer_types.go:88-93`). A call named by digest needs no
+  renumbering and means the same in every cache.
+- A bundle already has a list of calls beside its values
+  (`ValueBundle.Calls`, `:302-305`).
+- The Cloud never decodes a value and keeps records as saved
+  (`dagql/cache_persistence_import.go:261-263`). A call by digest is opaque
+  data with one rule: keep it while a stored frame names it.
+- It would let rows with lazy arguments travel at all, which they do not
+  today (section 5).
+
+What is not known: how the Cloud would hold the table in memory beside its
+compressed records, and how it would decide which calls a bundle carries.
+
+## 7. What happens to option 2's code
+
+Option 2 is `dagql/result_call_saved_form.go` (495 lines), the `CallID` field
+(`dagql/result_call_frame.go:181-190`), two call sites
+(`dagql/cache_persistence_worker.go:255-261`,
+`dagql/cache_persistence_import.go:842-845`) and its tests
+(`dagql/cache_saved_frame_test.go`).
+
+| Piece of option 2 | Under option 3 | Under calls by digest |
+| --- | --- | --- |
+| `CallID` on a literal, `savedCallIDRow` marker | Deleted: a lazy argument names a row. | Replaced by a digest on the reference; marker deleted if the schema is bumped. |
+| `savedForm`, `savedFormCalls` | Deleted. | Kept in shape, rewritten: same walk, writes table rows. |
+| `callsAsIDs` (which calls an ID can stand for) | Deleted. | Shrunk to two cases: names a row, or is a detach stub. |
+| `encodedCallID`, `sameCalls`, `contentPreferred` (decode and compare on every save) | Deleted. | Deleted: nothing is lost in the frame's own JSON, so nothing to check. |
+| `callFromEncodedID`, `loadCallIDs` | Deleted. | Replaced by the map lookup at import. |
+| `maxSavedCallIDBytes` (8 MiB an ID) | Deleted. | Deleted: no single value grows with the recipe. |
+| `inlineCallCounter`, `maxSavedInlineCallBytes`, "leave out a frame too large to write" (`cache_persistence_walk.go:171-181`, `:328-339`) | **Kept** as a guard: inline calls still exist (detach stubs, results with no row: `dagql/call_request_input.go:59-61`). | **Kept**, for what is still nested. |
+| Export block (`dagql/cache_value_capture.go:242-248`) | Lifted once merge and the Cloud know recipe rows. | Kept until bundles carry calls by digest. |
+| New code | Recipe-row kind, its index, creation at publication, codec kind, import, merge, estimate, the audit. | One table, writer, reader, sweep. |
+
+(**Inferred** throughout: a reading of what each piece is for.)
+
+## 8. The experiment
+
+Question: can a registered result with a frame and no value exist today
+without a lookup serving it as a cache hit?
+
+**No. It exists, and it is served.** (**Verified**: ran.)
+
+Test: `dagql/zz_option3_study_throwaway_test.go` on this branch, in its own
+commit, not for merging. Run with
+`go test ./dagql -run '^TestOption3StudyFrameWithoutValueIsServed$' -count=1 -v`.
+It passes, and prints:
+
+```
+sizeof: sharedResult=568 ResultCall=352 ResultCallArg=40 ResultCallLiteral=192
+        ResultCallRef=24 ResultCallType=32 ResultCallModule=56 resultLazy=80 egraphTerm=72
+row 1: hasValue=false self=<nil> persistedEnvelope=false frame=true
+registered=true noValueLocked=false estimate={ResultCount:1 TermCount:1 ClassSlotCount:1 ... EstimatedBytes:9472}
+lookupCacheForDigests: hit=true
+  served row 1, value <nil>
+second call: resolver ran 1 time(s) in all, served row 1, value <nil>, hitCache=true
+```
+
+Read as:
+
+- The only way the cache makes such a row today is a call answered with
+  nothing. The row has a frame, `hasValue=false`, no envelope.
+- A lookup by its recipe digest from another session **hits** it.
+- The same call made again, with a resolver that would return 5, **does not
+  run**: it is answered with the cached nothing.
+- `noValueLocked` is false for it: that predicate needs another cache's
+  holding, which an engine's own rows do not have.
+- The estimate counts it as a whole entry: 8192 + 512 + 768 = 9472 bytes.
+
+So a recipe row needs a mark that is not "has no value", in memory and on
+disk, and every place that serves a row must read the mark.
+
 <!-- more sections follow -->
