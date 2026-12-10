@@ -1346,6 +1346,27 @@ func (llm *LLM) AttachDependencyResults(
 		llm.mcp.skillDirs[i].Directory = dir
 		deps = append(deps, attached)
 	}
+	// A configured MCP server's service is otherwise held only as the argument
+	// of the withMcpServer call somewhere up the chain. The value embeds it, so
+	// the value owns it: its saved form names the service's row.
+	for _, name := range slices.Sorted(maps.Keys(llm.mcp.mcpServers)) {
+		server := llm.mcp.mcpServers[name]
+		if server == nil || server.Service.Self() == nil {
+			continue
+		}
+		attached, err := attach(server.Service)
+		if err != nil {
+			return nil, fmt.Errorf("attach llm mcp server %q: %w", name, err)
+		}
+		svc, ok := attached.(dagql.ObjectResult[*Service])
+		if !ok {
+			return nil, fmt.Errorf("attach llm mcp server %q: unexpected result %T", name, attached)
+		}
+		// The configs are shared with the conversations this one was cloned
+		// from: replace this one's rather than change theirs.
+		llm.mcp.mcpServers[name] = &MCPServerConfig{Name: server.Name, Service: svc}
+		deps = append(deps, attached)
+	}
 	return deps, nil
 }
 
