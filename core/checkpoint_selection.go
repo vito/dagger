@@ -38,24 +38,43 @@ func (s *checkpointSelection) snapshotEdges(visit snapshotEdgeVisitor) error {
 
 // Only live, independently owned operands; never addresses from a receipt.
 type checkpointSelectionRoots struct{}
+type checkpointSelectionBinding struct{}
+
+func (w *CheckpointSnapshotWriter) bindingEdge(ctx context.Context, o dagql.AnyObjectResult) (snapshotEdge, error) {
+	switch o.(type) {
+	case dagql.ObjectResult[*Directory], dagql.ObjectResult[*File]:
+		ctx = context.WithValue(ctx, checkpointSelectionBinding{}, true)
+	}
+	return w.edge(ctx, o)
+}
 
 var errCheckpointPendingProducer = errors.New("pending filesystem producer has no safe checkpoint replay")
 
 func (w *CheckpointSnapshotWriter) filesystemOrSelection(ctx context.Context, o dagql.AnyObjectResult, accepted ...dagql.SessionResourceHandle) (dagql.AnyObjectResult, error) {
-	if w.opening == nil {
+	if binding, _ := ctx.Value(checkpointSelectionBinding{}).(bool); w.opening == nil || !binding {
 		return w.filesystem(ctx, o, accepted...)
 	}
 	var parent dagql.ObjectResult[*Directory]
 	s := &checkpointSelection{Kind: o.Type().Name()}
 	switch x := o.(type) {
 	case dagql.ObjectResult[*Directory]:
+		unlock, err := x.Self().lockForPersistence()
+		if err != nil {
+			return nil, err
+		}
 		if lazy, ok := x.Self().Lazy.(*DirectorySubdirectoryLazy); ok && !lazy.ResolveBrokenSymlinks && len(x.Self().Services) == 0 {
 			parent, s.Path = lazy.Parent, lazy.Subdir
 		}
+		unlock()
 	case dagql.ObjectResult[*File]:
+		unlock, err := x.Self().lockForPersistence()
+		if err != nil {
+			return nil, err
+		}
 		if lazy, ok := x.Self().Lazy.(*FileSubfileLazy); ok && len(x.Self().Services) == 0 {
 			parent, s.Path = lazy.Parent, lazy.Path
 		}
+		unlock()
 	}
 	// Preserve an admitted selection even after evaluation: copying the
 	// selected path in isolation could lose its internal symlink target.
@@ -65,9 +84,10 @@ func (w *CheckpointSnapshotWriter) filesystemOrSelection(ctx context.Context, o 
 		if err != nil {
 			return nil, err
 		}
-		s.Parent = w.seen[id.EngineResultID()]
 		roots, _ := ctx.Value(checkpointSelectionRoots{}).(map[uint64]bool)
-		if s.Parent.Empty() && roots[id.EngineResultID()] {
+		// A different agent saving this parent does not give this tip a
+		// new replay root (and roster iteration order must not matter).
+		if roots[id.EngineResultID()] {
 			s.Parent, err = w.edge(ctx, parent)
 			if err != nil {
 				return nil, err

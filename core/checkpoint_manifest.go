@@ -340,7 +340,11 @@ func (w *CheckpointSnapshotWriter) edge(ctx context.Context, o dagql.AnyObjectRe
 		return empty, err
 	}
 	e := snapshotEdge{Row: ref.EngineResultID(), value: v}
-	w.seen[key] = e
+	// The same row may also back an eager workspace or an SDK context.
+	// A lazy direct binding isn't its general-purpose materialized value.
+	if _, selection := dagql.UnwrapAs[*frozen[*checkpointSelection]](v); !selection {
+		w.seen[key] = e
+	}
 	return e, nil
 }
 func (r *CheckpointSnapshotReader) value(ctx context.Context, e snapshotEdge) (dagql.AnyObjectResult, error) {

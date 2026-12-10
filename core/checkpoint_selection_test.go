@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 
@@ -28,16 +29,23 @@ func TestCheckpointPendingSelection(t *testing.T) {
 	require.NoError(t, err)
 	file, err := checkpointAttach(ctx, srv, raw)
 	require.NoError(t, err)
-	_, err = w.edge(ctx, file)
+	_, err = w.bindingEdge(ctx, file)
 	require.ErrorIs(t, err, errCheckpointPendingProducer)
 	require.Empty(t, w.required, "selection cannot widen the cut to its parent")
 	_, err = w.edge(ctx, parent)
 	require.NoError(t, err)
-	edge, err := w.edge(ctx, file)
+	_, err = w.bindingEdge(ctx, file)
+	require.ErrorIs(t, err, errCheckpointPendingProducer, "prior capture alone is not this conversation's operand")
+	parentID, err := parent.ID()
+	require.NoError(t, err)
+	ctx = context.WithValue(ctx, checkpointSelectionRoots{}, map[uint64]bool{parentID.EngineResultID(): true})
+	edge, err := w.bindingEdge(ctx, file)
 	require.NoError(t, err)
 	p, ok := dagql.UnwrapAs[*frozen[*checkpointSelection]](edge.value)
 	require.True(t, ok)
 	require.Equal(t, "file", p.State.Path)
+	_, err = w.edge(ctx, file)
+	require.ErrorContains(t, err, "not materialized", "an eager operand must not get a memoized binding selection")
 	r := &CheckpointSnapshotReader{srv: ds, store: store, seen: map[uint64]dagql.AnyObjectResult{}}
 	restored, err := thawEdge[*File](dst, r, edge)
 	require.NoError(t, err)

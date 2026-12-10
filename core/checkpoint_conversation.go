@@ -181,7 +181,7 @@ func (w *CheckpointSnapshotWriter) conversation(ctx context.Context, res dagql.O
 				return nil, err
 			}
 		}
-		s, err := w.edge(ctx, obj)
+		s, err := w.bindingEdge(ctx, obj)
 		if err != nil {
 			return nil, fmt.Errorf("tool %s: %w", b.typeName(), err)
 		}
@@ -190,7 +190,7 @@ func (w *CheckpointSnapshotWriter) conversation(ctx context.Context, res dagql.O
 	for i, sk := range m.skillDirs {
 		s := checkpointSkill{Owner: sk.Owner, Unavailable: sk.unavailable}
 		if !s.Unavailable {
-			s.Value, err = w.edge(ctx, sk.Directory)
+			s.Value, err = w.bindingEdge(ctx, sk.Directory)
 			if w.opening != nil && (errors.Is(err, errCheckpointSessionResource) || errors.Is(err, errCheckpointPendingProducer)) {
 				// Keep the position and composition ownership. Don't guess which
 				// credential to inject or execute the producer to discover names.

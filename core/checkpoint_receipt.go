@@ -155,6 +155,11 @@ func verifyCheckpointManifest(ctx context.Context, manifest []byte, blobs agentc
 				if e.Row == 0 || e.Row >= uint64(len(states)) || want == "" || snapshotLogicalType(states[e.Row]) != want {
 					return fmt.Errorf("invalid %s operand for %s", want, p.snapshotName())
 				}
+				if _, selection := states[e.Row].(*checkpointSelection); selection {
+					if _, conversation := p.(*checkpointConversation); !conversation {
+						return errors.New("checkpoint selection is not a direct conversation binding")
+					}
+				}
 				return nil
 			})
 			if err != nil {
