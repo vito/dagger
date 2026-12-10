@@ -43,6 +43,9 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 	var selected string
 	spec := checkpointFilesystem{Kind: src.Type().Name()}
 	var platform Platform
+	var bound bool
+	var revision dagql.OutputRevision
+	var revisionOf func() (dagql.OutputRevision, error)
 	// A completed output (e.g. a browser screenshot) needs no running
 	// producer. Automatic cuts already checked the row's session resources
 	// in edge; copy the selected immutable bytes, never start its services.
@@ -50,7 +53,11 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 	switch d := src.(type) {
 	case dagql.ObjectResult[*Directory]:
 		v := d.Self()
-		if len(v.Services) > 0 && w.opening == nil {
+		v.outputMu.RLock()
+		bound, revision = len(v.Services) > 0, v.OutputRev
+		v.outputMu.RUnlock()
+		revisionOf = v.PersistedOutputRevision
+		if bound && w.opening == nil {
 			return nil, fmt.Errorf("checkpoint: service-bound Directory")
 		}
 		if v.HasPendingLazyComputation() {
@@ -75,7 +82,11 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 		}
 	case dagql.ObjectResult[*File]:
 		v := d.Self()
-		if len(v.Services) > 0 && w.opening == nil {
+		v.outputMu.RLock()
+		bound, revision = len(v.Services) > 0, v.OutputRev
+		v.outputMu.RUnlock()
+		revisionOf = v.PersistedOutputRevision
+		if bound && w.opening == nil {
 			return nil, fmt.Errorf("checkpoint: service-bound File")
 		}
 		if v.HasPendingLazyComputation() {
@@ -100,6 +111,39 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 		}
 	default:
 		return nil, fmt.Errorf("checkpoint: expected filesystem value")
+	}
+	// The producer may have published a service dependency after edge's
+	// initial admission check. Check the completed output's closure, then
+	// use the body latch/revision to reject overlapping publication before
+	// exporting any bytes. No cache lock is held across filesystem I/O.
+	if bound {
+		// evaluateLazy publishes the output revision before adding service
+		// dependencies, but holds its body latch across both operations.
+		settled, err := revisionOf()
+		if err != nil {
+			return nil, err
+		}
+		if settled != revision {
+			return nil, errors.New("checkpoint: service output changed during capture")
+		}
+		cache, err := dagql.EngineCache(ctx)
+		if err != nil {
+			return nil, err
+		}
+		reqs, err := cache.RequiredSessionResources(ctx, src)
+		if err != nil {
+			return nil, err
+		}
+		if len(reqs) != 0 {
+			return nil, fmt.Errorf("checkpoint: service output %w", errCheckpointSessionResource)
+		}
+	}
+	finalRevision, err := revisionOf()
+	if err != nil {
+		return nil, err
+	}
+	if revision != finalRevision {
+		return nil, errors.New("checkpoint: filesystem output changed during capture")
 	}
 	if strings.HasPrefix(spec.Name, ".wh.") {
 		return nil, errors.New("checkpoint: reserved whiteout name")
