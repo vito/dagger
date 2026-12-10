@@ -258,14 +258,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				// any object where this ID! is wanted, since every object implements
 				// the universal Node interface; the value is conveyed as its id.
 				dagql.Arg("object").Doc("The object whose methods become tools.").
-					Directive(dagql.ExpectedTypeDirective("Node")).
-					// The bound object's value is not needed to reconstruct the
-					// conversation when loaded — only its type, to expose its methods
-					// as tools — so carry it by reference and load it lazily. This
-					// keeps restoring a persisted session from re-running the call
-					// that produced the object (which may have side effects or may
-					// no longer be reproducible).
-					LazyRef(),
+					Directive(dagql.ExpectedTypeDirective("Node")),
+				// EXPERIMENT (eager withTools): the argument is no longer
+				// LazyRef(), so a replay of the conversation's recipe
+				// evaluates the bound object like any other ID argument.
 				dagql.Arg("except").Doc("Method names to exclude from the toolset (e.g. constructors, entrypoints)."),
 				dagql.Arg("version").Doc("Version of this binding's state contract. Recomposition preserves compatible state when the version is unchanged and resets to the newly bound object's defaults when it differs. Change this when the state layout changes incompatibly. Same-type tool returns retain the version. Module identity and ownership checks still apply."),
 			),
