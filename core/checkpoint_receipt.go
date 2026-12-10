@@ -141,6 +141,15 @@ func verifyCheckpointManifest(ctx context.Context, manifest []byte, blobs agentc
 		states[i+1] = state
 	}
 	for _, p := range states[1:] {
+		if s, ok := p.(*checkpointSelection); ok {
+			if s.Parent.Row >= uint64(len(states)) {
+				return errors.New("invalid checkpoint selection parent")
+			}
+			parent, ok := states[s.Parent.Row].(*checkpointFilesystem)
+			if !ok || parent.Kind != "Directory" {
+				return errors.New("checkpoint selection needs a saved Directory")
+			}
+		}
 		if x, ok := p.(hasSnapshotEdges); ok {
 			err := x.snapshotEdges(func(e *snapshotEdge, want string) error {
 				if e.Row == 0 || e.Row >= uint64(len(states)) || want == "" || snapshotLogicalType(states[e.Row]) != want {

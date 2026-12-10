@@ -134,6 +134,35 @@ func (w *CheckpointSnapshotWriter) conversation(ctx context.Context, res dagql.O
 		}
 		d.Model, d.Effort = l.model, l.reasoningEffort
 	}
+	if w.opening != nil {
+		// These directories are independent operands of this conversation,
+		// even when an earlier slot selects from a later one. A selection
+		// can freeze them on demand without broadening what the cut owns.
+		roots := map[uint64]bool{}
+		declare := func(d dagql.ObjectResult[*Directory]) error {
+			if d.Self() != nil {
+				id, err := d.ID()
+				if err != nil {
+					return err
+				}
+				roots[id.EngineResultID()] = true
+			}
+			return nil
+		}
+		for _, sk := range m.skillDirs {
+			if err := declare(sk.Directory); err != nil {
+				return nil, err
+			}
+		}
+		for _, b := range m.boundTools {
+			if d, ok := b.object.(dagql.ObjectResult[*Directory]); ok {
+				if err := declare(d); err != nil {
+					return nil, err
+				}
+			}
+		}
+		ctx = context.WithValue(ctx, checkpointSelectionRoots{}, roots)
+	}
 	var err error
 	if m.workspace.Self() != nil {
 		d.Workspace, err = w.edge(ctx, m.workspace)

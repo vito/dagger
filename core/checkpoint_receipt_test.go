@@ -112,6 +112,24 @@ func TestCheckpointReceiptClosure(t *testing.T) {
 			require.Nil(t, blobs)
 		})
 	}
+	t.Run("selection parent must be a filesystem snapshot", func(t *testing.T) {
+		a, err := freezePayload(ctx, w, &checkpointSelection{Parent: edge(fs), Kind: "Directory", Path: "a"})
+		require.NoError(t, err)
+		b, err := freezePayload(ctx, w, &checkpointSelection{Parent: edge(a), Kind: "Directory", Path: "b"})
+		require.NoError(t, err)
+		bad, err := freezePayload(ctx, w, &checkpointConversation{Owner: "author", Skills: []checkpointSkill{{Value: edge(b)}}})
+		require.NoError(t, err)
+		roster, err := freezePayload(ctx, w, &checkpointRoster{Version: checkpointRosterVersion, Agents: []checkpointAgent{{Handle: "author", State: AgentStateIdle, Conversation: edge(bad)}}})
+		require.NoError(t, err)
+		graph, err := cache.ExportMaterializedGraph(ctx, roster, snapshotPolicy)
+		require.NoError(t, err)
+		d, m := publishGraph(graph)
+		_, err = s.Commit(ctx, "current", prev, m, []digest.Digest{pack, layer, d})
+		require.ErrorContains(t, err, "checkpoint selection needs a saved Directory")
+		got, _, err := s.Load(ctx, "current")
+		require.NoError(t, err)
+		require.Equal(t, prev, got)
+	})
 	t.Run("typed operands", func(t *testing.T) {
 		// Keep exactly the same reachable ordinals, but put the skill's
 		// Directory in a slot that requires a Workspace.

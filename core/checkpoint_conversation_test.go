@@ -91,6 +91,13 @@ func TestCheckpointUnavailableSkill(t *testing.T) {
 	_, err = w.conversation(ctx, tip)
 	require.ErrorIs(t, err, errCheckpointSessionResource, "offline codec is unchanged")
 	w.opening = new(checkpointOpeningCheckout)
+	// No matching tool maps this credential. Even on an automatic cut the
+	// outer LLM check must refuse the whole row: it cannot prove that the
+	// capability only influenced the directory, not messages or tools.
+	_, err = w.edge(ctx, tip)
+	require.ErrorIs(t, err, errCheckpointSessionResource)
+	// Exercise the slot projection after the outer gate. The away probe
+	// covers that gate accepting the real configured tool and skill.
 	row, err := w.conversation(ctx, tip)
 	require.NoError(t, err)
 	stored, ok := dagql.UnwrapAs[*frozen[*checkpointConversation]](row)

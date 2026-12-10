@@ -45,6 +45,33 @@ func TestCheckpointPendingSelection(t *testing.T) {
 	b, err := restored.Self().Contents(dst, restored, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, "source bytes", string(b))
+	// These operands occur leaf first. Both ancestors are independently
+	// installed, so freeze them on demand without changing skill order.
+	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	w.seen = map[uint64]snapshotEdge{}
+	middle, err := parent.Self().Subdirectory(ctx, parent, "a", false)
+	require.NoError(t, err)
+	a, err := checkpointAttach(ctx, srv, middle)
+	require.NoError(t, err)
+	leaf, err := middle.Subdirectory(ctx, a, "./b", false)
+	require.NoError(t, err)
+	bdir, err := checkpointAttach(ctx, srv, leaf)
+	require.NoError(t, err)
+	seed, err := q.NewLLM(ctx, "recording/W10=", "")
+	require.NoError(t, err)
+	tip, err := checkpointAttach(ctx, srv, seed.WithSkills(bdir).WithSkills(a).WithSkills(parent))
+	require.NoError(t, err)
+	conv, err := w.edge(ctx, tip)
+	require.NoError(t, err)
+	saved, ok := dagql.UnwrapAs[*frozen[*checkpointConversation]](conv.value)
+	require.True(t, ok)
+	require.Len(t, saved.State.Skills, 3)
+	for i, want := range []string{"a/b", "a"} {
+		p, ok := dagql.UnwrapAs[*frozen[*checkpointSelection]](saved.State.Skills[i].Value.value)
+		require.True(t, ok)
+		require.Equal(t, want, p.State.Path)
+		require.Equal(t, saved.State.Skills[2].Value.Row, p.State.Parent.Row)
+	}
 	for _, path := range []string{"../sibling", "/absolute", "dir/../sibling", "", "."} {
 		invalid := *p.State
 		invalid.Path = path
