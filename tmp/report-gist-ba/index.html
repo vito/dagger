@@ -1,0 +1,554 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Resumable agent sessions: before and after</title>
+<style>
+:root{
+  --ink:#1c2330; --muted:#5b6678; --line:#c9d1dc; --bg:#f6f7f9; --card:#ffffff;
+  --blue:#2563eb; --bluebg:#e8f0fe; --green:#15803d; --greenbg:#e7f6ec;
+  --amber:#b45309; --amberbg:#fdf3e1; --red:#b91c1c; --redbg:#fde8e8;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:1080px;margin:0 auto;padding:28px 18px 80px}
+h1{font-size:30px;line-height:1.2;margin:0 0 6px}
+h2{font-size:22px;margin:46px 0 6px;padding-top:10px;border-top:2px solid var(--line)}
+p{margin:8px 0}
+.lede{font-size:18px;color:var(--muted);margin:0 0 14px}
+code{font:13.5px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;background:#eceff3;padding:1px 5px;border-radius:4px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:14px 0}
+.note{border-left:5px solid var(--amber);background:var(--amberbg)}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(215px,1fr))}
+.stat{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.stat .was{display:block;color:var(--red);font-size:17px;text-decoration:line-through;text-decoration-color:#e3a3a3}
+.stat .now{display:block;color:var(--green);font-size:27px;font-weight:700;line-height:1.15}
+.stat span.l{color:var(--muted);font-size:14px}
+.pair{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(400px,1fr));margin:12px 0}
+.side{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px 12px}
+.side.before{border-top:5px solid var(--red)}
+.side.after{border-top:5px solid var(--green)}
+.side h4{margin:0 0 6px;font-size:14px;letter-spacing:.06em;text-transform:uppercase}
+.side.before h4{color:var(--red)} .side.after h4{color:var(--green)}
+.side p{font-size:14.5px;color:var(--muted);margin:6px 0 0}
+table{border-collapse:collapse;width:100%;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;font-size:14.5px;margin:12px 0}
+th,td{text-align:left;vertical-align:top;padding:8px 10px;border-bottom:1px solid var(--line)}
+th{background:#eef1f5;font-size:13.5px}
+th.bc{background:var(--redbg);color:var(--red)} th.ac{background:var(--greenbg);color:var(--green)}
+tr:last-child td{border-bottom:0}
+td.bcol{background:#fff8f8} td.acol{background:#f6fcf8}
+.tag{display:inline-block;font-size:12.5px;font-weight:600;padding:1px 8px;border-radius:999px;white-space:nowrap}
+.g{background:var(--greenbg);color:var(--green)} .a{background:var(--amberbg);color:var(--amber)}
+.r{background:var(--redbg);color:var(--red)} .s{background:#eef1f5;color:#44506a}
+svg{width:100%;height:auto;display:block}
+svg text{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:#1c2330}
+.bx{fill:#fff;stroke:#44506a;stroke-width:1.5}
+.bb{fill:#e8f0fe;stroke:#2563eb;stroke-width:1.5}
+.bg{fill:#e7f6ec;stroke:#15803d;stroke-width:1.5}
+.ba{fill:#fdf3e1;stroke:#b45309;stroke-width:1.5}
+.br{fill:#fde8e8;stroke:#b91c1c;stroke-width:1.5}
+.bgr{fill:#f1f3f6;stroke:#9aa5b5;stroke-width:1.2}
+.bgh{fill:#fafbfc;stroke:#b8c0cc;stroke-width:1.2;stroke-dasharray:4 3}
+.ln{stroke:#44506a;stroke-width:1.6;fill:none}
+.lg{stroke:#15803d;stroke-width:2;fill:none}
+.la{stroke:#b45309;stroke-width:2;fill:none}
+.lr{stroke:#b91c1c;stroke-width:2;fill:none}
+.dash{stroke-dasharray:5 4}
+.t{font-size:13.5px} .tb{font-size:13.5px;font-weight:700} .ts{font-size:11.5px;fill:#5b6678} .tl{font-size:15px;font-weight:700}
+.small{font-size:14px;color:var(--muted)}
+nav{font-size:14px;margin:10px 0 0}
+nav a{color:var(--blue);text-decoration:none;margin-right:12px;white-space:nowrap}
+figure{margin:14px 0;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px}
+figcaption{color:var(--muted);font-size:14px;margin-top:6px}
+ul{margin:6px 0;padding-left:22px} li{margin:3px 0}
+</style>
+</head>
+<body>
+<main>
+
+<h1>Resumable agent sessions: before and after</h1>
+<p class="lede">The overnight prototype, shown as what megamerge did and what the prototype does instead. "Before" is <code>megamerge</code>; "after" is <code>tmp/agent-sessions-module-identity</code>.</p>
+
+<div class="card note">
+<b>Read this first.</b> Every number and test result was reported by the worker agents that did the work. Measurements are single runs. I confirmed branch tips but re-ran nothing. No multi-hour real session has been measured, and a few "before" figures are not clean pairs; those are marked.
+</div>
+
+<nav>
+<a href="#resume">Resume</a><a href="#kept">What outlives a session</a><a href="#own">Ownership</a><a href="#step">One step</a><a href="#chain">History</a><a href="#tools">Tools with secrets</a><a href="#crash">Crash</a><a href="#write">File writes</a><a href="#tui">TUI repaint</a><a href="#numbers">Numbers</a><a href="#cases">Cases</a><a href="#cost">What it costs</a><a href="#try">Try it</a>
+</nav>
+
+<div class="grid" style="margin-top:18px">
+  <div class="stat"><span class="was">+8.04</span><span class="now">+0.015</span><span class="l">cache results the session holds, per agent step</span></div>
+  <div class="stat"><span class="was">30 model calls replayed</span><span class="now">0</span><span class="l">on <code>dagger agent -r</code>, session with secret and staff tools</span></div>
+  <div class="stat"><span class="was">about 13 MB</span><span class="now">1.2–2.0 MB</span><span class="l">engine heap per file write, first 20 writes, real TUI</span></div>
+  <div class="stat"><span class="was">wipe, then replay</span><span class="now">resume hits</span><span class="l">after <code>kill -9</code> of the engine, same host boot</span></div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="resume">1. Resuming a session</h2>
+<div class="pair">
+<div class="side before"><h4>Before</h4>
+<svg viewBox="0 0 480 330" role="img" aria-label="Resume before">
+  <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#44506a"/></marker></defs>
+  <rect class="bb" x="10" y="10" width="150" height="38" rx="7"/><text class="tb" x="22" y="34">dagger agent -r</text>
+  <path class="ln" d="M85,48 L85,66" marker-end="url(#a1)"/>
+  <rect class="bx" x="10" y="68" width="250" height="38" rx="7"/><text class="t" x="22" y="92">rebuild the recipe from the trace</text>
+  <path class="ln" d="M85,106 L85,124" marker-end="url(#a1)"/>
+  <rect class="bx" x="10" y="126" width="250" height="38" rx="7"/><text class="t" x="22" y="150">ask the cache for its digest</text>
+  <path class="ln" d="M85,164 L85,182" marker-end="url(#a1)"/>
+  <rect class="br" x="10" y="184" width="250" height="38" rx="7"/><text class="tb" x="22" y="208">always a miss: nothing was kept</text>
+  <path class="ln" d="M85,222 L85,240" marker-end="url(#a1)"/>
+  <rect class="br" x="10" y="242" width="460" height="78" rx="7"/>
+  <text class="tb" x="22" y="264">Replay every step of the session</text>
+  <text class="ts" x="22" y="282">Every model step re-recorded. Every workspace version rebuilt.</text>
+  <text class="ts" x="22" y="297">Binary changes: the producing command runs again.</text>
+  <text class="ts" x="22" y="312">Private Git base: fetched again, and fails without credentials.</text>
+  <text class="ts" x="280" y="92">cost grows with the</text>
+  <text class="ts" x="280" y="107">length of the session</text>
+</svg>
+<p>The loader already tried the cache first. It never found anything, because the session's results were released at exit.</p></div>
+<div class="side after"><h4>After</h4>
+<svg viewBox="0 0 480 330" role="img" aria-label="Resume after">
+  <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#44506a"/></marker>
+  <marker id="a2g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#15803d"/></marker>
+  <marker id="a2a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b45309"/></marker></defs>
+  <rect class="bb" x="10" y="10" width="150" height="38" rx="7"/><text class="tb" x="22" y="34">dagger agent -r</text>
+  <path class="ln" d="M85,48 L85,66" marker-end="url(#a2)"/>
+  <rect class="bx" x="10" y="68" width="250" height="38" rx="7"/><text class="t" x="22" y="92">rebuild the recipe from the trace</text>
+  <path class="ln" d="M85,106 L85,124" marker-end="url(#a2)"/>
+  <rect class="bx" x="10" y="126" width="250" height="38" rx="7"/><text class="t" x="22" y="150">ask the cache for its digest</text>
+  <path class="lg" d="M85,164 L85,182" marker-end="url(#a2g)"/><text class="tb" x="94" y="178" style="fill:#15803d">hit</text>
+  <rect class="bg" x="10" y="184" width="290" height="136" rx="7"/>
+  <text class="tb" x="22" y="206">The conversation, as it was</text>
+  <text class="ts" x="22" y="224">Messages and the workspace snapshot,</text>
+  <text class="ts" x="22" y="239">including built binaries. Nothing replayed.</text>
+  <text class="ts" x="22" y="259">Tools load at first use; a secret prompts.</text>
+  <text class="ts" x="22" y="279">The new trace is given the recipe that was</text>
+  <text class="ts" x="22" y="294">just sent, so it can be resumed again.</text>
+  <path class="la" d="M260,145 L390,145 L390,182" marker-end="url(#a2a)"/><text class="tb" x="300" y="138" style="fill:#b45309">miss</text>
+  <rect class="ba" x="316" y="184" width="154" height="136" rx="7"/>
+  <text class="tb" x="326" y="206">Replay, as before</text>
+  <text class="ts" x="326" y="224">Pruned, format</text>
+  <text class="ts" x="326" y="239">changed, secret</text>
+  <text class="ts" x="326" y="254">declined, or host</text>
+  <text class="ts" x="326" y="269">rebooted after a</text>
+  <text class="ts" x="326" y="284">crash.</text>
+  <text class="ts" x="326" y="306">Never an error.</text>
+</svg>
+<p>Same command, same trace, same recipe. The only difference is that the cache now answers.</p></div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="kept">2. What outlives a session</h2>
+<div class="pair">
+<div class="side before"><h4>Before</h4>
+<svg viewBox="0 0 480 230" role="img" aria-label="Kept before">
+  <rect class="bgr" x="10" y="10" width="220" height="210" rx="8"/><text class="tl" x="22" y="34">Trace</text>
+  <rect class="bx" x="22" y="46" width="196" height="34" rx="6"/><text class="t" x="32" y="68">recipes of every call</text>
+  <rect class="bx" x="22" y="88" width="196" height="34" rx="6"/><text class="t" x="32" y="110">agent → committed digest</text>
+  <text class="ts" x="22" y="146">How to rebuild the session,</text>
+  <text class="ts" x="22" y="161">not the session itself.</text>
+  <rect class="bgr" x="250" y="10" width="220" height="210" rx="8"/><text class="tl" x="262" y="34">Engine cache</text>
+  <rect class="bgh" x="262" y="46" width="196" height="34" rx="6"/><text class="ts" x="272" y="67">conversation: released at exit</text>
+  <rect class="bgh" x="262" y="88" width="196" height="34" rx="6"/><text class="ts" x="272" y="109">its workspace: released at exit</text>
+  <text class="ts" x="262" y="146">Written to disk only on clean</text>
+  <text class="ts" x="262" y="161">shutdown, and a conversation</text>
+  <text class="ts" x="262" y="176">could not be written at all.</text>
+</svg></div>
+<div class="side after"><h4>After</h4>
+<svg viewBox="0 0 480 230" role="img" aria-label="Kept after">
+  <rect class="bgr" x="10" y="10" width="220" height="210" rx="8"/><text class="tl" x="22" y="34">Trace</text>
+  <rect class="bx" x="22" y="46" width="196" height="34" rx="6"/><text class="t" x="32" y="68">recipes of every call</text>
+  <rect class="bx" x="22" y="88" width="196" height="34" rx="6"/><text class="t" x="32" y="110">agent → committed digest</text>
+  <text class="ts" x="22" y="146">Unchanged. Still the index,</text>
+  <text class="ts" x="22" y="161">and still the fallback.</text>
+  <rect class="bgr" x="250" y="10" width="220" height="210" rx="8"/><text class="tl" x="262" y="34">Engine cache</text>
+  <rect class="bg" x="262" y="46" width="196" height="34" rx="6"/><text class="t" x="272" y="68">newest conversation: kept</text>
+  <rect class="bg" x="262" y="88" width="196" height="34" rx="6"/><text class="t" x="272" y="110">its files and skills: kept</text>
+  <text class="ts" x="262" y="146">An ordinary prunable entry.</text>
+  <text class="ts" x="262" y="161">Saved to disk after each commit,</text>
+  <text class="ts" x="262" y="176">so it survives an engine crash.</text>
+  <text class="ts" x="262" y="196">200-step conversation: 3 results.</text>
+</svg></div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="own">3. Who owns a cache result, and until when</h2>
+<div class="pair">
+<div class="side before"><h4>Before</h4>
+<svg viewBox="0 0 480 300" role="img" aria-label="Ownership before">
+  <rect class="br" x="10" y="10" width="460" height="280" rx="10"/>
+  <text class="tl" x="24" y="36">The session owns everything it touched</text>
+  <text class="ts" x="24" y="54">Nothing is let go until the session ends.</text>
+  <rect class="bx" x="24" y="66" width="432" height="34" rx="6"/><text class="t" x="34" y="88">every tool call's results (6–9 per call)</text>
+  <rect class="bx" x="24" y="106" width="432" height="34" rx="6"/><text class="t" x="34" y="128">every conversation step, workspace version and tool state</text>
+  <rect class="bx" x="24" y="146" width="432" height="34" rx="6"/><text class="t" x="34" y="168">every workspace version's ~28 loaded modules</text>
+  <rect class="bx" x="24" y="186" width="432" height="34" rx="6"/><text class="t" x="34" y="208">every snapshot the TUI read to repaint</text>
+  <rect class="bx" x="24" y="226" width="432" height="34" rx="6"/><text class="t" x="34" y="248">an install-span entry for every result × every span</text>
+  <text class="ts" x="24" y="278">A real engine reached about 29 GB this way.</text>
+</svg></div>
+<div class="side after"><h4>After</h4>
+<svg viewBox="0 0 480 300" role="img" aria-label="Ownership after">
+  <rect class="bgr" x="10" y="10" width="460" height="280" rx="10"/>
+  <text class="tl" x="24" y="36">Each holder has its own scope</text>
+  <text class="ts" x="24" y="54">Held by whoever touches it; released at a natural boundary.</text>
+  <rect class="ba" x="24" y="66" width="200" height="34" rx="6"/><text class="t" x="34" y="88">tool call</text>
+  <text class="ts" x="234" y="80">released when megamerge's lifecycle</text><text class="ts" x="234" y="94">says its client is finished</text>
+  <rect class="bb" x="24" y="106" width="200" height="34" rx="6"/><text class="t" x="34" y="128">agent step</text>
+  <text class="ts" x="234" y="127">released once the step is committed</text>
+  <rect class="bg" x="24" y="146" width="200" height="34" rx="6"/><text class="t" x="34" y="168">committed conversation</text>
+  <text class="ts" x="234" y="160">one per agent; replaced at each</text><text class="ts" x="234" y="174">commit; detached from its history</text>
+  <rect class="bb" x="24" y="186" width="200" height="34" rx="6"/><text class="t" x="34" y="208">workspace version's modules</text>
+  <text class="ts" x="234" y="200">released when the 256-entry table</text><text class="ts" x="234" y="214">drops that version</text>
+  <rect class="bb" x="24" y="226" width="200" height="34" rx="6"/><text class="t" x="34" y="248">TUI repaint</text>
+  <text class="ts" x="234" y="247">released at the next repaint</text>
+  <text class="ts" x="24" y="278">Install spans: 9 most recent per result. Session end releases all.</text>
+</svg></div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="step">4. One agent step</h2>
+<div class="pair">
+<div class="side before"><h4>Before</h4>
+<svg viewBox="0 0 480 250" role="img" aria-label="One step before">
+  <defs><marker id="a4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#44506a"/></marker></defs>
+  <rect class="bx" x="10" y="10" width="300" height="36" rx="7"/><text class="t" x="22" y="33">model replies, asks for a tool</text>
+  <path class="ln" d="M60,46 L60,60" marker-end="url(#a4)"/>
+  <rect class="bx" x="10" y="62" width="300" height="36" rx="7"/><text class="t" x="22" y="85">tool call runs in its own client</text>
+  <path class="ln" d="M60,98 L60,112" marker-end="url(#a4)"/>
+  <rect class="br" x="10" y="114" width="300" height="36" rx="7"/><text class="t" x="22" y="137">client finishes: its results stay</text>
+  <path class="ln" d="M60,150 L60,164" marker-end="url(#a4)"/>
+  <rect class="bx" x="10" y="166" width="300" height="36" rx="7"/><text class="t" x="22" y="189">commit: publish digest to the trace</text>
+  <rect class="br" x="326" y="62" width="144" height="140" rx="7"/>
+  <text class="tb" x="336" y="84">Left behind</text>
+  <text class="ts" x="336" y="104">+8.04 results</text>
+  <text class="ts" x="336" y="120">+15 span entries</text>
+  <text class="ts" x="336" y="136">previous step</text>
+  <text class="ts" x="336" y="152">still alive</text>
+  <text class="ts" x="336" y="176">all until the</text>
+  <text class="ts" x="336" y="192">session ends</text>
+  <text class="ts" x="10" y="232">megamerge already reclaimed the finished client's runtime; not its results.</text>
+</svg></div>
+<div class="side after"><h4>After</h4>
+<svg viewBox="0 0 480 250" role="img" aria-label="One step after">
+  <defs><marker id="a5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#44506a"/></marker></defs>
+  <rect class="bb" x="10" y="10" width="300" height="36" rx="7"/><text class="t" x="22" y="33">step starts under its own scope</text>
+  <path class="ln" d="M60,46 L60,60" marker-end="url(#a5)"/>
+  <rect class="ba" x="10" y="62" width="300" height="36" rx="7"/><text class="t" x="22" y="85">tool call claims under its client</text>
+  <path class="ln" d="M60,98 L60,112" marker-end="url(#a5)"/>
+  <rect class="bg" x="10" y="114" width="300" height="36" rx="7"/><text class="t" x="22" y="137">client finishes: its results released</text>
+  <path class="ln" d="M60,150 L60,164" marker-end="url(#a5)"/>
+  <rect class="bg" x="10" y="166" width="300" height="52" rx="7"/><text class="t" x="22" y="187">commit: hold new → detach → retain →</text><text class="t" x="22" y="205">let go of previous and of the step</text>
+  <rect class="bg" x="326" y="62" width="144" height="156" rx="7"/>
+  <text class="tb" x="336" y="84">Left behind</text>
+  <text class="ts" x="336" y="104">+0.015 results</text>
+  <text class="ts" x="336" y="120">+0.05 span entries</text>
+  <text class="ts" x="336" y="136">one conversation,</text>
+  <text class="ts" x="336" y="152">kept for resume</text>
+  <text class="ts" x="336" y="176">the caller keeps</text>
+  <text class="ts" x="336" y="192">only what the tool</text>
+  <text class="ts" x="336" y="208">returned to it</text>
+  <text class="ts" x="10" y="240">Saving to disk happens in the background and never delays the loop.</text>
+</svg></div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="chain">5. The conversation's history</h2>
+<div class="pair">
+<div class="side before"><h4>Before</h4>
+<svg viewBox="0 0 480 170" role="img" aria-label="History before">
+  <defs><marker id="a6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#44506a"/></marker></defs>
+  <rect class="bx" x="10" y="14" width="92" height="36" rx="6"/><text class="t" x="22" y="37">step 600</text>
+  <path class="ln" d="M102,32 L122,32" marker-end="url(#a6)"/>
+  <rect class="bx" x="124" y="14" width="92" height="36" rx="6"/><text class="t" x="136" y="37">step 599</text>
+  <path class="ln" d="M216,32 L236,32" marker-end="url(#a6)"/>
+  <rect class="bx" x="238" y="14" width="92" height="36" rx="6"/><text class="t" x="250" y="37">step 598</text>
+  <path class="ln" d="M330,32 L350,32" marker-end="url(#a6)"/>
+  <text class="t" x="356" y="37">…</text>
+  <path class="ln" d="M370,32 L386,32" marker-end="url(#a6)"/>
+  <rect class="bx" x="388" y="14" width="82" height="36" rx="6"/><text class="t" x="402" y="37">step 1</text>
+  <rect class="bgr" x="10" y="58" width="92" height="24" rx="5"/><text class="ts" x="16" y="75">workspace 600</text>
+  <rect class="bgr" x="124" y="58" width="92" height="24" rx="5"/><text class="ts" x="130" y="75">workspace 599</text>
+  <rect class="bgr" x="238" y="58" width="92" height="24" rx="5"/><text class="ts" x="244" y="75">workspace 598</text>
+  <text class="tb" x="10" y="114">Every step keeps the one before it alive.</text>
+  <text class="ts" x="10" y="132">600 steps: 2,405 results (measured in an earlier session).</text>
+  <text class="ts" x="10" y="148">Kept for a 200-step conversation: 204. Compaction frees nothing.</text>
+</svg></div>
+<div class="side after"><h4>After</h4>
+<svg viewBox="0 0 480 170" role="img" aria-label="History after">
+  <rect class="bg" x="10" y="14" width="92" height="36" rx="6"/><text class="t" x="22" y="37">step 600</text>
+  <path class="ln dash" d="M102,32 L150,32"/>
+  <text class="ts" x="158" y="28">previous step known by</text><text class="ts" x="158" y="43">digest only</text>
+  <rect class="bgr" x="10" y="58" width="92" height="24" rx="5"/><text class="ts" x="16" y="75">workspace 600</text>
+  <rect class="bgr" x="110" y="58" width="92" height="24" rx="5"/><text class="ts" x="116" y="75">tools, skills</text>
+  <text class="tb" x="10" y="114">The newest step stands alone. Its digest is unchanged.</text>
+  <text class="ts" x="10" y="132">Kept for a 200-step conversation: 3 results.</text>
+  <text class="ts" x="10" y="148">Rewinding to an old step replays the prefix (about 3 ms per step).</text>
+  <text class="ts" x="10" y="164">With an edit every step, about 4 results per step still chain.</text>
+</svg></div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="tools">6. Resuming when a tool holds a secret or other agents</h2>
+<div class="pair">
+<div class="side before"><h4>Before</h4>
+<svg viewBox="0 0 480 220" role="img" aria-label="Tools before">
+  <defs><marker id="a7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/></marker></defs>
+  <rect class="bx" x="10" y="20" width="150" height="50" rx="7"/><text class="tb" x="22" y="42">conversation</text><text class="ts" x="22" y="59">needs what tools need</text>
+  <path class="lr" d="M160,36 L250,30" marker-end="url(#a7)"/>
+  <path class="lr" d="M160,56 L250,92" marker-end="url(#a7)"/>
+  <rect class="bx" x="252" y="10" width="218" height="46" rx="7"/><text class="tb" x="264" y="30">Contributor</text><text class="ts" x="264" y="46">holds a GitHub token</text>
+  <rect class="bx" x="252" y="70" width="218" height="46" rx="7"/><text class="tb" x="264" y="90">staff</text><text class="ts" x="264" y="106">holds the worker agents</text>
+  <rect class="br" x="10" y="134" width="460" height="70" rx="7"/>
+  <text class="tb" x="22" y="156">A new session has neither, so the hit is refused</text>
+  <text class="ts" x="22" y="174">The whole chain replays: 30 model calls in the test session.</text>
+  <text class="ts" x="22" y="190">This is your everyday setup, so every real resume took this path.</text>
+</svg></div>
+<div class="side after"><h4>After</h4>
+<svg viewBox="0 0 480 220" role="img" aria-label="Tools after">
+  <rect class="bg" x="10" y="20" width="150" height="50" rx="7"/><text class="tb" x="22" y="42">conversation</text><text class="ts" x="22" y="59">hit on its own</text>
+  <path class="ln dash" d="M160,36 L250,30"/>
+  <path class="ln dash" d="M160,56 L250,92"/>
+  <text class="ts" x="170" y="20">holds</text>
+  <rect class="bb" x="252" y="10" width="218" height="46" rx="7"/><text class="tb" x="264" y="30">Contributor</text><text class="ts" x="264" y="46">first call: prompt, then loads</text>
+  <rect class="bb" x="252" y="70" width="218" height="46" rx="7"/><text class="tb" x="264" y="90">staff</text><text class="ts" x="264" y="106">finds the workers restored here</text>
+  <rect class="bg" x="10" y="134" width="460" height="70" rx="7"/>
+  <text class="tb" x="22" y="156">Tools are kept alive but checked where they are called</text>
+  <text class="ts" x="22" y="174">0 model calls replayed. Declining the prompt fails only that tool call.</text>
+  <text class="ts" x="22" y="190">A secret-built skill directory: prompt, then the original bytes.</text>
+</svg></div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="crash">7. When the engine dies</h2>
+<div class="pair">
+<div class="side before"><h4>Before</h4>
+<svg viewBox="0 0 480 250" role="img" aria-label="Crash before">
+  <defs><marker id="a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#44506a"/></marker></defs>
+  <rect class="bx" x="10" y="10" width="330" height="36" rx="7"/><text class="t" x="22" y="33">engine crashes, panics, or is killed</text>
+  <path class="ln" d="M60,46 L60,60" marker-end="url(#a8)"/>
+  <rect class="br" x="10" y="62" width="330" height="50" rx="7"/><text class="t" x="22" y="83">metadata database was only in memory;</text><text class="t" x="22" y="101">cache database written only on clean exit</text>
+  <path class="ln" d="M60,112 L60,126" marker-end="url(#a8)"/>
+  <rect class="br" x="10" y="128" width="330" height="36" rx="7"/><text class="t" x="22" y="151">next start: wipe all working state</text>
+  <path class="ln" d="M60,164 L60,178" marker-end="url(#a8)"/>
+  <rect class="ba" x="10" y="180" width="330" height="36" rx="7"/><text class="t" x="22" y="203">resume = replay everything from the trace</text>
+  <text class="ts" x="10" y="238">This is what cost you a session mid-work: the replay needed a private remote.</text>
+</svg></div>
+<div class="side after"><h4>After</h4>
+<svg viewBox="0 0 480 250" role="img" aria-label="Crash after">
+  <defs><marker id="a9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#44506a"/></marker>
+  <marker id="a9g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#15803d"/></marker>
+  <marker id="a9r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#b91c1c"/></marker></defs>
+  <rect class="bx" x="10" y="10" width="330" height="36" rx="7"/><text class="t" x="22" y="33">engine crashes, panics, or is killed</text>
+  <path class="ln" d="M60,46 L60,60" marker-end="url(#a9)"/>
+  <rect class="bb" x="10" y="62" width="330" height="50" rx="7"/><text class="t" x="22" y="83">on disk: a redo journal for the metadata,</text><text class="t" x="22" y="101">and the retained conversations</text>
+  <path class="ln" d="M60,112 L60,126" marker-end="url(#a9)"/>
+  <rect class="bx" x="10" y="128" width="330" height="36" rx="7"/><text class="t" x="22" y="151">same host boot, and every check passes?</text>
+  <path class="lg" d="M60,164 L60,178" marker-end="url(#a9g)"/><text class="tb" x="70" y="176" style="fill:#15803d">yes</text>
+  <rect class="bg" x="10" y="180" width="330" height="36" rx="7"/><text class="t" x="22" y="203">keep them; resume hits, nothing rebuilt</text>
+  <path class="lr" d="M340,146 L404,146 L404,178" marker-end="url(#a9r)"/><text class="tb" x="352" y="140" style="fill:#b91c1c">no</text>
+  <rect class="ba" x="350" y="180" width="120" height="36" rx="7"/><text class="t" x="360" y="203">wipe, replay</text>
+  <text class="ts" x="10" y="238">Lost either way: the step in flight and queued messages.</text>
+</svg></div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="write">8. Editing a file that is not part of any module</h2>
+<div class="pair">
+<div class="side before"><h4>Before</h4>
+<svg viewBox="0 0 480 250" role="img" aria-label="File write before">
+  <defs><marker id="a10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#44506a"/></marker></defs>
+  <rect class="bx" x="10" y="10" width="330" height="34" rx="7"/><text class="t" x="22" y="32">write scratch.txt</text>
+  <path class="ln" d="M60,44 L60,56" marker-end="url(#a10)"/>
+  <rect class="bx" x="10" y="58" width="330" height="34" rx="7"/><text class="t" x="22" y="80">new workspace version, new identity</text>
+  <path class="ln" d="M60,92 L60,104" marker-end="url(#a10)"/>
+  <rect class="br" x="10" y="106" width="330" height="34" rx="7"/><text class="t" x="22" y="128">all ~28 modules get a new identity</text>
+  <path class="ln" d="M60,140 L60,152" marker-end="url(#a10)"/>
+  <rect class="br" x="10" y="154" width="330" height="34" rx="7"/><text class="t" x="22" y="176">each reloads and builds new schema servers</text>
+  <path class="ln" d="M60,188 L60,200" marker-end="url(#a10)"/>
+  <rect class="br" x="10" y="202" width="330" height="34" rx="7"/><text class="t" x="22" y="224">the session keeps all of it until it ends</text>
+  <text class="ts" x="352" y="122">megabytes</text>
+  <text class="ts" x="352" y="137">per write;</text>
+  <text class="ts" x="352" y="152">a read-only</text>
+  <text class="ts" x="352" y="167">step costs</text>
+  <text class="ts" x="352" y="182">about 48 KB</text>
+</svg>
+<p>Your August fix (reload only modules the edit touches) still exists, but only for live host workspaces. An agent session runs on a snapshot, where every module is treated as touched.</p></div>
+<div class="side after"><h4>After</h4>
+<svg viewBox="0 0 480 250" role="img" aria-label="File write after">
+  <defs><marker id="a11" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#44506a"/></marker></defs>
+  <rect class="bx" x="10" y="10" width="330" height="34" rx="7"/><text class="t" x="22" y="32">write scratch.txt</text>
+  <path class="ln" d="M60,44 L60,56" marker-end="url(#a11)"/>
+  <rect class="bx" x="10" y="58" width="330" height="34" rx="7"/><text class="t" x="22" y="80">new workspace version, new identity</text>
+  <path class="ln" d="M60,92 L60,104" marker-end="url(#a11)"/>
+  <rect class="bg" x="10" y="106" width="330" height="34" rx="7"/><text class="t" x="22" y="128">a module is keyed by the files it reads</text>
+  <path class="ln" d="M60,140 L60,152" marker-end="url(#a11)"/>
+  <rect class="bg" x="10" y="154" width="330" height="34" rx="7"/><text class="t" x="22" y="176">cache hit: same module, same schemas</text>
+  <path class="ln" d="M60,188 L60,200" marker-end="url(#a11)"/>
+  <rect class="bg" x="10" y="202" width="330" height="34" rx="7"/><text class="t" x="22" y="224">a call still reads the version it acts in</text>
+  <text class="ts" x="352" y="122">709 module</text>
+  <text class="ts" x="352" y="137">loads in 20</text>
+  <text class="ts" x="352" y="152">writes → 63,</text>
+  <text class="ts" x="352" y="167">none from</text>
+  <text class="ts" x="352" y="182">a write</text>
+</svg>
+<p>An edit inside a module reloads that module and its dependents only. The audit fixed real stale reads: contextual files, module-to-module calls, modules served from the tree, declared Git clients.</p></div>
+</div>
+
+<figure>
+<svg viewBox="0 0 1000 250" role="img" aria-label="Heap growth over 20 file writes">
+  <text class="tl" x="14" y="22">Engine heap growth over 20 file writes (real TUI, live model, this repo, fresh engine, same build)</text>
+  <text class="t" x="14" y="62">module identity fix off</text><rect x="250" y="46" width="590" height="22" fill="#b91c1c" rx="3"/><text class="tb" x="848" y="62">+274 MiB</text>
+  <text class="ts" x="250" y="84">298 → 572 MiB. 709 module loads. A longer run flattened near +250 MB as the schema tables filled, then 2.4 MB per write.</text>
+  <text class="t" x="14" y="122">module identity fix on</text><rect x="250" y="106" width="78" height="22" fill="#15803d" rx="3"/><text class="tb" x="336" y="122">+36 MiB</text>
+  <text class="ts" x="250" y="144">298 → 334 MiB. 63 module loads, none from a write. What remains is module source reads kept as cache entries.</text>
+  <text class="ts" x="14" y="184">Both bars already include the ownership scopes. megamerge itself was not measured with its default table sizes. A control with the scopes off,</text>
+  <text class="ts" x="14" y="200">on a build with tiny tables and a warm engine, showed a further 4.1 MB and +304 session-held results per write that were never released:</text>
+  <text class="ts" x="14" y="216">that unbounded part is what the scopes remove, and it is the part that scales toward the 29 GB.</text>
+  <text class="ts" x="14" y="240">Single runs.</text>
+</svg>
+</figure>
+
+<!-- ============================================================ -->
+<h2 id="tui">9. What the TUI's repaint holds</h2>
+<div class="pair">
+<div class="side before"><h4>Before</h4>
+<svg viewBox="0 0 480 150" role="img" aria-label="Repaint before">
+  <text class="ts" x="10" y="18">One conversation snapshot read per step, plus four scalar fields each:</text>
+  <rect class="br" x="10" y="30" width="50" height="40" rx="5"/><text class="ts" x="18" y="54">step 1</text>
+  <rect class="br" x="68" y="30" width="50" height="40" rx="5"/><text class="ts" x="76" y="54">step 2</text>
+  <rect class="br" x="126" y="30" width="50" height="40" rx="5"/><text class="ts" x="134" y="54">step 3</text>
+  <rect class="br" x="184" y="30" width="50" height="40" rx="5"/><text class="ts" x="192" y="54">step 4</text>
+  <rect class="br" x="242" y="30" width="50" height="40" rx="5"/><text class="ts" x="250" y="54">step 5</text>
+  <rect class="br" x="300" y="30" width="50" height="40" rx="5"/><text class="ts" x="308" y="54">step 6</text>
+  <rect class="br" x="358" y="30" width="50" height="40" rx="5"/><text class="ts" x="366" y="54">step 7</text>
+  <rect class="br" x="416" y="30" width="50" height="40" rx="5"/><text class="ts" x="424" y="54">step 8</text>
+  <text class="tb" x="10" y="98">All held by the session for its whole life.</text>
+  <text class="ts" x="10" y="116">+50 results per 8-step read-only turn; +71 for a turn with two writes.</text>
+  <text class="ts" x="10" y="132">Each snapshot carries its own full message list, so this grows quadratically.</text>
+</svg></div>
+<div class="side after"><h4>After</h4>
+<svg viewBox="0 0 480 150" role="img" aria-label="Repaint after">
+  <text class="ts" x="10" y="18">Each repaint names what it holds; the next repaint releases the previous one:</text>
+  <rect class="bgh" x="10" y="30" width="50" height="40" rx="5"/><text class="ts" x="18" y="54">step 1</text>
+  <rect class="bgh" x="68" y="30" width="50" height="40" rx="5"/><text class="ts" x="76" y="54">step 2</text>
+  <rect class="bgh" x="126" y="30" width="50" height="40" rx="5"/><text class="ts" x="134" y="54">step 3</text>
+  <rect class="bgh" x="184" y="30" width="50" height="40" rx="5"/><text class="ts" x="192" y="54">step 4</text>
+  <rect class="bgh" x="242" y="30" width="50" height="40" rx="5"/><text class="ts" x="250" y="54">step 5</text>
+  <rect class="bgh" x="300" y="30" width="50" height="40" rx="5"/><text class="ts" x="308" y="54">step 6</text>
+  <rect class="bb" x="358" y="30" width="50" height="40" rx="5"/><text class="ts" x="366" y="54">step 7</text>
+  <rect class="bb" x="416" y="30" width="50" height="40" rx="5"/><text class="ts" x="424" y="54">step 8</text>
+  <text class="tb" x="10" y="98">Only the current repaint and the one before it are held.</text>
+  <text class="ts" x="10" y="116">+6 results per turn in both cases. Needs the new CLI and the new engine.</text>
+  <text class="ts" x="10" y="132">New risk: an ID kept across two full repaints fails once, then works on retry.</text>
+</svg></div>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="numbers">10. Numbers, side by side</h2>
+<table>
+<tr><th style="width:34%">Measure</th><th class="bc" style="width:19%">Before</th><th class="ac" style="width:19%">After</th><th>How it was measured</th></tr>
+<tr><td>Results the session holds, per agent step</td><td class="bcol">+8.04</td><td class="acol">+0.015</td><td>200 recorded-model steps</td></tr>
+<tr><td>Results the session holds, per tool call</td><td class="bcol">6–9</td><td class="acol">about 0</td><td>20 module function calls, then the per-step scope</td></tr>
+<tr><td>Install-span entries, per step</td><td class="bcol">+15</td><td class="acol">+0.05</td><td>200 recorded-model steps. This table led the 29 GB profile</td></tr>
+<tr><td>Results the session holds, per TUI turn</td><td class="bcol">+50 to +71</td><td class="acol">+6</td><td>Real TUI, live model</td></tr>
+<tr><td>Results kept for a 200-step conversation</td><td class="bcol">204</td><td class="acol">3</td><td>Retained closure, history attached against detached</td></tr>
+<tr><td>Model calls replayed on resume</td><td class="bcol">30</td><td class="acol">0</td><td>Test session with a secret-holding tool and a staff-like tool</td></tr>
+<tr><td>Rebuilds of a binary on resume</td><td class="bcol">1 (producer reruns)</td><td class="acol">0</td><td>Random-nonce tool, built turns earlier; same engine and after restart</td></tr>
+<tr><td>Heap per file write, first 20 writes</td><td class="bcol">about 13 MB</td><td class="acol">1.2–2.0 MB</td><td>Real TUI. Before = same build with the identity fix off</td></tr>
+<tr><td>Module loads over 20 writes</td><td class="bcol">709</td><td class="acol">63, none from a write</td><td>Same runs</td></tr>
+<tr><td>Heap per read-only step</td><td class="bcol">83 KB</td><td class="acol">48–54 KB</td><td>Recorded test, 900 steps, fresh engine per mode; real TUI for 48</td></tr>
+<tr><td>Heap that prunable entries reach before a prune</td><td class="bcol">about 10 GiB</td><td class="acol">about 4 GiB</td><td>Derived: the size estimate counted 3 KB per entry, measured 8–11 KB</td></tr>
+<tr><td>After <code>kill -9</code> of the engine</td><td class="bcol">wipe, replay</td><td class="acol">resume hits</td><td>Kill after two turns, restart, original nonce (same host boot)</td></tr>
+</table>
+<p class="small">Unchanged and still growing: about 7 KB per step of session bookkeeping; about 6–8 results per turn held by the CLI, including the turn-end conversation, so compaction does not yet free old history text.</p>
+
+<!-- ============================================================ -->
+<h2 id="cases">11. Case by case</h2>
+<table>
+<tr><th style="width:27%">Case</th><th class="bc" style="width:19%">Before</th><th class="ac" style="width:19%">After</th><th>Note</th></tr>
+<tr><td>Text edit by a tool</td><td class="bcol"><span class="tag g">kept</span></td><td class="acol"><span class="tag g">kept</span></td><td>Unchanged: recorded as an embedded patch.</td></tr>
+<tr><td>Binary or large change (<code>go test -c</code>, pprof)</td><td class="bcol"><span class="tag r">producer reruns</span></td><td class="acol"><span class="tag g">kept</span></td><td>The snapshot is kept with the conversation.</td></tr>
+<tr><td>Private Git base</td><td class="bcol"><span class="tag r">replay needs the remote</span></td><td class="acol"><span class="tag g">not touched on a hit</span></td><td>Only a miss replays.</td></tr>
+<tr><td>Tool holding a secret</td><td class="bcol"><span class="tag a">whole chain replays</span></td><td class="acol"><span class="tag g">hit; prompt at first use</span></td><td>Prompt path proven by unit test only.</td></tr>
+<tr><td>Tool holding agents (staff)</td><td class="bcol"><span class="tag a">whole chain replays</span></td><td class="acol"><span class="tag g">hit</span></td><td>Resolves to the workers restored in the new session.</td></tr>
+<tr><td>Output built with a secret</td><td class="bcol"><span class="tag a">replays</span></td><td class="acol"><span class="tag g">prompt, then hit</span></td><td>Different secret rebuilds; declined makes only that thing unavailable.</td></tr>
+<tr><td>Services, MCP servers</td><td class="bcol"><span class="tag s">restart</span></td><td class="acol"><span class="tag s">restart</span></td><td>Unchanged. They never block saving.</td></tr>
+<tr><td>Edit outside any module</td><td class="bcol"><span class="tag r">all modules reload</span></td><td class="acol"><span class="tag g">no reload</span></td><td>Needs the module-identity commits.</td></tr>
+<tr><td>Rewind or branch to an earlier turn</td><td class="bcol"><span class="tag g">instant while session lives</span></td><td class="acol"><span class="tag a">prefix replay</span></td><td>A regression you approved. Builds stayed cached in the test.</td></tr>
+<tr><td><code>/compact</code></td><td class="bcol"><span class="tag r">frees nothing</span></td><td class="acol"><span class="tag a">adds nothing</span></td><td>Old history text is still held by the CLI's turn-end conversation.</td></tr>
+<tr><td>State with a cache volume or Git/filesync mirror</td><td class="bcol"><span class="tag r">lost on crash</span></td><td class="acol"><span class="tag r">lost on crash</span></td><td>Left out of the running save; the engine log says so.</td></tr>
+<tr><td>Step in flight, queued messages, at a crash</td><td class="bcol"><span class="tag r">lost</span></td><td class="acol"><span class="tag r">lost</span></td><td>Agents come back idle at their last commit.</td></tr>
+</table>
+
+<h3 style="margin-top:26px">By what happened to the engine</h3>
+<table>
+<tr><th style="width:36%">Event</th><th class="bc" style="width:20%">Before</th><th class="ac" style="width:20%">After</th><th>Evidence</th></tr>
+<tr><td>Clean exit, same engine</td><td class="bcol"><span class="tag a">replay</span></td><td class="acol"><span class="tag g">hit</span></td><td>Nonce test</td></tr>
+<tr><td>Graceful restart</td><td class="bcol"><span class="tag a">replay</span></td><td class="acol"><span class="tag g">hit</span></td><td>Nonce test after restart</td></tr>
+<tr><td>Crash, panic, OOM-kill, <code>kill -9</code>; same boot</td><td class="bcol"><span class="tag r">wipe, replay</span></td><td class="acol"><span class="tag g">hit</span></td><td>Kill test</td></tr>
+<tr><td>Host reboot or power loss</td><td class="bcol"><span class="tag r">wipe, replay</span></td><td class="acol"><span class="tag r">wipe, replay</span></td><td>Restart under a different boot token</td></tr>
+<tr><td>Cache pruned</td><td class="bcol"><span class="tag a">replay</span></td><td class="acol"><span class="tag a">replay</span></td><td>Nonce differs after prune; agent works</td></tr>
+<tr><td>Engine upgrade changing the cache format</td><td class="bcol"><span class="tag a">replay</span></td><td class="acol"><span class="tag a">replay</span></td><td>By design; not tested</td></tr>
+</table>
+
+<!-- ============================================================ -->
+<h2 id="cost">12. What it costs, and what did not change</h2>
+<table>
+<tr><th style="width:27%">Trade-off</th><th class="bc" style="width:24%">Before</th><th class="ac" style="width:24%">After</th><th>Your call?</th></tr>
+<tr><td>Metadata write, every engine</td><td class="bcol">2218 ns</td><td class="acol">2627 ns (+18%), for the redo journal</td><td>Yes. Own commits; drop it and crash survival goes.</td></tr>
+<tr><td>Rewind to an old step</td><td class="bcol">Instant while the session lives</td><td class="acol">Replays the prefix, about 3 ms per step</td><td>Approved.</td></tr>
+<tr><td>Failure attribution to spans</td><td class="bcol">Every span that returned the result</td><td class="acol">The nine most recent</td><td>Yes.</td></tr>
+<tr><td>CLI ↔ engine protocol</td><td class="bcol">—</td><td class="acol">Two request headers to name and release a scope</td><td>Yes.</td></tr>
+<tr><td>When the cache prunes</td><td class="bcol">At about 1M entries</td><td class="acol">At about 450k entries</td><td>Yes; affects every user.</td></tr>
+<tr><td>Module identity</td><td class="bcol">Includes the whole workspace version</td><td class="acol">Its own files, for snapshot workspaces. An unbound call falls back to the first version loaded</td><td>Yes. Separate branch until you decide.</td></tr>
+<tr><td>Lifecycle models (TLA+)</td><td class="bcol">Match the code</td><td class="acol">Not updated</td><td>Follow-up.</td></tr>
+</table>
+
+<div class="pair">
+<div class="side before"><h4>Did not change</h4>
+<ul>
+<li>The CLI: <code>dagger agent</code>, exit, <code>dagger agent -r</code>. No new command or flag.</li>
+<li>The trace and its control records. Still the index and the fallback.</li>
+<li>The dagql ID as the one representation of state.</li>
+<li>Secrets: never stored; re-asked through the approval prompt.</li>
+<li>Session end still releases everything the session holds.</li>
+</ul></div>
+<div class="side after"><h4>Not proven or not done</h4>
+<ul>
+<li>No multi-hour real session measured.</li>
+<li><code>/compact</code> and model switch through the CLI, including after <code>-r</code>: unit tests only.</li>
+<li>Git-workspace resume after a restart or kill, with the identity fix: untested.</li>
+<li>Workspace history still chains (about 4 results per step).</li>
+<li>Cloud: needs service-side work; nothing built.</li>
+</ul></div>
+</div>
+
+<figure>
+<svg viewBox="0 0 1000 120" role="img" aria-label="Size against the failed attempt">
+  <text class="tl" x="14" y="22">Size, against the failed checkpoint branch (non-test lines added on megamerge)</text>
+  <text class="t" x="14" y="58">Failed branch</text><rect x="230" y="42" width="600" height="22" fill="#b91c1c" rx="3"/><text class="tb" x="838" y="58">14,181</text>
+  <text class="t" x="14" y="94">Prototype</text><rect x="230" y="78" width="225" height="22" fill="#15803d" rx="3"/><text class="tb" x="463" y="94">about 5,300, plus about 6,300 of tests</text>
+</svg>
+<figcaption>The failed branch added a format, a store and a loader, supported Dang modules only, and refused on Services, Containers and MCP. The prototype has no per-module code, and nothing in it blocks a save or an exit.</figcaption>
+</figure>
+
+<!-- ============================================================ -->
+<h2 id="try">13. Try it</h2>
+<table>
+<tr><th style="width:38%">Branch (on megamerge)</th><th>Contents</th></tr>
+<tr><td><code>tmp/agent-sessions-module-identity</code></td><td>Everything in this report.</td></tr>
+<tr><td><code>tmp/agent-sessions</code></td><td>The same without the module-identity change.</td></tr>
+</table>
+<ul>
+<li>Deploy the new CLI and engine together with <code>hack/dev</code>.</li>
+<li>Watch <code>:6060/debug/dagql/ownership</code>: <code>session_edges</code> should rise by about 6–8 per turn, not per step or per write.</li>
+<li>For a "before" on the same build, set <code>_DAGGER_NO_SCOPED_RELEASE=1</code> and <code>_DAGGER_NO_CONVERSATION_DETACH=1</code> on the engine; an empty <code>_EXPERIMENTAL_DAGGER_CRASH_RECOVERY_TOKEN=</code> turns crash recovery off.</li>
+<li>Resume: build a binary in one turn, exit, <code>dagger agent -r &lt;trace&gt;</code>. Then <code>docker kill</code> the engine, start it, resume again.</li>
+</ul>
+
+<p class="small" style="margin-top:40px">Companion to the first report (<code>f765df978188f6720379324b90a0ef11</code>), which explains the design in more depth. Requirements and per-worker results are in the context gist <code>83bf863e1d01cf28d20ebd9a715d4479</code>.</p>
+</main>
+</body>
+</html>
