@@ -187,4 +187,63 @@ So the honest description of option 3 is:
 
 That is a table of calls by digest, stored as cache entries.
 
+## 2. What a recipe-only row touches
+
+### The single invariant
+
+> **A lazy argument given as a recipe is never turned into a result on its
+> holder's behalf.** The holder may keep the recipe's calls alive. Nothing
+> looks them up, loads them, gives them a value, or asks a session for what
+> they would require, until the tool is used. When the argument is handed to
+> a resolver it is the recipe, never a handle.
+
+This is what `dagql/lazy_ref_arg_test.go:16-90` checks: after loading
+`bindTool(object: <recipe>)` in a session that has not bound the object's
+resource, warm or cold, the resolver ran once and saw `!seenID.IsHandle()`
+with the recipe's digest (`:84-86`).
+
+Today the invariant holds **by shape**: an inline call is not a row, so
+nothing can find it, load it or fill it, and `lazyIDFromResultCallRef` tells
+"recipe" from "handle" by whether the reference is a call or a row
+(`dagql/call_request_input.go:471-481`). With option 3 it must hold **by
+rule**, in two places:
+
+1. **One predicate on the entry** ("this is a recipe row"), honoured wherever
+   a row can be the answer. The Cloud's `noValueLocked`
+   (`dagql/cache_remote_entries.go:708-727`) is the model and could be widened:
+   it already guards the lookup filter, loads by number and publication.
+2. **`lazyIDFromResultCallRef`**: a reference to a recipe row gives the recipe
+   ID rebuilt from the row's frame, never a handle.
+
+### Where a recipe row would be made
+
+At one site: where a finished call's frame is stored and its references are
+walked for dependencies (`dagql/cache.go:8725-8863`). An inline call inside a
+lazy argument would become find-or-create rows there, under the lock that
+registers the holder's dependencies (`:9104-9123`). Request frames would stay
+as they are (inline), so lookups before the call runs make no rows, and the
+digests are unchanged: a reference by row digests as the row's frame does
+(`dagql/result_call_frame.go:1588-1599`, `:1548-1586`). (**Inferred**: this is
+a design, not code that exists.)
+
+### What each part of the cache would have to learn
+
+| Area | Today (evidence) | With recipe rows | Mark |
+| --- | --- | --- | --- |
+| Lookup by digest: `lookupCacheForDigests` | Candidates come from digest postings, each passed through `servableCandidateLocked` (`dagql/cache.go:8156-8203`; `dagql/cache_egraph.go:705-761`, `:945-970`). | Either recipe rows get no postings (then nothing changes), or the filter passes them by, as it does for `noValueLocked` (`:744-747`). | Verified / Inferred |
+| Lookup by call: `lookupCallRequest`, `resultIDForCall` | Same candidates plus the term match (`cache.go:8113-8154`; `cache_egraph.go:994-1030`, `:1808-1837`). | Same answer: no term for a recipe row, or the same filter. | Verified / Inferred |
+| `recipeLoadState.loadRecipeVertex` | Looks up by digest, loads inputs **except lazy arguments** (`dagql/server.go:1783-1803`, `:1839-1841`, `:1923-1955`), builds the lazy argument inline (`:2060-2074`), looks up by call, runs (`:1884-1891`). | Unchanged, if rows are made at publication. | Verified / Inferred |
+| Load by number | `sharedResultByResultID` refuses an entry with no value: `errEntryHasNoValue` (`dagql/cache_persistence_resolver.go:79-119`). | Must refuse a recipe row the same way. | Verified / Inferred |
+| Publication, "one current entry per recipe" | A finished call adopts, replaces or retires the entry `entriesByRecipe` names (`cache.go:8898-9026`; `dagql/cache_current_entry.go:12-52`). | A recipe row must not be in `entriesByRecipe`, or the first real run of that call would retire it or try to fill it. It needs an index of its own. | Verified / Inferred |
+| Session resources | An entry's requirement is its own handle plus its dependencies', **skipping held ones** (`cache.go:1007-1059`, held skip at `:1038-1043`). Recipe loads bind resources only through inputs they evaluate (`server.go:1700-1754`); classification skips lazy arguments too (`dagql/recipe_classification.go:118-119`). | Works as is. A recipe row has no handle of its own (its call never ran), and its holder only holds it. | Verified |
+| Ownership and collection | A dependency edge is one ownership unit (`cache.go:9104-9123`); an unowned entry is removed and its dependencies follow (`cache.go:2447-2514`). | Works as is: recipe rows go when their last holder goes. Between being made and the holder's edge landing they need a hold, as loaded inputs have a session edge. | Verified / Inferred |
+| Prune and the size estimate | The estimate is `8192 x number of entries` plus terms, classes and value payload bytes (`cache.go:119-136`, `:7171-7188`); the memory prune frees that uniform share per entry (`dagql/cache_prune.go:140-148`, `:771-776`). | Each recipe row would count as 8 KiB (9.4 KiB with a term and a class: section 8) while costing about 2 KiB (section 4). The estimate has to learn the kind, or over-prune. | Verified / Inferred |
+| Saved codec | A row with no value is written as an absent value, and the save **fails by name** if the frame's type is not nullable (`dagql/cache_persistence_worker.go:715-725`; `dagql/cache_persistence_codec_test.go:741-743`). | Needs a new envelope kind ("recipe"). The reference walker rejects unknown kinds (`dagql/cache_persistence_codec.go:801-833`), so every reader of envelopes learns it. | Verified |
+| Import | Requires a non-empty envelope of the current version (`dagql/cache_persistence_import.go:196-208`); a `null` kind becomes a value (`:275-286`); class membership and "indexed" come from saved rows (`:192-194`, `:456-467`). | New kind, new envelope version (5 -> 6), new schema version (27 -> 28). Old stores are wiped on import, as for the earlier bumps the comment lists (17, 18, 19, 22, 23, 24, 27: `cache.go:222-270`). | Verified / Inferred |
+| Exports and Cloud merge | Capture walks dependencies and needs a transferable frame per row (`dagql/cache_value_capture.go:230-248`); a bundle row is a record with an envelope (`dagql/cache_transfer_types.go:71-107`); the Cloud keeps every record as saved and never decodes one (`cache_persistence_import.go:261-263`), and counts "has a stored record" as "has a value" (`dagql/cache_stored_prune.go:44-50`). | Bundle version 13 -> 14. Merge on an engine must install recipe rows as recipe rows. Whether the Cloud can carry them as opaque records without its pool, sizes and placement treating them as values: **Unknown**. | Verified / Unknown |
+| Telemetry call payloads | `RecipeCalls` follows a reference by row to that row's frame (`result_call_frame.go:676-694`, `:775-794`). | Unchanged output. | Verified |
+| `RecipeID` through it | `resolveRefRecipeID` needs only the referenced row's frame (`result_call_frame.go:2039-2076`). | Unchanged. This is also how rule 2 above gets the recipe back. | Verified |
+| Detach | `DetachReceiver` gives up a result's recipe (`dagql/cache_detach.go:20-31`). | Never runs on a recipe row (no resolver ran), so a recipe row cannot lose its recipe. Good, and one more reason not to fill it (section 3). | Inferred |
+| The other `noValueLocked` sites | About 40 lines outside tests: merge, stored bundles, stored sizes, list items, schema loader, run names, debug. | Each needs a look: most are Cloud paths where the wider predicate is harmless, but none was written with "has a frame and dependencies" in mind. | Unknown |
+
 <!-- more sections follow -->
