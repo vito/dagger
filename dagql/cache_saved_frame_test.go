@@ -145,21 +145,29 @@ func TestSavedFormWritesArgumentCallAsItsID(t *testing.T) {
 	require.Same(t, object, holder.Args[0].Value.ResultRef.Call, "the frame itself is not changed")
 	require.Nil(t, holder.Args[0].Value.CallID)
 	arg := written.Args[0].Value
-	require.Nil(t, arg.ResultRef)
 	require.NotNil(t, arg.CallID)
 	saved, err := json.Marshal(written)
 	require.NoError(t, err)
-	require.Contains(t, string(saved), `"args":[{"name":"object","value":{"kind":"result_ref","callID":"`)
+	require.Contains(t, string(saved), `"args":[{"name":"object","value":{"kind":"result_ref","resultRef":{"resultID":18446744073709551615},"callID":"`)
 	require.NotContains(t, string(saved), `"call":`)
 	require.Less(t, len(saved), 64<<10, "201 frames and one kilobyte, each once")
 	require.Contains(t, string(before), `"call":`, "a frame's JSON alone writes the call out")
 
-	// The save's estimate, made without encoding anything, is near it.
-	nested, ids := holder.savedInlineCallBytes(maxSavedInlineCallBytes, maxSavedCallIDBytes)
-	require.Zero(t, nested)
-	require.Greater(t, ids, int64(len(*arg.CallID))/2)
-	require.Less(t, ids, int64(len(*arg.CallID))*2)
-	require.False(t, savedFrameTooLarge(holder))
+	// The save's count of what the frame writes out has none of it.
+	require.Zero(t, holder.savedInlineCallBytes(maxSavedInlineCallBytes))
+	require.Equal(t, int64(maxSavedInlineCallBytes+1), holder.inlineCallBytes(maxSavedInlineCallBytes))
+
+	// An engine that does not read the ID reads a reference to a row the
+	// entry does not depend on, which fails its import
+	// (validateStoredOwnership).
+	unread := &ResultCall{}
+	require.NoError(t, json.Unmarshal(saved, unread))
+	var rows []uint64
+	require.NoError(t, visitResultCallReferences(unread, func(ref *PersistedRef) error {
+		rows = append(rows, ref.ResultID)
+		return nil
+	}))
+	require.Equal(t, []uint64{savedCallIDRow}, rows)
 
 	read := &ResultCall{}
 	require.NoError(t, json.Unmarshal(saved, read))
@@ -205,6 +213,10 @@ func TestSavedFormWritesArgumentCallAsItsID(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(`{"kind":"field","field":"holder","args":[{"name":"object","value":{"kind":"result_ref","callID":"`+id+`"}}]}`), read))
 		require.Error(t, read.loadCallIDs(), "ID %q", id)
 	}
+	// So is one beside a reference to a result.
+	beside := &ResultCall{}
+	require.NoError(t, json.Unmarshal([]byte(strings.Replace(string(saved), `"resultID":18446744073709551615`, `"resultID":7`, 1)), beside))
+	require.ErrorContains(t, beside.loadCallIDs(), "beside its value")
 }
 
 // What an ID cannot stand for is written nested, as a frame's JSON writes
@@ -254,13 +266,11 @@ func TestSavedFormWritesNestedWhatNoIDStandsFor(t *testing.T) {
 			saved, err := json.Marshal(written)
 			require.NoError(t, err)
 			require.Equal(t, tc.ids, strings.Count(string(saved), `"callID":`))
-			nested, ids := tc.holder.savedInlineCallBytes(maxSavedInlineCallBytes, maxSavedCallIDBytes)
+			nested := tc.holder.savedInlineCallBytes(maxSavedInlineCallBytes)
 			if tc.ids == 0 {
 				require.Equal(t, string(plain), string(saved))
-				require.Zero(t, ids)
 				require.Equal(t, tc.holder.inlineCallBytes(maxSavedInlineCallBytes), nested)
 			} else {
-				require.NotZero(t, ids)
 				require.Less(t, nested, tc.holder.inlineCallBytes(maxSavedInlineCallBytes))
 			}
 			after, err := json.Marshal(tc.holder)
@@ -278,33 +288,37 @@ func TestSavedFormWritesNestedWhatNoIDStandsFor(t *testing.T) {
 }
 
 // The bounds still hold: a frame is left out of a save for a call that is
-// written nested and has many paths to its inputs, and for one whose ID
-// alone is larger than a save writes.
+// written nested and has many paths to its inputs, when the save reads the
+// entry, and for a call whose ID is longer than a save writes, when the save
+// encodes it.
 func TestSavedFrameTooLarge(t *testing.T) {
 	t.Parallel()
+	const limit = maxSavedInlineCallBytes
 	for name, tc := range map[string]struct {
 		object   *ResultCall
 		tooLarge bool
 	}{
-		"few paths":                {object: savedFrameTestSharedCall(3, 1<<10)},
-		"many paths, as an ID":     {object: savedFrameTestSharedCall(200, 1<<10)},
-		"few paths, nested":        {object: savedFrameTestNestedCall(3, 1<<10)},
-		"many paths, nested":       {object: savedFrameTestNestedCall(12, 1<<10), tooLarge: true},
-		"a megabyte, as an ID":     {object: savedFrameTestSharedCall(200, 1<<20)},
-		"too many bytes, as an ID": {object: savedFrameTestSharedCall(200, maxSavedCallIDBytes), tooLarge: true},
-		"too many bytes, one path": {object: savedFrameTestSharedCall(0, maxSavedCallIDBytes), tooLarge: true},
+		"few paths":            {object: savedFrameTestSharedCall(3, 1<<10)},
+		"many paths, as an ID": {object: savedFrameTestSharedCall(200, 1<<10)},
+		"few paths, nested":    {object: savedFrameTestNestedCall(3, 1<<10)},
+		"many paths, nested":   {object: savedFrameTestNestedCall(12, 1<<10), tooLarge: true},
+		"2^200 paths, nested":  {object: savedFrameTestNestedCall(200, 1<<10), tooLarge: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			require.Equal(t, tc.tooLarge, savedFrameTooLarge(savedFrameTestHolder("holder", tc.object)))
+			holder := savedFrameTestHolder("holder", tc.object)
+			require.Equal(t, tc.tooLarge, holder.savedInlineCallBytes(limit) > limit)
+			if !tc.tooLarge {
+				_, err := holder.savedForm(context.Background())
+				require.NoError(t, err)
+			}
 		})
 	}
-	nested, ids := savedFrameTestHolder("holder", savedFrameTestNestedCall(200, 1<<10)).savedInlineCallBytes(maxSavedInlineCallBytes, maxSavedCallIDBytes)
-	require.Equal(t, int64(maxSavedInlineCallBytes+1), nested)
-	require.Zero(t, ids)
-	nested, ids = savedFrameTestHolder("holder", savedFrameTestSharedCall(2, 2*maxSavedCallIDBytes)).savedInlineCallBytes(maxSavedInlineCallBytes, maxSavedCallIDBytes)
-	require.Zero(t, nested)
-	require.Equal(t, int64(maxSavedCallIDBytes+1), ids)
-	require.Zero(t, func() int64 { n, _ := (*ResultCall)(nil).savedInlineCallBytes(1, 1); return n }())
+	require.Zero(t, (*ResultCall)(nil).savedInlineCallBytes(limit))
+
+	holder := savedFrameTestHolder("holder", savedFrameTestSharedCall(2, maxSavedCallIDBytes))
+	require.Zero(t, holder.savedInlineCallBytes(limit), "the read expects an ID")
+	_, err := holder.savedForm(context.Background())
+	require.ErrorContains(t, err, "whose ID takes")
 
 	// A call whose ID does not give it back is written nested after all,
 	// and the save fails for one too large to be: two frames of one recipe
@@ -319,9 +333,9 @@ func TestSavedFrameTooLarge(t *testing.T) {
 		Kind: ResultCallKindField, Field: "pair", Type: typ, Receiver: &ResultCallRef{Call: twin("a")},
 		Args: []*ResultCallArg{{Name: "other", Value: &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{Call: twin("b")}}}},
 	}
-	holder := savedFrameTestHolder("holder", object)
-	require.False(t, savedFrameTooLarge(holder), "the read expects an ID")
-	_, err := holder.savedForm(context.Background())
+	holder = savedFrameTestHolder("holder", object)
+	require.Zero(t, holder.savedInlineCallBytes(limit), "the read expects an ID")
+	_, err = holder.savedForm(context.Background())
 	require.ErrorContains(t, err, "no ID gives back")
 	small := &ResultCall{
 		Kind: ResultCallKindField, Field: "pair", Type: typ, Receiver: &ResultCallRef{Call: savedFrameTestSharedCall(1, 16)},

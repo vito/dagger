@@ -18,9 +18,9 @@ import (
 // (callpbv1.RecipeDAG). So an engine's save writes a call an argument names
 // inline as its encoded ID (ResultCallLiteral.CallID) when an ID can stand for
 // it, and a start reads the call back from the ID, with its frames shared
-// again. Nothing but the JSON of a saved frame changes: the frame in memory
-// names the call as it did, and so do the JSON of an export and of a
-// blob-backed cache's records.
+// again (loadCallIDs). Nothing but the JSON of a saved frame changes: the
+// frame in memory names the call as it did, and so do the JSON of an export
+// and of a blob-backed cache's records.
 //
 // An ID stands for a call when every frame of it is one an ID carries whole
 // (callsAsIDs), and decoding the ID gives back the same frames
@@ -38,44 +38,47 @@ import (
 //     through (InputSpec.LazyRef), and a literal has room to name the ID
 //     where a reference has none.
 
-// inlineCallCount is what the calls a frame names inline take to write: the
-// bytes of those written nested in the frame's JSON, and those of the IDs of
-// the ones written as IDs.
-type inlineCallCount struct {
-	nested, ids int64
-}
+// savedCallIDRow is the row a literal that names its call by ID
+// (ResultCallLiteral.CallID) names in its ResultRef, as a save writes it. No
+// store holds that row, and no entry depends on it. An engine that does not
+// read the ID therefore reads a reference to a row the entry does not depend
+// on, and refuses the store at import (validateStoredOwnership) for every
+// such record: without it, it would read an argument that names nothing, and
+// find that out only where it derives a digest of the frame.
+const savedCallIDRow = ^uint64(0)
 
-// inlineCallCounter estimates what the calls a frame names inline take to
-// write, by visiting each frame once. A call written nested is counted once
-// for every path to it, as its JSON writes it: what was counted for a frame
-// is added wherever the frame is named again. An ID is counted for each of
-// its call's frames once, and once for every path to the argument that names
-// it. Neither count grows past its limit and one.
+// maxSavedCallIDBytes is how long an encoded ID a save writes for a call can
+// be (savedForm). An ID holds each call once, so its length is that of the
+// recipe, and a start reads it back into as many frames as it has calls. The
+// largest of one long agent session, the tool object of
+// maxSavedInlineCallBytes, is two thirds of a megabyte.
+const maxSavedCallIDBytes = 8 << 20
+
+// inlineCallCounter estimates how many bytes of a frame's JSON are the calls
+// the frame names inline, by visiting each frame once: a call is counted
+// once for every path to it, as the JSON writes it, by adding what was
+// counted for a frame wherever the frame is named again. The count doesn't
+// grow past the limit and one.
 type inlineCallCounter struct {
 	// asIDs says the frame is written as an engine's save writes it
-	// (savedForm): a call an argument names inline is written as an ID
-	// when one can stand for it.
-	asIDs                bool
-	nestedLimit, idLimit int64
-	writable             callsAsIDs
-	nested               map[*ResultCall]inlineCallCount
-	ids                  map[*ResultCall]int64
+	// (savedForm): a call an argument names inline is written as its ID
+	// when one can stand for it, and is not counted.
+	asIDs    bool
+	limit    int64
+	writable callsAsIDs
+	counted  map[*ResultCall]int64
 }
 
 // inputs counts the calls frame itself names inline, and not frame.
-func (count *inlineCallCounter) inputs(frame *ResultCall) inlineCallCount {
-	var n inlineCallCount
+func (count *inlineCallCounter) inputs(frame *ResultCall) int64 {
+	var n int64
 	frame.inlineCalls(func(named *ResultCall, arg *ResultCallLiteral) bool {
-		var c inlineCallCount
 		if arg != nil && count.asIDs && count.writtenAsID(named) {
-			c.ids = count.idBytes(named)
-		} else {
-			c = count.nestedCall(named)
+			return true
 		}
-		// Each sum is of two counts that are at most a limit and one.
-		n.nested = min(n.nested+c.nested, count.nestedLimit+1)
-		n.ids = min(n.ids+c.ids, count.idLimit+1)
-		return n.nested <= count.nestedLimit && n.ids <= count.idLimit
+		// A sum of two counts that are at most the limit and one.
+		n = min(n+count.call(named), count.limit+1)
+		return n <= count.limit
 	})
 	return n
 }
@@ -87,69 +90,34 @@ func (count *inlineCallCounter) writtenAsID(frame *ResultCall) bool {
 	return count.writable.is(frame)
 }
 
-// nestedCall counts frame written nested: its own JSON, and the calls it
-// names inline.
-func (count *inlineCallCounter) nestedCall(frame *ResultCall) inlineCallCount {
-	if n, done := count.nested[frame]; done {
+// call counts frame written out: its own JSON, and the calls it names
+// inline.
+func (count *inlineCallCounter) call(frame *ResultCall) int64 {
+	if n, done := count.counted[frame]; done {
 		return n
 	}
-	if count.nested == nil {
-		count.nested = map[*ResultCall]inlineCallCount{}
+	if count.counted == nil {
+		count.counted = map[*ResultCall]int64{}
 	}
 	// A frame doesn't name itself. Were one to, it counts once.
-	count.nested[frame] = inlineCallCount{}
-	n := count.inputs(frame)
-	n.nested = min(n.nested+frame.ownWrittenBytes(), count.nestedLimit+1)
-	count.nested[frame] = n
+	count.counted[frame] = 0
+	n := min(count.inputs(frame)+frame.ownWrittenBytes(), count.limit+1)
+	count.counted[frame] = n
 	return n
 }
 
-// idBytes estimates the length of the encoded ID of the call root: each of
-// its frames once, as protobuf of about the length of the frame's own JSON,
-// in base64.
-func (count *inlineCallCounter) idBytes(root *ResultCall) int64 {
-	if n, done := count.ids[root]; done {
-		return n
-	}
-	var n int64
-	seen := map[*ResultCall]struct{}{}
-	var add func(frame *ResultCall) bool
-	add = func(frame *ResultCall) bool {
-		if _, done := seen[frame]; done {
-			return true
-		}
-		seen[frame] = struct{}{}
-		n += frame.ownWrittenBytes() * 4 / 3
-		if n > count.idLimit {
-			n = count.idLimit + 1
-			return false
-		}
-		return frame.inlineCalls(func(named *ResultCall, _ *ResultCallLiteral) bool {
-			return add(named)
-		})
-	}
-	add(root)
-	if count.ids == nil {
-		count.ids = map[*ResultCall]int64{}
-	}
-	count.ids[root] = n
-	return n
-}
-
-// savedInlineCallBytes estimates what the calls frame names inline take in
-// the JSON an engine's save writes for it (savedForm): the bytes of those it
-// writes nested, counted as inlineCallBytes counts them, and the bytes of the
-// IDs it writes in place of the others. Each is one more than its limit once
-// it is past it.
+// savedInlineCallBytes is inlineCallBytes for the JSON an engine's save
+// writes for frame (savedForm): the calls it writes as IDs are not counted.
+// Whether an ID is one a save writes, it finds as it encodes it
+// (maxSavedCallIDBytes).
 //
 // It only reads the frame, and nothing of the cache.
-func (frame *ResultCall) savedInlineCallBytes(nestedLimit, idLimit int64) (nested, ids int64) {
+func (frame *ResultCall) savedInlineCallBytes(limit int64) int64 {
 	if frame == nil {
-		return 0, 0
+		return 0
 	}
-	count := inlineCallCounter{asIDs: true, nestedLimit: nestedLimit, idLimit: idLimit}
-	n := count.inputs(frame)
-	return n.nested, n.ids
+	count := inlineCallCounter{asIDs: true, limit: limit}
+	return count.inputs(frame)
 }
 
 // callsAsIDs says of a call whether a recipe ID carries every frame of it
@@ -230,10 +198,12 @@ func (ids callsAsIDs) literal(lit *ResultCallLiteral) bool {
 // an ID can stand for it. It is frame itself when there is no such call, and
 // a copy of it otherwise: frame is not changed.
 //
-// The save counted the calls it expected to write as IDs when it read the
-// entry (savedInlineCallBytes). One whose ID does not give it back is
-// written nested after all, and the save fails for a frame that then writes
-// more of them than it may (maxSavedInlineCallBytes).
+// The save left the calls it expected to write as IDs out of its count when
+// it read the entry (savedInlineCallBytes). One whose ID does not give it
+// back is written nested after all, and the save fails for a frame that then
+// writes more nested than it may (maxSavedInlineCallBytes), as it does for
+// one with an ID longer than it writes (maxSavedCallIDBytes): the save
+// leaves the entry out, as one it cannot encode (persistRefusedRecords).
 //
 // It only reads the frame, and nothing of the cache: no call an ID stands
 // for names a result.
@@ -259,6 +229,9 @@ func (frame *ResultCall) savedForm(ctx context.Context) (*ResultCall, error) {
 		}
 		var id *string
 		if enc, ok := encodedCallID(ctx, named); ok {
+			if len(enc) > maxSavedCallIDBytes {
+				return nil, fmt.Errorf("call frame names a call inline whose ID takes %d bytes to write, more than %d", len(enc), maxSavedCallIDBytes)
+			}
 			id = &enc
 		}
 		encoded[named] = id
@@ -266,7 +239,7 @@ func (frame *ResultCall) savedForm(ctx context.Context) (*ResultCall, error) {
 	}
 	for _, arg := range form.args {
 		if id := encoded[arg.ResultRef.Call]; id != nil {
-			arg.CallID, arg.ResultRef = id, nil
+			arg.CallID, arg.ResultRef = id, &ResultCallRef{ResultID: savedCallIDRow}
 		}
 	}
 	if nested && written.inlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes {
@@ -359,7 +332,8 @@ func (frame *ResultCall) loadCallIDs() error {
 		if lit.CallID == nil {
 			return true
 		}
-		if lit.Kind != ResultCallLiteralKindResultRef || lit.ResultRef != nil {
+		if ref := lit.ResultRef; lit.Kind != ResultCallLiteralKindResultRef ||
+			ref != nil && (ref.ResultID != savedCallIDRow || ref.Call != nil) {
 			err = fmt.Errorf("%s literal names a call by its ID beside its value", lit.Kind)
 			return false
 		}

@@ -164,7 +164,7 @@ type persistRead struct {
 	onlyRetained bool
 	refused      map[sharedResultID]struct{}
 	// framesTooLarge are the entries read whose frames name more calls
-	// inline than a save writes (savedFrameTooLarge).
+	// inline than a save writes nested (maxSavedInlineCallBytes).
 	framesTooLarge []sharedResultID
 }
 
@@ -179,24 +179,6 @@ type persistRead struct {
 // one agent session, 318 calls and half a megabyte as a recipe, is 251
 // million calls written as a tree.
 const maxSavedInlineCallBytes = 1 << 20
-
-// maxSavedCallIDBytes is how many bytes of a saved frame's JSON can be the
-// IDs of the calls it names by ID (ResultCallLiteral.CallID), as estimated
-// when the save reads the entry (ResultCall.savedInlineCallBytes). An ID
-// holds each call once, so its length is that of the recipe, and a start
-// reads it back into as many frames as it has calls. The largest of one long
-// agent session, the tool object above, is two thirds of a megabyte; eight
-// megabytes leave out an entry whose arguments' recipes carry more than about
-// six megabytes of literal values between them.
-const maxSavedCallIDBytes = 8 << 20
-
-// savedFrameTooLarge says whether a save leaves an entry of frame out for
-// what the calls frame names inline take to write: more nested than
-// maxSavedInlineCallBytes, or more as IDs than maxSavedCallIDBytes.
-func savedFrameTooLarge(frame *ResultCall) bool {
-	nested, ids := frame.savedInlineCallBytes(maxSavedInlineCallBytes, maxSavedCallIDBytes)
-	return nested > maxSavedInlineCallBytes || ids > maxSavedCallIDBytes
-}
 
 // persistEntryRead is what a save read of one entry.
 type persistEntryRead struct {
@@ -345,12 +327,12 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 	}
 	// A frame's JSON writes a call the frame names inline once for every
 	// path to it, unless the save writes the call as its ID
-	// (ResultCall.savedForm). An entry whose frame would write more of
-	// either than a save does (savedFrameTooLarge) is left out as well,
+	// (ResultCall.savedForm). An entry whose frame would write more than
+	// maxSavedInlineCallBytes of those it writes out is left out as well,
 	// with all that owns it, and its frame is not read: the stored roots
 	// that own it are not there after a restart, and their calls run again,
 	// as they did before anything kept them.
-	frameTooLarge := !c.blobBacked && savedFrameTooLarge(res.loadResultCall())
+	frameTooLarge := !c.blobBacked && res.loadResultCall().savedInlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes
 	if frameTooLarge {
 		e.valid = false
 		rd.framesTooLarge = append(rd.framesTooLarge, id)

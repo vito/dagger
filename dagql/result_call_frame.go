@@ -180,12 +180,13 @@ type ResultCallLiteral struct {
 
 	// CallID is, in a frame as an engine's save writes it
 	// (ResultCall.savedForm), a call the literal names inline, as its
-	// encoded recipe ID (call.ID.Encode), in place of ResultRef. The ID
-	// holds each of the call's frames once, where the JSON of ResultRef.Call
-	// writes one for every path to it. Nothing else holds one: the frame a
-	// start reads back names the call by ResultRef again
-	// (ResultCall.loadCallIDs). A pointer, so that it fits in what a literal
-	// took without it.
+	// encoded recipe ID (call.ID.Encode), in place of ResultRef.Call. The
+	// ID holds each of the call's frames once, where the JSON of the call
+	// writes one for every path to it. ResultRef then names a row no store
+	// holds (savedCallIDRow), so that an engine that does not read the ID
+	// refuses the record. Nothing else holds one: the frame a start reads
+	// back names the call by ResultRef again (ResultCall.loadCallIDs). A
+	// pointer, so that it fits in what a literal took without it.
 	CallID *string `json:"callID,omitempty"`
 }
 
@@ -1434,8 +1435,8 @@ func (frame *ResultCall) inlineCallBytes(limit int64) int64 {
 	if frame == nil {
 		return 0
 	}
-	count := inlineCallCounter{nestedLimit: limit}
-	return count.inputs(frame).nested
+	count := inlineCallCounter{limit: limit}
+	return count.inputs(frame)
 }
 
 // ownWrittenBytes estimates the length of frame's JSON without the calls it
