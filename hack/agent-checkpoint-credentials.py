@@ -15,10 +15,13 @@ The engine, CLI, registries, Git, API and model run in a fresh network
 namespace without an external interface. Run only in a disposable image:
 the script installs a local test CA and registry config there.
 
-To avoid installing packages or contacting GitHub, the registry serves a
-tiny fixture for alpine:3.22. Its `gh` stand-in allows the extension setup
-and one `gh api user` GET, authenticated with the env var that the actual
-Contributor.gh tool injects. It cannot run another verb or print a token.
+Add --replay-skill to run just source and approved resume. The pinned
+Contributor installs its skill from the local fixture. ReadSkill must see
+the new session's response after approval, not the saved source bytes.
+
+To avoid contacting GitHub, the registry serves a tiny alpine:3.22 fixture.
+Its gh stand-in accepts the pinned extension setup, a read-only user lookup,
+and (only in replay-skill mode) the pinned skill install. It never prints a token.
 """
 import argparse
 import base64
@@ -61,15 +64,19 @@ def archive(files, compressed=False):
     return out.getvalue()
 
 
-def toolbox_fixture(endpoint):
+def toolbox_fixture(endpoint, replay_skill=False):
     """A single-layer read-only OCI mirror for Contributor's toolbox."""
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}[platform.machine()]
+    install_skill = f'''  'skill install github/gh-stack skills/gh-stack --pin v0.2.1 --dir /skills')
+    mkdir -p /skills/gh-stack
+    exec /bin/curl -fsS --header "Authorization: Bearer $GH_TOKEN" -o /skills/gh-stack/SKILL.md {endpoint}/skill;;
+''' if replay_skill else ''
     gh = f'''#!/bin/sh
 set -eu
 case "$*" in
   'extension install github/gh-stack --pin v0.2.1') exit 0;;
   'api user') [ "$GH_REPO" = fixture/project ] && exec /bin/curl -fsS --header "Authorization: Bearer $GH_TOKEN" {endpoint}/user;;
-  *) exit 2;;
+{install_skill}  *) exit 2;;
 esac
 '''.encode()
     # Real shell/coreutils and only their loader dependencies. Match the
@@ -113,7 +120,18 @@ class Service(BaseHTTPRequestHandler):
         f = self.server.fixture
         path = urlsplit(self.path).path
         headers = {}
-        if path == '/user' and self.command == 'GET':
+        if path == '/skill' and f.replay_skill and self.command == 'GET':
+            # The fixture isn't testing GitHub. It is testing that the actual
+            # Contributor composed a directory with a credentialed producer,
+            # and that replay used the destination credential, not old bytes.
+            ok = (f.phase == 'source' or f.issued and f.answered) and self.headers.get('Authorization') == 'Bearer ' + f.expected
+            f.skill_requests.append(ok)
+            if not ok:
+                self.send_error(403)
+                return
+            mime = 'text/plain'
+            data = f'---\nname: gh-stack\ndescription: Local skill\n---\nfixture skill for {f.phase}\n'.encode()
+        elif path == '/user' and self.command == 'GET':
             authorized = f.phase == 'source' or f.answered and f.phase in ('approved', 'readded')
             ok = (authorized and f.issued and f.expected is not None and
                   self.headers.get('Authorization') == 'Bearer ' + f.expected)
@@ -177,8 +195,8 @@ def assert_clean(data, forbidden):
 
 
 class Credentials:
-    def __init__(self, agents, dogfood):
-        self.agents, self.dogfood = agents, dogfood
+    def __init__(self, agents, dogfood, replay_skill=False):
+        self.agents, self.dogfood, self.replay_skill = agents, dogfood, replay_skill
 
     def install(self, home, git):
         self.home, self.forbidden, self.schemas = home, [], None
@@ -201,7 +219,7 @@ class Credentials:
                 server.socket = tls.wrap_socket(server.socket, server_side=True)
             server.fixture = self
             threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.image = toolbox_fixture(f'http://{API}:5080')
+        self.image = toolbox_fixture(f'http://{API}:5080', self.replay_skill)
         # Commit the fixture image lock with the opening checkout. Otherwise
         # the first successful gh leaves an untracked dagger.lock at exit;
         # refusing changed tool configuration on resume is correct.
@@ -234,6 +252,8 @@ class Credentials:
         actions = []
         if label == 'source':
             actions.append(('DangEval', {'source': f'ws = ws.withNewFile("main.go", "{self.edit}")'}, 'ws written'))
+        if self.replay_skill:
+            return actions + [('ReadSkill', {'name': 'gh-stack'}, 'fixture skill for ' + label)]
         # A failed/denied gh does not prevent the *next* tool and model reply.
         return actions + [('gh', {'args': ['api', 'user']}, 'read-only fixture user' if label in ('source', 'approved', 'readded') else self.failure),
                           ('DangEval', {'source': 'print(ws.git.head.commit + ":" + ws.file("main.go").contents)'}, head + ':' + self.edit)]
@@ -274,7 +294,7 @@ class Credentials:
             return text, []
         self.before = history
         name, args, _ = actions[step]
-        if name == 'gh':
+        if name in ('gh', 'ReadSkill'):
             self.issued = True
         state.step += 1
         return None, [{'id': f'{label}-{step}', 'type': 'function', 'function': {'name': name, 'arguments': json.dumps(args)}}]
@@ -308,7 +328,9 @@ class Credentials:
     def verify(self, server, env, pid, session):
         trace = None
         destination_key = 'PROBE_' + secrets.token_hex(8).upper()
-        for label in ('source', 'approved', 'declined', 'absent', 'readded'):
+        phases = ('source', 'approved') if self.replay_skill else ('source', 'approved', 'declined', 'absent', 'readded')
+        for label in phases:
+            self.skill_requests = []
             config = self.home / (label + '.toml')
             local = dict(env, DAGGER_CONFIG=str(config), DO_NOT_TRACK='1')
             self.phase, self.issued, self.expected, self.answered, self.auth = label, False, None, False, []
@@ -350,7 +372,8 @@ printf %s "$PROBE_VALUE"
                 for p in store.rglob('*'):
                     if p.is_file():
                         assert_clean(p.read_bytes(), self.forbidden)
-            assert self.auth == ([True] if self.expected else []), 'missing, replayed or unexpected authenticated read'
+            assert self.skill_requests == ([True] if self.replay_skill else []), 'expected exactly one authenticated skill install in each session'
+            assert self.auth == ([True] if self.expected and not self.replay_skill else []), 'missing, replayed or unexpected authenticated read'
             assert self.answered == (label in ('approved', 'readded', 'declined'))
             if label in ('approved', 'readded'):
                 assert self.reads.read_text() == 'attempt\n', 'approval must hold one provider read'
@@ -486,6 +509,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--agents', type=Path, required=True, help='local vito/agents checkout containing the pinned commit')
     parser.add_argument('--away', action='store_true', help='delete checkout A and continue from an empty directory, then a dirty B with different tool code')
+    parser.add_argument('--replay-skill', action='store_true', help='exercise a successful authenticated skill install at source, then approve a fresh install on resume')
     opts = parser.parse_args()
     if (not __debug__ or not shutil.which('dagger-entrypoint.sh') or
             not Path('/var/lib/dagger').is_dir() or any(Path('/var/lib/dagger').iterdir())):
@@ -494,6 +518,6 @@ if __name__ == '__main__':
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     subprocess.run(['ip', 'addr', 'add', API+'/32', 'dev', 'lo'], check=True)
     dogfood = runpy.run_path(str(DOGFOOD))
-    fixture = (Away if opts.away else Credentials)(opts.agents.resolve(), dogfood)
+    fixture = (Away if opts.away else Credentials)(opts.agents.resolve(), dogfood, opts.replay_skill)
     with tempfile.TemporaryDirectory() as home:
         dogfood['run'](home, 0, False, None, 0, 0, None, None, False, fixture)
