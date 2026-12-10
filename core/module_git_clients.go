@@ -23,6 +23,12 @@ import (
 // declarations once per tree; a local module's are read from its host every
 // time, since the file there can change.
 func ModuleDeclaredGitClients(ctx context.Context, dag *dagql.Server, src *ModuleSource) ([]string, error) {
+	// A call-anchored module may have been loaded from another version of
+	// the workspace than the one this call acts in, whose config governs it.
+	src, err := src.AtCallWorkspace(ctx, dag)
+	if err != nil {
+		return nil, err
+	}
 	read := func() ([]string, error) {
 		reader, err := moduleTreeReader(ctx, dag, src)
 		if err != nil || reader == nil {

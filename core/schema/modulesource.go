@@ -1120,6 +1120,9 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 	// whether to tolerate a path with no dagger config file, returning a
 	// context-only source (ConfigExists=false) instead of erroring
 	allowNotExists bool,
+	// whether the source's callers say which workspace each call acts in
+	// (see core.ModuleSource.CallAnchored)
+	callAnchored bool,
 ) (inst dagql.ObjectResult[*core.ModuleSource], err error) {
 	ws := workspaceResult.Self()
 	if ws == nil {
@@ -1136,6 +1139,7 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 		SourceRootSubpath: sourceRootPath,
 		OriginalSubpath:   sourceRootPath,
 		Workspace:         workspaceResult,
+		CallAnchored:      callAnchored,
 	}
 
 	switch base := ws.BaseSource().(type) {
@@ -1216,6 +1220,9 @@ func (s *moduleSourceSchema) workspaceModuleSource(
 	}
 	src.ConfigFilename = configFilename
 	if err := s.loadConfiguredModuleSource(ctx, src); err != nil {
+		return inst, fmt.Errorf("load workspace module source: %w", err)
+	}
+	if err := src.NameContextByContent(ctx); err != nil {
 		return inst, fmt.Errorf("load workspace module source: %w", err)
 	}
 	return dagql.NewObjectResultForCurrentCall(ctx, dag, src)
