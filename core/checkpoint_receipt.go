@@ -187,7 +187,14 @@ func verifyCheckpointManifest(ctx context.Context, manifest []byte, blobs agentc
 				selections = append(selections, v)
 			}
 		}
+		toolTypes := map[string]bool{}
 		for _, t := range c.Tools {
+			// Restore keeps one binding per type. A superseded tool is not
+			// an independent root, even if the receipt includes its row.
+			if toolTypes[t.Type] {
+				return errors.New("duplicate checkpoint tool binding type")
+			}
+			toolTypes[t.Type] = true
 			binding(t.Value.Row)
 		}
 		for _, s := range c.Skills {

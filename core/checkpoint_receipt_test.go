@@ -135,8 +135,16 @@ func TestCheckpointReceiptClosure(t *testing.T) {
 		require.NoError(t, err)
 		// The author already binds fs. The reader's tool selection must
 		// independently bind that exact Directory row, not just its bytes.
-		for _, parent := range []dagql.AnyObjectResult{second, fs} {
-			reader, err := freezePayload(ctx, w, &checkpointConversation{Owner: "reader", Tools: []checkpointTool{{Value: edge(file), Type: "File"}}, Skills: []checkpointSkill{{Value: edge(parent)}}})
+		for _, tc := range []struct {
+			parent    dagql.AnyObjectResult
+			duplicate bool
+			wantErr   string
+		}{{second, false, "selection parent is not directly bound by its conversation"}, {second, true, "duplicate checkpoint tool binding type"}, {fs, false, ""}} {
+			tools := []checkpointTool{{Value: edge(file), Type: "File"}}
+			if tc.duplicate {
+				tools = append(tools, checkpointTool{Value: edge(fs), Type: "Directory"}, checkpointTool{Value: edge(second), Type: "Directory"})
+			}
+			reader, err := freezePayload(ctx, w, &checkpointConversation{Owner: "reader", Tools: tools, Skills: []checkpointSkill{{Value: edge(tc.parent)}}})
 			require.NoError(t, err)
 			roster, err := freezePayload(ctx, w, &checkpointRoster{Version: checkpointRosterVersion, Agents: []checkpointAgent{{Handle: "author", State: AgentStateIdle, Conversation: edge(c)}, {Handle: "reader", State: AgentStateIdle, Conversation: edge(reader)}}})
 			require.NoError(t, err)
@@ -144,8 +152,8 @@ func TestCheckpointReceiptClosure(t *testing.T) {
 			require.NoError(t, err)
 			d, m := publishGraph(graph)
 			_, err = s.Commit(ctx, "owned-selection", "", m, []digest.Digest{pack, layer, d})
-			if edge(parent).Row != edge(fs).Row {
-				require.ErrorContains(t, err, "selection parent is not directly bound by its conversation")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
 			} else {
 				require.NoError(t, err)
 			}
