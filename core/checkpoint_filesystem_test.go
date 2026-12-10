@@ -217,24 +217,34 @@ func TestCheckpointCompletedServiceOutput(t *testing.T) {
 	require.NoError(t, err)
 	w := CheckpointSnapshotWriter{opening: new(checkpointOpeningCheckout), srv: srv, frozen: frozenSrv, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
 	r := CheckpointSnapshotReader{srv: dsrv, store: store, seen: map[uint64]dagql.AnyObjectResult{}}
-	for _, kind := range []string{"File", "Directory"} {
+	for _, kind := range []string{"File", "Directory", "storedFile", "storedDirectory"} {
 		t.Run(kind, func(t *testing.T) {
 			const pixels = "\x89PNG\r\n\x1a\n\x00fixture"
 			snap, _ := source.Build(t, nil, "artifacts/shot.png", pixels)
 			var obj dagql.AnyObjectResult
-			if kind == "File" {
+			if kind == "File" || kind == "storedFile" {
 				f := &File{File: new(LazyAccessor[string, *File]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *File]), Platform: Platform{OS: "linux", Architecture: "amd64"}, Services: bindings}
 				f.SetPath("/artifacts/shot.png")
-				f.SetSnapshot(snap)
-				obj = attachTransferObject(t, ctx, cache, srv, "source", "capturedFile", f)
+				if kind == "storedFile" {
+					f.stored = &storedSnapshot{SnapshotID: snap.SnapshotID()}
+					f.Lazy = &FileRestoreLazy{LazyState: NewLazyState()}
+				} else {
+					f.SetSnapshot(snap)
+				}
+				obj = attachTransferObject(t, ctx, cache, srv, "source", kind, f)
 			} else {
 				d := partTestDirectory(snap, "/artifacts")
 				d.Services = bindings
-				obj = attachTransferObject(t, ctx, cache, srv, "source", "capturedDirectory", d)
+				if kind == "storedDirectory" {
+					d.Snapshot = new(LazyAccessor[bkcache.ImmutableRef, *Directory])
+					d.stored = &storedSnapshot{SnapshotID: snap.SnapshotID()}
+					d.Lazy = &DirectoryRestoreLazy{LazyState: NewLazyState()}
+				}
+				obj = attachTransferObject(t, ctx, cache, srv, "source", kind, d)
 			}
 			edge, err := w.edge(ctx, obj)
 			require.NoError(t, err)
-			out, err := r.valueOfType(dctx, edge, kind)
+			out, err := r.valueOfType(dctx, edge, obj.Type().Name())
 			require.NoError(t, err)
 			switch v := out.(type) {
 			case dagql.ObjectResult[*File]:

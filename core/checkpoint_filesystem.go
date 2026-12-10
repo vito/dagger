@@ -41,7 +41,7 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 		return nil, err
 	}
 	var ref bkcache.ImmutableRef
-	var selected string
+	var selected, storedID string
 	spec := checkpointFilesystem{Kind: src.Type().Name()}
 	var platform Platform
 	var bound bool
@@ -73,7 +73,10 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 			}
 			var ok bool
 			ref, ok = v.Snapshot.Peek()
-			if !ok {
+			if !ok && w.opening != nil && v.stored != nil {
+				storedID = v.stored.SnapshotID
+			}
+			if !ok && storedID == "" {
 				return fmt.Errorf("checkpoint: missing directory snapshot")
 			}
 			selected, ok = v.Dir.Peek()
@@ -105,7 +108,10 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 			}
 			var ok bool
 			ref, ok = v.Snapshot.Peek()
-			if !ok || ref == nil {
+			if !ok && w.opening != nil && v.stored != nil {
+				storedID = v.stored.SnapshotID
+			}
+			if ref == nil && storedID == "" {
 				return fmt.Errorf("checkpoint: missing file snapshot")
 			}
 			selected, ok = v.File.Peek()
@@ -153,6 +159,15 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 	}
 	if strings.HasPrefix(spec.Name, ".wh.") {
 		return nil, errors.New("checkpoint: reserved whiteout name")
+	}
+	// A completed persisted output may not have been opened this session.
+	// Borrow its exact local ref, never force or replay a producer.
+	if storedID != "" {
+		ref, err = q.SnapshotManager().GetBySnapshotID(ctx, storedID, bkcache.NoUpdateLastUsed)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { rerr = errors.Join(rerr, ref.Release(context.WithoutCancel(ctx))) }()
 	}
 	// The new root has no parents, and its only child is the selected entry.
 	tmp, err := q.SnapshotManager().New(ctx, nil)
