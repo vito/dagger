@@ -25,14 +25,21 @@ Readers: Alex Suraci, then Erik Sipsma.
 - The disk saving that option 3 gives (each call once, store-wide) is given
   just as well by the middle form, **calls by digest**, which adds one table
   and touches only the writer and the reader of the store.
-- The **memory** problem is separate, and none of the three forms fixes it by
-  itself: today every `withTools` row holds its own copy of its recipe's
-  frames, and the cache's memory estimate does not count them. (Section 4.)
+- The **memory** problem is separate: today every `withTools` row holds its
+  own copy of its recipe's frames, and the cache's memory estimate does not
+  count them. Option 2 and calls by digest leave that as it is. Option 3 would
+  share them, but so would sharing the frames themselves, with no rows.
+  (Section 4.)
 
 Recommendation, in one line: **do not build option 3; count and share the
 inline frames in memory first (small, no format change); if disk or Cloud
 bytes still matter, replace option 2's IDs with calls by digest.** Details in
 the last section. Alex decides.
+
+The sections keep the numbers of the questions asked. Section 3 comes before
+section 2, because what a recipe row touches depends on how it is filled.
+After section 8: a side-by-side table, the Verified / Inferred / Unknown
+list, questions for Erik, and the recommendation.
 
 ## The three forms, in pictures
 
@@ -548,4 +555,166 @@ Read as:
 So a recipe row needs a mark that is not "has no value", in memory and on
 disk, and every place that serves a row must read the mark.
 
-<!-- more sections follow -->
+## Side by side
+
+| | Option 2 (built, deployed) | Option 3: rows | Calls by digest |
+| --- | --- | --- | --- |
+| A lazy argument's recipe, in memory | Inline frames, one copy per holder | Entries with a frame and no value, shared | Inline frames, as option 2 |
+| On disk | An encoded ID per argument, each call once inside it | Ordinary rows, each call once in the store | One table, each call once in the store |
+| On the Cloud | Left out, with the roots that reach it | Rows, once merge and the Cloud know the kind | A list of calls beside the rows (to design) |
+| New notion in the cache | None | A third kind of entry: never valued, never looked up, never filled | None |
+| The `15bba91` invariant | Holds by shape | Must be enforced by rule, in two places | Holds by shape |
+| Code that must change | (done) | Publication, lookup filter, load by number, codec, import, merge, Cloud, estimate, about 40 no-value checks | Save writer, save reader, a sweep |
+| Still written nested | Receiver/module position, sensitive args, field marks, row references, detach stub | Detach stub, results with no row | Row references, detach stub |
+| Check on every save | Encode, decode, compare | None | None |
+| Old engines | Refuse the record through a marker row; no schema bump | Schema 27 -> 28, envelope 5 -> 6, bundle 13 -> 14 | Marker as option 2, or schema 27 -> 28 |
+| Lifetime of a recipe's calls | With the holder's frame | Dependency edges (existing) | A sweep at full saves (new) |
+| Memory, measured session (inferred) | 6 - 9 MB, not counted by the estimate | 1 - 5 MB, counted (too high unless taught) | As option 2; 0.6 - 3 MB after a restart if the reader shares |
+| Disk, measured session | 10 - 16 MB (given) | 0.5 - 5 MB (inferred) | 0.5 - 5 MB (inferred) |
+| Growth per new step's recipe | The whole recipe again | Only its new calls | Only its new calls |
+| The LLM payload's own copy of the recipe | Untouched | Untouched, unless payloads name the row too | Untouched, unless payloads name the digest too |
+| Option 2's code | (is it) | Almost all deleted; the size guard stays | ID, compare and limits deleted; walk and guard stay |
+
+## Verified, Inferred, Unknown
+
+**Verified** (read at `2c90311`, or ran):
+
+- A row with a frame and no value is served as a cache hit today, and the
+  estimate counts it as a whole entry (section 8, ran).
+- Struct sizes (section 8, ran).
+- Such a row is saved as a `null` envelope and restored as a value.
+- The Cloud's entry with no value has no frame and no dependencies, and is
+  filled in place later; `noValueLocked` is never true for an engine's own row.
+- A finished call fills an existing entry in place only when nothing uses it;
+  an entry another entry depends on is retired instead.
+- "Recipe or handle" for a lazy argument is decided by whether the frame's
+  reference is a call or a row.
+- Held dependencies skip session-resource requirements, are set from the
+  lazy-argument mark, and are saved.
+- `RecipeID`, recipe digests and the telemetry walk go through a row using
+  only its frame.
+- Every `withTools` row has its own copy of its recipe's frames, before and
+  after a restart; the estimate does not count frames.
+- The LLM payload writes each unloaded tool's recipe ID again, for all
+  bindings, on each `withTools` row.
+- A term cannot be turned back into a call.
+- Exports block rows whose frames nest more than 1 MiB; bundles write no IDs.
+- The store and the bundle already carry calls as `callpbv1.Call` text
+  (`result_calls`, `TransferredCall`); a recipe ID is a map of calls by digest.
+- Schema version bumps wipe old stores and are the usual way to change the
+  format; option 2 avoided one with a marker row.
+
+**Inferred** (reasoned, not run):
+
+- Filling a recipe row in place would bring back the `15bba91` regression;
+  "the result sits beside it" is the only safe filling.
+- The invariant can be kept with one predicate plus `lazyIDFromResultCallRef`.
+- Recipe rows are best made at publication and kept out of the e-graph.
+- A frame is about 1.2 KB, a recipe row about 2.0 KB.
+- All session totals in sections 4 and 5 (they rest on `d`, the calls new per
+  step, and on a guessed JSON size per frame).
+- Sharing one inline frame between two entries is safe when the frame names
+  no row.
+- Calls by digest touches only the save's writer and reader, plus a sweep.
+- Calls by digest is the natural bundle form.
+- What each piece of option 2 becomes (section 7).
+- A restored tool binding is loaded from its recipe ID on first use (given as
+  background; the core code was not read).
+
+**Unknown**:
+
+- `d`: how many calls differ between one step's recipe and the next. It
+  decides every saving above.
+- How the ~300 rows split between the 13 large recipes, the ~60 small ones,
+  and repeats.
+- Whether the 10-16 MB figure includes `self_payload`.
+- The size of one frame as JSON with references by number or by digest.
+- Whether the LLM values of successive steps share their `call.ID`s in memory.
+- Whether the Cloud could carry recipe rows as opaque records; what its pool,
+  sizes, placement and held rows would make of them.
+- What the ~40 other `noValueLocked` sites would do with an entry that has a
+  frame and dependencies.
+- Whether anything mutates a stored inline frame after publication.
+- Merge on an engine (`dagql/cache_value_merge.go`) was not read beyond its
+  no-value checks.
+
+## Open questions for Erik Sipsma
+
+1. **A third kind of entry.** Would you accept an entry that has a frame,
+   dependencies and owners but never a value, that no lookup or load may
+   return, and that is never filled? If yes: widen `noValueLocked`, or keep
+   such entries out of the e-graph and the digest postings altogether, with a
+   digest index of their own?
+2. **The Cloud and recipe rows.** Could the Cloud store one as an ordinary
+   opaque record, or would the pool, the sizes, placement and held rows each
+   need to know it has no value?
+3. **Calls by digest in a bundle.** Would you rather a bundle carried a list
+   of calls by digest beside its values (as it carries `Calls` today), with
+   frames naming them by digest? How would the Cloud hold and drop them?
+4. **One table or two.** `result_calls` is already "a call's text, by request
+   digest, linked to an entry". Should a `recipe_calls` table and it be the
+   same table of calls, with `result_calls` only the link?
+5. **Sharing frames in memory.** Is it safe for two entries' stored frames to
+   point at the same inline `*ResultCall` when that frame names no row? The
+   comments say frames are "frozen provenance"
+   (`dagql/result_call_frame.go:95-104`) and that such a frame computes the
+   same content-preferred digest everywhere
+   (`dagql/result_call_saved_form.go:468-473`). What, if anything, writes to a
+   stored frame besides its memo fields (`result_call_frame.go:287-314`)?
+6. **The estimate.** May an entry's frame count toward its payload bytes
+   (`dagql/cache.go:8616`), or should inline frames be a term of their own
+   beside the measured 8 KiB (`cache.go:119-136`)?
+7. **Schema bump or marker.** For a second change to the saved frame, is a
+   cold start on upgrade (27 -> 28) acceptable, or should the marker row of
+   option 2 stay?
+8. **Payloads.** `PersistEncodeContext.CallID`
+   (`dagql/cache_persistence_codec.go:113-122`) is the one place a payload
+   writes a recipe-form ID. Should it write into the same table of calls and
+   return a digest, so that payloads stop repeating recipes too?
+
+## Recommendation
+
+For Alex to decide. Nothing below is built.
+
+**Do not build option 3.** It felt more principled because every input would
+be named the same way. But the thing named is not like the others: it must
+never have a value, never be found and never be filled, and the cache has no
+such entry today (its nearest relative lives only on the Cloud and follows the
+opposite rules). The uniform frame is paid for with a special entry. The
+savings it brings are available without it.
+
+**Keep option 2 as deployed.** It is correct and bounded on disk.
+
+**Smallest first step: make the cache count the inline frames it holds.**
+Today they are outside the memory bound, and bounding memory is the point of
+the whole effort.
+
+```
+where:  the two places an entry's payload bytes are set
+        (dagql/cache.go:8616, dagql/cache_persistence_import.go:252)
+what:   add (number of distinct frames the entry's frame names inline) x ~1.2 KB
+how:    the walk exists: inlineCallCounter visits each inline frame once
+        (dagql/result_call_saved_form.go:57-107)
+effect: the memory prune sees these rows at their real weight;
+        the debug dump gives I and, with a set of digests, D and d
+        <-- replaces every guessed number in this note with a measured one
+change: no format, no new notion, generic dagql
+```
+
+**Second step, if the measured memory is worth it: share inline frames by
+recipe digest in memory.** One table in the cache, recipe digest -> frame,
+consulted where a recipe becomes frames (`dagql/call_request_input.go:79-106`,
+`dagql/result_call_saved_form.go:302-319`) and honoured when a frame is cloned
+for storing (`dagql/cache.go:8627-8629`). This gives option 3's memory saving
+(D frames, not I) without rows. It needs Erik's answer to question 5.
+
+**Third step, only if disk or Cloud bytes still matter after measuring:
+replace option 2's IDs with calls by digest**, in the store first, then as the
+bundle form with Erik. It deletes option 2's decode-and-compare, its limits
+and most of its exceptions, and it is the form that lets these rows reach the
+Cloud. Take the LLM payload's copy with it (question 8), or half the bytes
+stay.
+
+Option 3 is worth reopening only if Erik wants entries without values for
+reasons of his own (question 1). Then lazy references could use them, with
+the rules of section 3: never filled, the result beside.
