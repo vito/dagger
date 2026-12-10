@@ -76,7 +76,7 @@ type retainedStore struct {
 	// mu serializes saves. kept is what the store holds, as persistKept is
 	// what the cache's own store holds, and leftOut the roots the last save
 	// left out for good, for its log line. framesTooLarge are the entries
-	// it left out for their frames (maxSavedInlineCallBytes), for theirs.
+	// it left out for their frames (savedFrameTooLarge), for theirs.
 	mu             sync.Mutex
 	kept           persistKept
 	leftOut        []sharedResultID
