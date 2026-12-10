@@ -109,7 +109,14 @@ func (s *artifactsSchema) Install(srv *dagql.Server) {
 			items, err := keptExpansion(ctx, parent.EvaluationItems)
 			return core.ArtifactItems{Array: items}, err
 		}), artifactsFromContent),
-		dagql.Func("items", s.items).View(AllVersion).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
+		// The list owns what its artifacts reference, as __evaluationItems'
+		// does: a conversation's expertise is selected from it, so a kept
+		// conversation keeps the list, and a list of plain values would be
+		// saved naming results it doesn't keep.
+		dagql.Func("items", func(ctx context.Context, parent *core.Artifacts, args struct{}) (core.ArtifactItems, error) {
+			items, err := s.items(ctx, parent, args)
+			return core.ArtifactItems{Array: items}, err
+		}).View(AllVersion).Doc("List artifact descriptions with their collection view. Discover collection keys without evaluating leaf values."),
 		keptFromContent(dagql.Func("__listing", func(ctx context.Context, parent *core.Artifacts, args artifactListingArgs) (core.JSON, error) {
 			return keptExpansion(ctx, func(ctx context.Context) (core.JSON, error) {
 				return s.listing(ctx, parent, args)
