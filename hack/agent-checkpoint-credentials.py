@@ -23,7 +23,7 @@ resumes reporting an unavailable attachment without reading any credential.
 
 To avoid contacting GitHub, the registry serves a tiny alpine:3.22 fixture.
 Its gh stand-in accepts the pinned extension setup, a read-only user lookup,
-and (only in replay-skill mode) the pinned skill install. It never prints a token.
+and (in either skill mode) the pinned skill install. It never prints a token.
 """
 import argparse
 import base64
@@ -261,7 +261,8 @@ class Credentials:
         if self.skill_mode:
             expected = ('skill directory unavailable after checkpoint' if self.skill_mode == 'unavailable' and label != 'source'
                         else 'fixture skill for ' + label)
-            return actions + [('ReadSkill', {'name': 'gh-stack'}, expected)]
+            return actions + [('ReadSkill', {'name': 'gh-stack'}, expected),
+                              ('DangEval', {'source': 'print(ws.git.head.commit + ":" + ws.file("main.go").contents)'}, head + ':' + self.edit)]
         # A failed/denied gh does not prevent the *next* tool and model reply.
         return actions + [('gh', {'args': ['api', 'user']}, 'read-only fixture user' if label in ('source', 'approved', 'readded') else self.failure),
                           ('DangEval', {'source': 'print(ws.git.head.commit + ":" + ws.file("main.go").contents)'}, head + ':' + self.edit)]
