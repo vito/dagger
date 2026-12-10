@@ -115,8 +115,8 @@ func (snapshot *persistStateSnapshot) framesTooLargeErr() error {
 	if len(snapshot.framesTooLarge) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%d result(s) whose call frames name calls inline that take more than %d bytes to write nested, or %d as IDs, the first result %d",
-		len(snapshot.framesTooLarge), maxSavedInlineCallBytes, maxSavedCallIDBytes, snapshot.framesTooLarge[0])
+	return fmt.Errorf("%d result(s) whose call frames name calls inline that take more than %d bytes to write, the first result %d",
+		len(snapshot.framesTooLarge), maxSavedInlineCallBytes, snapshot.framesTooLarge[0])
 }
 
 // persistStateSnapshot is what a save writes: the units that changed or are
@@ -144,7 +144,7 @@ type persistStateSnapshot struct {
 	retainedLeftOut []sharedResultID
 	// framesTooLarge are the entries the save leaves out, with what owns
 	// them, because their frames name more calls inline than a save writes
-	// (savedFrameTooLarge).
+	// (maxSavedInlineCallBytes).
 	framesTooLarge []sharedResultID
 	// walk is how the save's read of the store went (readStore).
 	walk persistWalk
