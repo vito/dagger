@@ -200,6 +200,63 @@ func TestCheckpointFilesystemRejectsWhiteout(t *testing.T) {
 	require.ErrorContains(t, checkCheckpointTree(root), "reserved whiteout name")
 }
 
+// A screenshot is a completed filesystem output, not a request to retake it.
+// The receiving session has no service at all, let alone the original one.
+func TestCheckpointCompletedServiceOutput(t *testing.T) {
+	source, dst := testutil.NewStore(t), testutil.NewStore(t)
+	ctx, cache, srv := transferCache(t, source, "", "source")
+	dctx, _, dsrv := transferCache(t, dst, "", "destination")
+	srv.InstallObject(dagql.NewClass(srv, dagql.ClassOpts[*Service]{}))
+	svc := attachTransferObject(t, ctx, cache, srv, "source", "browser", &Service{CustomHostname: "browser"})
+	bindings := ServiceBindings{{Service: svc, Hostname: "browser"}}
+	store, err := agentcheckpoint.Open(filepath.Join(t.TempDir(), "checkpoints"))
+	require.NoError(t, err)
+	q, err := CurrentQuery(ctx)
+	require.NoError(t, err)
+	frozenSrv, err := frozenSchema(ctx, q)
+	require.NoError(t, err)
+	w := CheckpointSnapshotWriter{opening: new(checkpointOpeningCheckout), srv: srv, frozen: frozenSrv, store: store, required: map[digest.Digest]bool{}, seen: map[uint64]snapshotEdge{}, visiting: map[uint64]bool{}}
+	r := CheckpointSnapshotReader{srv: dsrv, store: store, seen: map[uint64]dagql.AnyObjectResult{}}
+	for _, kind := range []string{"File", "Directory"} {
+		t.Run(kind, func(t *testing.T) {
+			const pixels = "\x89PNG\r\n\x1a\n\x00fixture"
+			snap, _ := source.Build(t, nil, "artifacts/shot.png", pixels)
+			var obj dagql.AnyObjectResult
+			if kind == "File" {
+				f := &File{File: new(LazyAccessor[string, *File]), Snapshot: new(LazyAccessor[bkcache.ImmutableRef, *File]), Platform: Platform{OS: "linux", Architecture: "amd64"}, Services: bindings}
+				f.SetPath("/artifacts/shot.png")
+				f.SetSnapshot(snap)
+				obj = attachTransferObject(t, ctx, cache, srv, "source", "capturedFile", f)
+			} else {
+				d := partTestDirectory(snap, "/artifacts")
+				d.Services = bindings
+				obj = attachTransferObject(t, ctx, cache, srv, "source", "capturedDirectory", d)
+			}
+			edge, err := w.edge(ctx, obj)
+			require.NoError(t, err)
+			out, err := r.valueOfType(dctx, edge, kind)
+			require.NoError(t, err)
+			switch v := out.(type) {
+			case dagql.ObjectResult[*File]:
+				require.Empty(t, v.Self().Services)
+				data, err := v.Self().Contents(dctx, v, nil, nil)
+				require.NoError(t, err)
+				require.Equal(t, pixels, string(data))
+			case dagql.ObjectResult[*Directory]:
+				require.Empty(t, v.Self().Services)
+				require.NoError(t, v.Self().Mount(dctx, v, func(p string) error {
+					data, err := os.ReadFile(filepath.Join(p, "shot.png"))
+					require.NoError(t, err)
+					require.Equal(t, pixels, string(data))
+					return nil
+				}))
+			default:
+				t.Fatalf("unexpected restored value %T", out)
+			}
+		})
+	}
+}
+
 func TestCheckpointStandaloneDirectory(t *testing.T) {
 	source, dst := testutil.NewStore(t), testutil.NewStore(t)
 	actx, a, as := transferCache(t, source, filepath.Join(t.TempDir(), "a.db"), "a")

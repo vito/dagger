@@ -43,10 +43,14 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 	var selected string
 	spec := checkpointFilesystem{Kind: src.Type().Name()}
 	var platform Platform
+	// A completed output (e.g. a browser screenshot) needs no running
+	// producer. Automatic cuts already checked the row's session resources
+	// in edge; copy the selected immutable bytes, never start its services.
+	// Leave the recording-only codec's admission policy unchanged.
 	switch d := src.(type) {
 	case dagql.ObjectResult[*Directory]:
 		v := d.Self()
-		if len(v.Services) > 0 {
+		if len(v.Services) > 0 && w.opening == nil {
 			return nil, fmt.Errorf("checkpoint: service-bound Directory")
 		}
 		if v.HasPendingLazyComputation() {
@@ -71,7 +75,7 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 		}
 	case dagql.ObjectResult[*File]:
 		v := d.Self()
-		if len(v.Services) > 0 {
+		if len(v.Services) > 0 && w.opening == nil {
 			return nil, fmt.Errorf("checkpoint: service-bound File")
 		}
 		if v.HasPendingLazyComputation() {
