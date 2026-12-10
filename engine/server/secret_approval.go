@@ -12,6 +12,18 @@ import (
 
 const approvalKindSecret = "secret"
 
+func (srv *Server) SecretOwnerMetadata(ctx context.Context) (*engine.ClientMetadata, error) {
+	client, err := srv.executableClientFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	owner, _, err := gitPushOwner(client)
+	if err != nil {
+		return nil, err
+	}
+	return client.daggerSession.clientMetadataSnapshot(owner.clientRecord)
+}
+
 // secretApproval asks the owner to let an agent's module read a secret from
 // the owner's host. The URI is shown verbatim, escaped for terminals
 // (including bidi/control characters). A cmd:// URI runs its command on the
@@ -65,8 +77,9 @@ func secretApproval(uri string) approvalSpec {
 // every secret in them takes this same path: nothing gains access by being
 // resumed. No approval of the recorded session carries over, either: such a
 // read (core.IsRestoredBindingLoad) is never allowed forever, and the prompt
-// names the agent alone, not the module whose call happens to drive the loop,
-// which did not build the recipe.
+// names the agent, not the module whose call happens to drive the loop.
+// For a verified receiver slot it additionally identifies the saved module
+// and function receiving the new credential (see RestoredCredentialRequester).
 func (srv *Server) AuthorizeSecret(ctx context.Context, uri string) (*engine.ClientMetadata, error) {
 	// The client whose metadata the call runs with, validated against the
 	// held scope: a workspace owner's routing reads as that owner.

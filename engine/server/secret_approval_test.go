@@ -315,6 +315,10 @@ func TestSecretApprovalNestedOwnerHost(t *testing.T) {
 	eval := inert(s.client("nested-eval", none, nil, "owner", "module", "exec", "nested-cli"))
 	ctx := core.AgentToContext(s.ctx(eval), testAgent(t, "agent-1", "worker"))
 
+	configOwner, err := s.srv.SecretOwnerMetadata(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "nested-cli", configOwner.ClientID, "restored credentials use the approving host's settings")
+	require.Empty(t, nested.asked(), "identifying the settings owner isn't a secret read")
 	md, err := s.srv.AuthorizeSecret(ctx, "env://TOKEN")
 	require.NoError(t, err)
 	require.Equal(t, "nested-cli", md.ClientID, "the secret is read through the nested CLI's own host")

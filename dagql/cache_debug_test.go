@@ -213,6 +213,19 @@ func TestDebugCacheSnapshotIncludesResultMetadata(t *testing.T) {
 	assert.DeepEqual(t, index.SharedResultIDs, []uint64{uint64(shared.id)})
 }
 
+func TestDebugSyntheticOp(t *testing.T) {
+	c, err := NewCache(t.Context(), "", nil, nil)
+	assert.NilError(t, err)
+	defer c.Close(context.Background())
+	frame := cacheTestIntCall("test")
+	frame.Field = ""
+	frame.Kind, frame.SyntheticOp = ResultCallKindSynthetic, "privateState"
+	r, err := c.AttachResult(t.Context(), "session", noopTypeResolver{}, cacheTestDetachedResult(frame, NewInt(123)))
+	assert.NilError(t, err)
+	assert.Equal(t, c.DebugEGraphSnapshot().Results[0].SyntheticOp, frame.SyntheticOp)
+	assert.Equal(t, debugSnapshotEntry(t, c, uint64(r.cacheSharedResult().id)).SyntheticOp, frame.SyntheticOp)
+}
+
 func TestDebugCacheSnapshotIncludesCompletedArbitraryCalls(t *testing.T) {
 	base, err := NewCache(t.Context(), "", nil, nil)
 	assert.NilError(t, err)

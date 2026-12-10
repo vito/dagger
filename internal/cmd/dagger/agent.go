@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -43,7 +44,13 @@ var agentCmd = &cobra.Command{
 If no LLM provider is configured, interactive setup runs automatically.
 Use /setup to connect an AI account, /model to choose a model and optionally
 save it as your default, and /logout to disconnect a saved account.
-Use /help for everyday commands and advanced options.`,
+Use /help for everyday commands and advanced options.
+
+The engine checkpoints at safe turn boundaries. To check progress, filter its
+logs for 'agent checkpoint '. 'receipt committed' confirms a durable save.
+'approved session retired' marks teardown; 'rejoin installed' marks the
+checkpoint loaded in the next engine session, before the CLI attaches.
+Use dagger agent -r to resume.`,
 	Args: cobra.ArbitraryArgs,
 	Annotations: map[string]string{
 		// Drop into the same interactive prompt mode as `dagger shell`, so keep
@@ -90,21 +97,27 @@ Use /help for everyday commands and advanced options.`,
 		// Atomic because a second Ctrl+D exits the frontend without waiting
 		// for the run to return.
 		var resumeTrace atomic.Pointer[string]
+		var leftUnused atomic.Bool
 		// The prompt closes its engine session while idle, a resumed one
 		// too: the history it shows, read from the archive on demand, is
 		// read through whichever session is connected, rejoining a closed
 		// one (commandEngine.archiveConn).
-		reconnectable := agentIdleDisconnect > 0 && (!listArchives || pickArchive) && !agentListMode
+		rotateTurns := agentRotateTurns(os.Getenv("_DAGGER_AGENT_ROTATE_TURNS"))
+		reconnectable := (agentIdleDisconnect > 0 || rotateTurns > 0) && (!listArchives || pickArchive) && !agentListMode
 		err = withReconnectableEngine(
-			cmd.Context(), params, reconnectable,
+			cmd.Context(), params, reconnectable, traceID != "" || listArchives,
 			func(ctx context.Context, eng *commandEngine) error {
 				engineClient := eng.Client()
 				source := archive.NewClient(eng.archiveConn())
 				if listArchives {
-					if !pickArchive {
-						return listAgentArchives(ctx, source, cmd.OutOrStdout())
+					var sessions agentArchiveLister = source
+					if nestedEngineSession() == nil {
+						sessions = checkpointSessions{dag: engineClient.Dagger(), archives: source}
 					}
-					picked, err := pickAgentArchive(ctx, source, chooseArchiveWithFrontend)
+					if !pickArchive {
+						return listAgentArchives(ctx, sessions, cmd.OutOrStdout())
+					}
+					picked, err := pickAgentArchive(ctx, sessions, chooseArchiveWithFrontend)
 					if err != nil || picked == "" {
 						return err
 					}
@@ -160,6 +173,7 @@ Use /help for everyday commands and advanced options.`,
 					generateSessionTitle: true,
 					engine:               eng,
 					idleDisconnect:       agentIdleDisconnect,
+					rotateTurns:          rotateTurns,
 					exitedResumable: func(traceID string) {
 						current := eng.Client()
 						if current == nil {
@@ -170,18 +184,21 @@ Use /help for everyday commands and advanced options.`,
 							}
 							return
 						}
-						if resumeServable(ctx, archive.NewClient(client.EngineConn(current)), traceID, cloudTraceConfigured) {
+						if eng.Resumable() || resumeServable(ctx, archive.NewClient(client.EngineConn(current)), traceID, cloudTraceConfigured) {
 							resumeTrace.Store(&traceID)
 						}
 					},
 					resumable: func(traceID string) {
 						reporter.resumable(ctx, traceID)
 					},
-					exited: reporter.exited,
+					exited:       reporter.exited,
+					exitedUnused: func() { leftUnused.Store(true) },
 				})
 			},
 		)
-		if resumed := resumeTrace.Load(); resumed != nil {
+		if leftUnused.Load() {
+			fmt.Fprintln(cmd.ErrOrStderr(), "Left unused agent session. No checkpoint was saved.")
+		} else if resumed := resumeTrace.Load(); resumed != nil {
 			printResumeHint(cmd.ErrOrStderr(), *resumed)
 		}
 		return err
@@ -287,7 +304,7 @@ func init() {
 	registerCommandArtifactFlags(agentCmd)
 	agentCmd.Flags().BoolVarP(&agentListMode, "list", "l", false, "List available agents")
 	agentCmd.Flags().VarP(&agentResume, "resume", "r",
-		"Restore agents from a past session's trace: a retained engine archive, falling back to Dagger Cloud. With no trace ID, pick a retained session to resume (or list them when not interactive)")
+		"Resume agents from the latest local checkpoint for a trace. Traces without a checkpoint use a retained engine archive, falling back to Dagger Cloud. With no trace ID, pick a retained session to resume (or list them when not interactive)")
 	// A bare -r resolves to the list keyword; -r <trace-id> and -r=<trace-id>
 	// both restore (resolveResumeFlags recognizes the space-separated form).
 	agentCmd.Flags().Lookup("resume").NoOptDefVal = string(agentResumeList)
@@ -296,7 +313,7 @@ func init() {
 	agentCmd.Flags().StringVar(&agentFocus, "agent", "",
 		"With -r, focus this restored agent (runtime handle or name) instead of the top-level one")
 	agentCmd.Flags().DurationVar(&agentIdleDisconnect, "idle-disconnect", defaultAgentIdleDisconnect,
-		"Close the engine session once nothing has happened for this long, so the engine can release what the session held, and reconnect on the next input, restoring its agents in the same trace. The session stays connected while agents or services run or work is unsaved. 0 keeps it connected")
+		"Close the engine session once nothing has happened for this long, so the engine can release what the session held, and reconnect on the next input, restoring its agents in the same trace. Idle-time parking waits for agents and services to stop running and work to be saved. 0 disables the idle timer")
 	agentCmd.Flags().BoolVar(&agentBackfill, "backfill", false,
 		"With -r, import the session's full telemetry history in the background, so every span, check and test is browsable as in the original session. By default only the agents' conversations load, and a span's children and logs load as it is expanded or shown, so a session too large to reload (e.g. one that ran out of memory) still resumes, and /backfill loads the rest from inside it. Applies to sealed engine archives; unsealed archives and Dagger Cloud traces always load whole")
 }
@@ -344,7 +361,11 @@ func listAgentArchives(ctx context.Context, source agentArchiveLister, out io.Wr
 	for _, m := range manifests {
 		// Quoting prevents user-provided titles from injecting terminal controls
 		// or breaking a metadata row into multiple lines.
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%q\n", m.TraceID, m.State, m.StartedAt.UTC().Format(time.RFC3339), m.Title); err != nil {
+		started := "-"
+		if !m.StartedAt.IsZero() {
+			started = m.StartedAt.UTC().Format(time.RFC3339)
+		}
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%q\n", m.TraceID, m.State, started, m.Title); err != nil {
 			return err
 		}
 	}
@@ -362,7 +383,7 @@ func sortArchivesRecentFirst(manifests []archive.Manifest) {
 // archives belong to sessions still running.
 func resumableArchives(manifests []archive.Manifest) []archive.Manifest {
 	resumable := slices.DeleteFunc(slices.Clone(manifests), func(m archive.Manifest) bool {
-		return m.State != archive.StateClosed && !m.State.Unsealed()
+		return m.State != checkpointState && m.State != archive.StateClosed && !m.State.Unsealed()
 	})
 	sortArchivesRecentFirst(resumable)
 	return resumable
@@ -427,7 +448,10 @@ func archiveLabel(m archive.Manifest, loc *time.Location) string {
 	if title == "" {
 		title = "(untitled)"
 	}
-	if m.State.Unsealed() {
+	if m.StartedAt.IsZero() && m.State == checkpointState {
+		return fmt.Sprintf("Local checkpoint  %s", m.TraceID)
+	}
+	if m.State.Unsealed() || m.State == checkpointState {
 		title += " [" + string(m.State) + "]"
 	}
 	return fmt.Sprintf("%s  %s  %s", m.StartedAt.In(loc).Format("2006-01-02 15:04"), title, m.TraceID)

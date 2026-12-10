@@ -2279,6 +2279,13 @@ func (s *gitSchema) gitRefResult(ctx context.Context, parent dagql.ObjectResult[
 			return inst, err
 		}
 		dgstInputs = append(dgstInputs, "localRepo", dirDgst.String())
+		if links := localRepo.Gitlinks; links != nil {
+			tree, err := links.Tree.ContentPreferredDigest(ctx)
+			if err != nil {
+				return inst, err
+			}
+			dgstInputs = append(dgstInputs, "checkpointGitlinks", links.Commit, tree.String())
+		}
 		if localRepo.Upstream.Self() != nil {
 			// The same storage can carry different authority to complete its
 			// history or reopen its remote. Keep the exact source recipe.
@@ -2647,6 +2654,9 @@ func (s *gitSchema) withContents(ctx context.Context, parent dagql.ObjectResult[
 	// names the supplied storage lacks still resolve through it, with the
 	// receiver's own authentication. Never inferred from the supplied storage.
 	backend := &core.LocalGitRepository{Directory: dir, Upstream: core.GitUpstream(parent)}
+	if source, ok := parent.Self().Backend.(*core.LocalGitRepository); ok {
+		backend.Gitlinks = source.Gitlinks
+	}
 	if err := backend.ValidateSelfContained(ctx); err != nil {
 		return inst, err
 	}
@@ -2951,6 +2961,13 @@ func (s *gitSchema) gitCommitResult(ctx context.Context, parent dagql.ObjectResu
 			return inst, err
 		}
 		dgstInputs = append(dgstInputs, "localRepo", dirDgst.String())
+		if links := localRepo.Gitlinks; links != nil {
+			tree, err := links.Tree.ContentPreferredDigest(ctx)
+			if err != nil {
+				return inst, err
+			}
+			dgstInputs = append(dgstInputs, "checkpointGitlinks", links.Commit, tree.String())
+		}
 		if localRepo.Upstream.Self() != nil {
 			// Commits retain the same source authority as refs.
 			upstreamDigest, err := localRepo.Upstream.RecipeDigest(ctx)

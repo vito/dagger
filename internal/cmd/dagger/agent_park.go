@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -66,12 +67,19 @@ type agentParker struct {
 	fe      parkFrontend
 	// ctx is the prompt's context, under the command's span: what a
 	// rejoined session is set up under, whatever input woke it.
-	ctx     context.Context
-	traceID string
-	idle    time.Duration
+	ctx         context.Context
+	traceID     string
+	idle        time.Duration
+	checkpoints bool // when enabled, parking requires a durable cut
+	rotateTurns int  // private, checkpoint-only experiment; zero is off
+	turns       int  // successful user turns on this connection, capped at rotateTurns
+	shellUsed   bool // interactive shell jobs have no authoritative idle boundary
 
 	// connMu serializes parking, rejoining, and work entering the engine.
-	connMu sync.Mutex
+	connMu         sync.Mutex
+	parkedRevision string // protected by connMu; retained through failed rejoins
+	resumeFold     func() // protected by connMu; held across a turn-rotated park
+	abortRevision  string // uncertain seal: must confirm abandon before admission
 
 	mu sync.Mutex
 	// active counts the work in progress that entered the engine.
@@ -86,11 +94,24 @@ type agentParker struct {
 	stopped bool
 }
 
-// newAgentParker returns the parker of the session handler drives, or nil
-// when the session cannot park: its engine connection cannot be replaced,
-// idle is not positive, or the frontend cannot restore agents.
-func newAgentParker(ctx context.Context, eng *commandEngine, handler *shellCallHandler, idle time.Duration) *agentParker {
-	if eng == nil || !eng.Reconnectable() || idle <= 0 {
+// Attempt rotation every ten completed turns unless overridden. This only
+// applies with a checkpoint writer; never fall back to telemetry-only restore.
+func agentRotateTurns(value string) int {
+	if value == "" {
+		return 10
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func newAgentParker(ctx context.Context, eng *commandEngine, handler *shellCallHandler, idle time.Duration, rotateTurns int, checkpoints bool) *agentParker {
+	if !checkpoints {
+		rotateTurns = 0
+	}
+	if eng == nil || !eng.Reconnectable() || (idle <= 0 && rotateTurns == 0) {
 		return nil
 	}
 	fe, ok := handler.frontend.(parkFrontend)
@@ -102,12 +123,14 @@ func newAgentParker(ctx context.Context, eng *commandEngine, handler *shellCallH
 		return nil
 	}
 	return &agentParker{
-		engine:  eng,
-		handler: handler,
-		fe:      fe,
-		ctx:     ctx,
-		traceID: traceID.String(),
-		idle:    idle,
+		engine:      eng,
+		handler:     handler,
+		fe:          fe,
+		ctx:         ctx,
+		traceID:     traceID.String(),
+		idle:        idle,
+		rotateTurns: rotateTurns,
+		checkpoints: checkpoints,
 	}
 }
 
@@ -120,6 +143,20 @@ type engineGater interface {
 
 // start starts counting idle time.
 func (p *agentParker) start() {
+	if p.rotateTurns > 0 {
+		// Initial setup can already have scheduled a repaint, before the
+		// gate existed. Later repaints coalesce into that same goroutine.
+		s, _ := p.handler.llmMaybe()
+		s.mu.Lock()
+		for _, a := range s.agents {
+			a.refreshL.Lock()
+			if a.refreshInFlight {
+				a.initialRefreshDone = p.handler.reserveRotationWork()
+			}
+			a.refreshL.Unlock()
+		}
+		s.mu.Unlock()
+	}
 	// The frontend's on-demand reads (folded spans, display text, a resumed
 	// session's history) rejoin and hold the session like the rest.
 	p.engine.setGate(p.enter)
@@ -143,11 +180,23 @@ func (p *agentParker) stop() {
 	if gater, ok := p.fe.(engineGater); ok {
 		gater.SetEngineGate(nil)
 	}
+	p.connMu.Lock() // wait for any in-progress flush, close or rejoin
+	defer p.connMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.stopped = true
+	p.releaseFold()
 	if p.timer != nil {
 		p.timer.Stop()
+	}
+}
+
+// releaseFold allows pending fold reads to enter on the restored session,
+// or settle at shutdown. Called with connMu held.
+func (p *agentParker) releaseFold() {
+	if p.resumeFold != nil {
+		p.resumeFold()
+		p.resumeFold = nil
 	}
 }
 
@@ -159,13 +208,71 @@ func (p *agentParker) isParked() bool {
 }
 
 func (p *agentParker) armLocked(d time.Duration) {
-	if p.stopped {
+	p.scheduleLocked(d, false)
+}
+
+func (p *agentParker) scheduleLocked(d time.Duration, rotation bool) {
+	if p.stopped || (!rotation && p.idle <= 0) {
 		return
 	}
 	if p.timer != nil {
 		p.timer.Stop()
 	}
-	p.timer = time.AfterFunc(d, p.tryPark)
+	generation := p.generation
+	p.timer = time.AfterFunc(d, func() { p.tryPark(generation, rotation) })
+}
+
+// Called with connMu and mu held; let new admissions announce themselves
+// under mu while the seal is in flight. Only a positive acknowledgement
+// with the same admission generation allows the caller to disconnect.
+func (p *agentParker) sealParkLocked(generation uint64, approved string) error {
+	p.mu.Unlock()
+	sealed, err := finishParkCheckpoint(withEngineHeld(p.ctx), p.handler.dag, approved, true)
+	p.mu.Lock()
+	if err == nil && !sealed {
+		return errors.New("prepared checkpoint no longer current")
+	}
+	if err == nil && p.generation == generation && p.ctx.Err() == nil {
+		return nil
+	}
+	if err == nil {
+		err = errors.New("park abandoned during checkpoint handoff")
+	}
+	// Even a lost response may have sealed the writer. Abandon by receipt;
+	// if that reply is lost too, the next admission must confirm it first.
+	p.abortRevision = approved
+	p.mu.Unlock()
+	abortErr := p.resolveParkAbort(p.ctx)
+	p.mu.Lock()
+	return errors.Join(err, abortErr)
+}
+
+// Called with connMu held. An ambiguous seal is not permission either to
+// disconnect or to accept work on a possibly suspended checkpoint writer.
+func (p *agentParker) resolveParkAbort(ctx context.Context) error {
+	if p.abortRevision == "" {
+		return nil
+	}
+	ok, err := finishParkCheckpoint(withEngineHeld(ctx), p.handler.dag, p.abortRevision, false)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("checkpoint writer did not confirm abandoned handoff")
+	}
+	p.abortRevision = ""
+	return nil
+}
+
+// Called only after WithPromptInput returned successfully, while that input
+// still owns an engine admission. The final leave schedules the cut; a
+// concurrent command, turn, or frontend read gets to finish first.
+func (p *agentParker) completedTurn() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.turns < p.rotateTurns {
+		p.turns++
+	}
 }
 
 // enter marks the start of work that needs the engine, rejoining first when
@@ -186,6 +293,9 @@ func (p *agentParker) enter(ctx context.Context) (func(), error) {
 		// The prompt is over: what entered late connects nothing.
 		return nil, errors.New("the session is closing")
 	}
+	if err := p.resolveParkAbort(ctx); err != nil {
+		return nil, err
+	}
 	if parked != "" {
 		if err := p.rejoin(ctx, parked); err != nil {
 			return nil, err
@@ -201,12 +311,31 @@ func (p *agentParker) enter(ctx context.Context) (func(), error) {
 	return func() { once.Do(p.leave) }, nil
 }
 
+// reserveRotationWork covers the gap between scheduling asynchronous work
+// and its goroutine entering the engine. It never waits for a reconnect on
+// the event loop; the work itself still enters/rejoins as usual.
+func (h *shellCallHandler) reserveRotationWork() func() {
+	if h == nil || h.parker == nil || h.parker.rotateTurns == 0 {
+		return func() {}
+	}
+	p := h.parker
+	p.mu.Lock()
+	p.generation++
+	p.active++
+	p.mu.Unlock()
+	return p.leave
+}
+
 func (p *agentParker) leave() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.active--
 	if p.active == 0 && p.parked == "" {
-		p.armLocked(p.idle)
+		if !p.shellUsed && p.rotateTurns > 0 && p.turns >= p.rotateTurns {
+			p.scheduleLocked(0, true)
+		} else {
+			p.armLocked(p.idle)
+		}
 	}
 }
 
@@ -214,13 +343,28 @@ func (p *agentParker) leave() {
 //
 // The checks run without connMu, so that input arriving meanwhile is not held
 // up by them; any work entering since they started calls the park off.
-func (p *agentParker) tryPark() {
+func (p *agentParker) tryPark(generation uint64, rotation bool) {
+	// Checking and preparing can themselves emit spans the TUI asks to
+	// unfold. Finish earlier fold reads first, then defer new ones before
+	// they can announce demand at the engine gate and invalidate the cut.
+	var resumeFold func()
+	if reads := p.engine.reads; rotation && reads != nil {
+		var err error
+		resumeFold, err = reads.holdFold(p.ctx)
+		if err != nil {
+			return
+		}
+		defer func() {
+			if resumeFold != nil {
+				resumeFold()
+			}
+		}()
+	}
 	p.mu.Lock()
-	if p.stopped || p.parked != "" || p.active > 0 {
+	if p.stopped || p.parked != "" || p.active > 0 || p.generation != generation {
 		p.mu.Unlock()
 		return
 	}
-	generation := p.generation
 	p.mu.Unlock()
 	sess := p.engine.Client()
 	if sess == nil {
@@ -229,7 +373,17 @@ func (p *agentParker) tryPark() {
 	// The checks' engine calls are plumbing, like the sidebar's.
 	ctx, span := Tracer().Start(p.ctx, "checking whether the idle session can close", telemetry.Internal())
 	ctx, cancel := context.WithTimeout(ctx, agentParkCheckTimeout)
-	reason, retry := p.unparkable(ctx, sess.SessionID)
+	reason, retry := p.unparkable(ctx, sess.SessionID, rotation)
+	if rotation && reason == "" {
+		if err := checkRotationRoster(ctx, sess.Dagger()); err != nil {
+			reason = err.Error()
+		}
+	}
+	if rotation {
+		// A refusal is not a reason to run an idle-time park early. The
+		// next admission gets a new chance to settle the outstanding turn budget.
+		retry = p.idle
+	}
 	cancel()
 	span.End()
 	if reason != "" {
@@ -250,23 +404,106 @@ func (p *agentParker) tryPark() {
 		p.mu.Unlock()
 		return
 	}
+	if p.checkpoints {
+		// connMu keeps admission closed through the cut and Disconnect. A
+		// rejected cut must keep the old runtime alive, not fall back to an
+		// earlier checkpoint or a reconstructed recipe.
+		p.mu.Unlock()
+		if err := p.resolveParkAbort(p.ctx); err != nil {
+			p.mu.Lock()
+			p.armLocked(agentParkRecheck)
+			p.mu.Unlock()
+			slog.Warn("keeping the session connected: unresolved checkpoint handoff", "error", err)
+			return
+		}
+		approved, err := flushParkCheckpoint(withEngineHeld(p.ctx), sess.Dagger(), rotation)
+		p.mu.Lock()
+		if err != nil {
+			p.armLocked(agentParkRecheck)
+			p.mu.Unlock()
+			slog.Warn("keeping the idle session open: could not checkpoint", "error", err)
+			return
+		}
+		if p.generation != generation || p.ctx.Err() != nil {
+			p.mu.Unlock()
+			return // new work is waiting; keep the session connected
+		}
+		if err := p.sealParkLocked(generation, approved); err != nil {
+			p.armLocked(agentParkRecheck)
+			p.mu.Unlock()
+			slog.Debug("keeping the session connected", "reason", err)
+			return
+		}
+		p.parkedRevision = approved
+	}
 	// Mark it parked before closing it: closing ends the session for good,
 	// even when it reports an error, so the next input must rejoin.
+	if reads := p.engine.reads; reads != nil {
+		reads.rotationParked.Store(rotation)
+	}
+	p.resumeFold, resumeFold = resumeFold, nil
 	p.parked = sess.SessionID
+	p.turns = 0
 	p.mu.Unlock()
 	slog.Debug("closing the idle engine session", "session", sess.SessionID, "idle", p.idle)
 	// What the hint printed at exit tells the user to resume from: decided
 	// now, while the engine can still be asked.
-	p.engine.noteResumable(resumeServable(p.ctx, archive.NewClient(client.EngineConn(sess)), p.traceID, cloudTraceConfigured))
+	p.engine.noteResumable(p.checkpoints || resumeServable(p.ctx, archive.NewClient(client.EngineConn(sess)), p.traceID, cloudTraceConfigured))
 	p.fe.SetSessionParked(sess.SessionID, true)
 	if err := p.engine.Disconnect(); err != nil {
 		slog.Warn("error closing the idle engine session", "error", err)
 	}
 }
 
+// The trace can lag the registry, and portable live checkpoints intentionally
+// restore on the destination's default route. Inspect *all* live tips before
+// rotating. These three metadata fields use LLM.Route, not Endpoint: no secret
+// lookup, inference, or provider connection is involved.
+func checkRotationRoster(ctx context.Context, dag *dagger.Client) error {
+	type route struct{ Model, Provider, ReasoningEffort string }
+	var res struct {
+		ServicesIdle bool
+		Default      route
+		Agents       []struct {
+			State    string
+			Snapshot route
+			Baseline *struct{ Kind string }
+		}
+	}
+	err := dag.Do(ctx, &dagger.Request{Query: `{
+		servicesIdle: __agentCheckpointServicesIdle
+		default: llm { model provider reasoningEffort }
+		agents: __agentCheckpointAgents {
+			state snapshot { model provider reasoningEffort }
+			baseline: __agentWorkspaceBaseline { kind: __typename }
+		}
+	}`}, &dagger.Response{Data: &res})
+	if err != nil {
+		return fmt.Errorf("could not verify rotation roster: %w", err)
+	}
+	if !res.ServicesIdle {
+		return errors.New("the engine has a starting or running service")
+	}
+	if len(res.Agents) == 0 || res.Default.Model == "" || res.Default.Provider == "" {
+		return errors.New("no verifiable agent roster or default model route")
+	}
+	for _, a := range res.Agents {
+		if a.State != "IDLE" {
+			return errors.New("not every agent is idle")
+		}
+		if a.Baseline == nil || a.Baseline.Kind != "Workspace" {
+			return errors.New("agent has no authoritative workspace save baseline")
+		}
+		if a.Snapshot != res.Default {
+			return errors.New("agent uses a nondefault model, provider or reasoning effort")
+		}
+	}
+	return nil
+}
+
 // unparkable says why the session cannot park now, and when to look again;
 // "" when it can.
-func (p *agentParker) unparkable(ctx context.Context, sessionID string) (string, time.Duration) {
+func (p *agentParker) unparkable(ctx context.Context, sessionID string, rotation bool) (string, time.Duration) {
 	h := p.handler
 	s, err := h.llmMaybe()
 	if err != nil || s == nil || !s.Resumable() {
@@ -303,14 +540,16 @@ func (p *agentParker) unparkable(ctx context.Context, sessionID string) (string,
 		default:
 			return fmt.Sprintf("agent %s is %s", a.Name, a.State), agentParkRecheck
 		}
-		entry := dagui.RestoreEntryFromControl(a)
-		if _, err := resolveAnchor(p.fe, entry); err != nil {
-			return fmt.Sprintf("agent %s cannot be restored: %v", a.Name, err), agentParkRecheck
+		if !p.checkpoints {
+			entry := dagui.RestoreEntryFromControl(a)
+			if _, err := resolveAnchor(p.fe, entry); err != nil {
+				return fmt.Sprintf("agent %s cannot be restored: %v", a.Name, err), agentParkRecheck
+			}
 		}
 	}
 	// Idle counts from the agents' last activity too: a worker may have
 	// finished long after the user last typed.
-	if since := time.Since(lastActivity); since < p.idle {
+	if since := time.Since(lastActivity); !rotation && since < p.idle {
 		return "an agent was active recently", p.idle - since
 	}
 
@@ -341,9 +580,25 @@ func (p *agentParker) unparkable(ctx context.Context, sessionID string) (string,
 		if busy {
 			return fmt.Sprintf("conversation %s has a turn in flight", a.name), agentParkRecheck
 		}
-		if len(a.tunnels) > 0 {
+		unlock, err := a.lockConversation(ctx)
+		if err != nil {
+			return "could not check conversation tunnels", agentParkRecheck
+		}
+		hasTunnels := len(a.tunnels) > 0
+		unlock()
+		if hasTunnels {
 			// Tunnels are services of this session.
 			return fmt.Sprintf("conversation %s has tunnels", a.name), agentParkRecheck
+		}
+		if rotation {
+			// Dirty is safe only across a fresh cut that carries the actual
+			// Ctrl+S baseline separately from the edited tip. Also verify
+			// every server-side baseline in checkRotationRoster (including
+			// agents this frontend has never focused).
+			if !p.checkpoints || !s.checkpointBaselines || a.lastSynced() == nil {
+				return fmt.Sprintf("conversation %s has no verified save baseline", a.name), agentParkRecheck
+			}
+			continue
 		}
 		if unsaved, err := conversationHasUnsavedWork(ctx, s, a, rt); err != nil {
 			return fmt.Sprintf("could not compare conversation %s to its checkout: %v", a.name, err), agentParkRecheck
@@ -400,7 +655,7 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 	// The rejoin holds connMu: its own reads must not wait for it.
 	rctx = withEngineHeld(rctx)
 
-	sess, err := p.engine.Connect(rctx)
+	sess, err := p.engine.connect(rctx, p.checkpoints)
 	if err != nil {
 		return fmt.Errorf("reconnect to the engine: %w", err)
 	}
@@ -417,11 +672,16 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 	// The engine continues the trace's archive and store with the new
 	// session once the closed one has finished archiving, waiting for it as
 	// the session connects.
-	if err := p.handler.rejoinEngine(rctx, p.ctx, sess.Dagger(), p.fe, parked, p.traceID); err != nil {
+	if err := p.handler.rejoinEngine(rctx, p.ctx, sess.Dagger(), p.fe, parked, p.traceID, p.checkpoints, p.parkedRevision); err != nil {
 		return fmt.Errorf("restore the session's agents: %w", err)
 	}
 	p.mu.Lock()
 	p.parked = ""
+	p.parkedRevision = ""
+	p.releaseFold()
+	if reads := p.engine.reads; reads != nil {
+		reads.rotationParked.Store(false)
+	}
 	p.mu.Unlock()
 	// The restored agents have records of the new session; one the rejoin
 	// skipped is as stopped as its record says.
@@ -433,49 +693,49 @@ func (p *agentParker) rejoin(ctx context.Context, parked string) (rerr error) {
 // and restores into it the agents and conversations of the parked session
 // with ID parked: everything the shell held belongs to the closed session.
 // baseCtx is the prompt's context, which the new conversations live under.
-func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagger.Client, fe idtui.AgentRestorer, parked, traceID string) error {
+func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagger.Client, fe idtui.AgentRestorer, parked, traceID string, checkpoints bool, approved string) (rerr error) {
 	old, _ := h.llmMaybe()
 	if old == nil {
 		return errors.New("no session to restore")
 	}
-	agents, edges := parkedAgents(fe, parked, traceID)
-	if len(agents) == 0 {
-		return errors.New("the closed session left no agent records")
-	}
-	plan := appliedRestorePlan{rebuild: fe.EncodedIDForCallDigest}
-	focus := old.TargetAgentID()
-	focusRestored := false
-	for _, a := range agents {
-		plan.plan = append(plan.plan, dagui.RestoreEntryFromControl(a))
-		focusRestored = focusRestored || a.Handle == focus
-	}
 
-	// The shell's own engine state. Pipeline state is kept: its calls are
-	// query chains, which the new session evaluates like the old one did.
-	// Definitions are loaded again, since loading a module also serves it
-	// to the session. The module is read from the host as it is now, so it
-	// may not load anymore (an agent's saved edits): the prompt goes on
-	// with the core API rather than being locked out.
+	// As on explicit -r, a checkpoint supplies the agent's modules. Don't
+	// serve the shell's current checkout into the replacement session: it
+	// might contain different code now, even within the same CLI process.
 	h.dag = dag
 	h.lastResult = nil
-	wd, oldwd := h.wd, h.oldwd
-	h.modDefs.Clear()
-	if err := h.loadInitialDefs(ctx, true); err != nil {
-		slog.Warn("could not load the module again; continuing with the core API", "error", err)
-		h.modDefs.Clear()
-		if err := h.loadInitialDefs(ctx, false); err != nil {
+	if checkpoints {
+		def, err := initializeCore(ctx, dag)
+		if err != nil {
 			return err
 		}
-	}
-	if h.initwd.Module == wd.Module {
-		// Same module: stay where the shell was.
-		h.wd, h.oldwd = wd, oldwd
+		if err := h.useCheckpointShell(def); err != nil {
+			return err
+		}
+	} else {
+		wd, oldwd := h.wd, h.oldwd
+		h.modDefs.Clear()
+		if err := h.loadInitialDefs(ctx, true); err != nil {
+			slog.Warn("could not load the module again; continuing with the core API", "error", err)
+			h.modDefs.Clear()
+			if err := h.loadInitialDefs(ctx, false); err != nil {
+				return err
+			}
+		}
+		if h.initwd.Module == wd.Module {
+			h.wd, h.oldwd = wd, oldwd
+		}
 	}
 
 	s, err := newRestoringLLMSession(baseCtx, dag, h, h.frontend)
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if rerr != nil {
+			s.retire()
+		}
+	}()
 	old.titleL.Lock()
 	s.title, s.titleAttempted, s.titleGeneration = old.title, old.titleAttempted, old.titleGeneration
 	old.titleL.Unlock()
@@ -484,12 +744,41 @@ func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagge
 	old.contextVizL.Lock()
 	s.contextVizURL = old.contextVizURL
 	old.contextVizL.Unlock()
-	req := traceRestore{traceID: traceID}
-	if focusRestored {
-		req.agent = focus
-	}
-	if err := executeRestoreGraph(ctx, plan, &sessionRestore{dag: dag, session: s}, req, edges); err != nil {
-		return err
+	target := &sessionRestore{dag: dag, session: s}
+	focus := old.TargetAgentID()
+	if checkpoints {
+		if err := rejoinAgentCheckpoint(ctx, dag, traceID, approved); err != nil {
+			return err
+		}
+		enabled, err := startAgentCheckpoints(ctx, dag)
+		if err != nil {
+			return err
+		}
+		if !enabled {
+			return errors.New("automatic checkpoints unavailable for rejoined session")
+		}
+		// A competing writer may have won after the restore's head check.
+		// Require a synchronous CAS from the restored base before accepting
+		// input, not the async start notification's eventual result.
+		if _, err := flushAgentCheckpoint(ctx, dag); err != nil {
+			return fmt.Errorf("claim parked checkpoint: %w", err)
+		}
+		if err := attachCheckpointAgents(ctx, dag, target, focus); err != nil {
+			return err
+		}
+	} else {
+		agents, edges := parkedAgents(fe, parked, traceID)
+		plan := appliedRestorePlan{rebuild: fe.EncodedIDForCallDigest}
+		req := traceRestore{traceID: traceID}
+		for _, a := range agents {
+			plan.plan = append(plan.plan, dagui.RestoreEntryFromControl(a))
+			if a.Handle == focus {
+				req.agent = focus
+			}
+		}
+		if err := executeRestoreGraph(ctx, plan, target, req, edges); err != nil {
+			return err
+		}
 	}
 	carryConversationState(old, s)
 	old.retire()

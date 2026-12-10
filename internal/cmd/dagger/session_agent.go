@@ -206,7 +206,10 @@ type sessionAgent struct {
 	// queued behind it. Guarded by refreshL.
 	refreshInFlight bool
 	refreshQueued   bool
-	refreshL        sync.Mutex
+	// When the initial repaint predates installation of the rotation gate,
+	// start() attaches its reservation to that repaint under refreshL.
+	initialRefreshDone func()
+	refreshL           sync.Mutex
 
 	// stepWG tracks asynchronous presentation callbacks. Rewind drains the old
 	// turn's callbacks before publishing its edited state.
@@ -224,7 +227,8 @@ type sessionAgent struct {
 
 	// tracedReset is captured once on attachment. Unlike the export baseline,
 	// it never advances on Ctrl+S or reads the destination checkout on .clear.
-	tracedReset *core.LLM
+	tracedReset     *core.LLM
+	checkpointReset bool // checkpoint attach, as distinct from legacy trace restore
 
 	// lastSyncedWorkspace is the immutable save/reload boundary in this
 	// conversation's own history, not a mirror of the live checkout. Export
@@ -442,6 +446,14 @@ func (a *sessionAgent) resetLLM() *core.LLM {
 	current, model := a.llmSnapshot()
 	if a.tracedReset != nil {
 		llm := a.tracedReset
+		if a.checkpointReset {
+			// A checkpoint restores the conversation composition and its save
+			// boundary independently. Clear keeps the latest synchronized tree,
+			// not edits left over in the old restored conversation.
+			if baseline := a.lastSynced(); baseline != nil {
+				llm = llm.WithWorkspace(baseline)
+			}
+		}
 		if model.Model != "" {
 			llm = llm.WithModel(model.Model, core.LLMWithModelOpts{Provider: model.Provider})
 		}
@@ -496,7 +508,13 @@ func (a *sessionAgent) currentAgent(ctx context.Context) (agentRuntime, error) {
 	if rt := a.runtime(); rt != nil {
 		return rt, nil
 	}
-	handle, err := a.llm.Spawn(ctx, core.LLMSpawnOpts{Name: a.name})
+	var handle *core.Agent
+	var err error
+	if a.session.checkpointBaselines {
+		handle, err = a.spawnWithWorkspaceBaseline(ctx)
+	} else {
+		handle, err = a.llm.Spawn(ctx, core.LLMSpawnOpts{Name: a.name})
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -652,8 +670,12 @@ func (a *sessionAgent) SubmitPrompt(input idtui.PromptInput) bool {
 		a.turnL.Unlock()
 		return true
 	}
+	release := a.session.shell.reserveRotationWork()
 	a.turnL.Unlock()
-	go a.sendPrompt(rt, input)
+	go func() {
+		defer release()
+		a.sendPrompt(rt, input)
+	}()
 	return true
 }
 
@@ -713,7 +735,11 @@ func (a *sessionAgent) Interrupt() bool {
 	if rt == nil {
 		return false
 	}
-	go a.interruptIfBusy(rt)
+	release := a.session.shell.reserveRotationWork()
+	go func() {
+		defer release()
+		a.interruptIfBusy(rt)
+	}()
 	return true
 }
 
@@ -1313,13 +1339,20 @@ func (a *sessionAgent) scheduleUIRefresh() {
 	}
 	a.refreshInFlight = true
 	a.refreshL.Unlock()
+	release := a.session.shell.reserveRotationWork()
 	go func() {
+		defer release()
 		for {
 			a.refreshUIFromRuntime()
 			a.refreshL.Lock()
 			if !a.refreshQueued {
 				a.refreshInFlight = false
+				done := a.initialRefreshDone
+				a.initialRefreshDone = nil
 				a.refreshL.Unlock()
+				if done != nil {
+					done()
+				}
 				return
 			}
 			a.refreshQueued = false
@@ -1401,6 +1434,16 @@ func (a *sessionAgent) ExportChanges(ctx context.Context) (rerr error) {
 	if !ok {
 		return fmt.Errorf("saving requires a local checkout")
 	}
+	if rt, ok := a.runtime().(liveAgent); ok && a.session.checkpointBaselines {
+		saved, err := rt.exportWorkspace(ctx, root)
+		if err != nil {
+			return switchedWorkspace(ctx, llm.Workspace(), err)
+		}
+		a.setLastSynced(saved)
+		a.scheduleUIRefresh()
+		a.session.stepped(a)
+		return nil
+	}
 	// Pin exactly what is exported. The save boundary remains in the agent's
 	// history even when export cherry-picks its commits onto different host IDs.
 	sourceID, err := llm.Workspace().ID(ctx)
@@ -1460,7 +1503,17 @@ func (a *sessionAgent) ResetWorkspace(ctx context.Context) (rerr error) {
 	if err != nil {
 		return fmt.Errorf("reset workspace: %w", err)
 	}
-	if err := a.updateSyncedLLM(reset, baseline); err != nil {
+	if rt, ok := a.runtime().(liveAgent); ok && a.session.checkpointBaselines {
+		model, err := resolveCommandModel(ctx, reset)
+		if err != nil {
+			return err
+		}
+		if err := rt.reloadWorkspace(ctx, reset); err != nil {
+			return err
+		}
+		a.setLastSynced(baseline)
+		a.adoptLLM(reset, model)
+	} else if err := a.updateSyncedLLM(reset, baseline); err != nil {
 		return err
 	}
 	a.session.stepped(a)

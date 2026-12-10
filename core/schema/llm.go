@@ -3,8 +3,11 @@ package schema
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/dagql"
@@ -19,6 +22,51 @@ type llmSchema struct {
 var _ SchemaResolvers = &llmSchema{}
 
 func (s llmSchema) Install(srv *dagql.Server) {
+	installAgentCheckpointDiscovery(srv)
+	dagql.Fields[*core.Query]{
+		dagql.Func("__agentCheckpointStart", func(ctx context.Context, q *core.Query, args struct {
+			WorkspaceBaselines bool `default:"false"`
+		}) (bool, error) {
+			// Older clients advance their baseline only locally.
+			if !args.WorkspaceBaselines {
+				return false, nil
+			}
+			return core.StartAgentCheckpoint(ctx, q)
+		}).DoNotCache("starts private local checkpointing").Reevaluate(),
+		// A distinct park operation ensures that a CLI requiring pinned rejoin
+		// won't disconnect from an older engine that only restores by trace.
+		dagql.Func("__agentParkPrepare", func(ctx context.Context, q *core.Query, a struct{ Rotation bool }) (string, error) {
+			return core.PrepareAgentPark(ctx, q, a.Rotation)
+		}).DoNotCache("prepares a local checkpoint for pinned rejoin").Reevaluate(),
+		dagql.Func("__agentParkFinish", func(ctx context.Context, q *core.Query, a struct {
+			Revision string
+			Seal     bool
+		}) (bool, error) {
+			return core.FinishAgentPark(ctx, q, a.Revision, a.Seal)
+		}).DoNotCache("seals or abandons a prepared checkpoint handoff").Reevaluate(),
+		dagql.Func("__agentCheckpointRejoin", func(ctx context.Context, q *core.Query, a struct{ Trace, Revision string }) (string, error) {
+			return core.RejoinAgentCheckpoint(ctx, q, a.Trace, a.Revision)
+		}).DoNotCache("restores a specific local checkpoint into an empty session").Reevaluate(),
+		dagql.Func("__agentCheckpointExit", func(ctx context.Context, q *core.Query, _ struct{}) (bool, error) {
+			return core.ExitAgentCheckpoint(ctx, q)
+		}).DoNotCache("checks a deliberate exit, reporting whether a checkpoint was saved").Reevaluate(),
+		dagql.Func("__agentCheckpointFlush", func(ctx context.Context, q *core.Query, _ struct{}) (string, error) {
+			return core.FlushAgentCheckpoint(ctx, q)
+		}).DoNotCache("commits a verified local checkpoint").Reevaluate(),
+		dagql.Func("__agentCheckpointRestore", func(ctx context.Context, q *core.Query, a struct{ Trace string }) (string, error) {
+			return core.RestoreAgentCheckpoint(ctx, q, a.Trace)
+		}).DoNotCache("restores into an empty private session").Reevaluate(),
+	}.Install(srv)
+	if filepath.IsAbs(os.Getenv("_DAGGER_RECORDING_CHECKPOINT_DIR")) {
+		dagql.Fields[*core.Query]{
+			dagql.Func("__recordingCheckpointSave", func(ctx context.Context, q *core.Query, a struct{ Name string }) (string, error) {
+				return core.SaveRecordingCheckpoint(ctx, q, a.Name)
+			}).DoNotCache("writes private local checkpoint").Reevaluate(),
+			dagql.Func("__recordingCheckpointLoad", func(ctx context.Context, q *core.Query, a struct{ Name string }) (string, error) {
+				return core.LoadRecordingCheckpoint(ctx, q, a.Name)
+			}).DoNotCache("restores into empty private session").Reevaluate(),
+		}.Install(srv)
+	}
 	dagql.Fields[*core.Query]{
 		dagql.NodeFunc("llm", s.llm).
 			WithInput(llmSessionInput).
@@ -306,6 +354,8 @@ func (s llmSchema) Install(srv *dagql.Server) {
 				dagql.Arg("maxTokens").Doc("Cap the model's output tokens for this step. Defaults to the model's maximum.").
 					View(AfterVersion("v1.0.0-0")),
 			),
+		dagql.NodeFunc("__spawnWithWorkspaceBaseline", s.spawnWithWorkspaceBaseline).
+			View(AfterVersion("v1.0.0-0")).DoNotCache("Starts a conversation with the main client's synchronization boundary."),
 		dagql.NodeFunc("spawn", s.spawn).
 			Experimental("Agent APIs are likely to change.").
 			View(AfterVersion("v1.0.0-0")).
@@ -385,6 +435,98 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	core.LLMMessageOriginKinds.Install(srv, AfterVersion("v1.0.0-0"))
 	dagql.MustInputSpec(core.LLMContentBlockInput{}).Install(srv, AfterVersion("v1.0.0-0"))
 	dagql.MustInputSpec(core.LLMMessageOriginInput{}).Install(srv, AfterVersion("v1.0.0-0"))
+}
+
+func (s *llmSchema) checkpoint(ctx context.Context, self dagql.ObjectResult[*core.LLM], args struct {
+	Rematerialize bool `default:"false"`
+}) (dagql.String, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return "", err
+	}
+	cp, err := self.Self().Checkpoint(ctx, srv, args.Rematerialize)
+	if err != nil {
+		return "", err
+	}
+	enc, err := core.EncodeLLMCheckpoint(cp)
+	return dagql.String(enc), err
+}
+
+func (s *llmSchema) llmFromCheckpoint(ctx context.Context, _ *core.Query, args struct {
+	Checkpoint string
+}) (*core.LLM, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cp, err := core.DecodeLLMCheckpoint(args.Checkpoint)
+	if err != nil {
+		return nil, fmt.Errorf("decode checkpoint: %w", err)
+	}
+	return core.LLMFromCheckpoint(ctx, srv, cp)
+}
+
+func (s *llmSchema) journal(ctx context.Context, self dagql.ObjectResult[*core.LLM], args struct {
+	Handle        string
+	Rematerialize bool `default:"true"`
+}) (dagql.String, error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return "", err
+	}
+	open := func(ctx context.Context, cp *core.LLMCheckpoint) (dagql.AnyResult, error) {
+		enc, err := core.EncodeLLMCheckpoint(cp)
+		if err != nil {
+			return nil, err
+		}
+		var opened dagql.ObjectResult[*core.LLM]
+		err = srv.Select(ctx, srv.Root(), &opened, dagql.Selector{
+			Field: "__llmFromCheckpoint",
+			Args:  []dagql.NamedInput{{Name: "checkpoint", Value: dagql.NewString(enc)}},
+		})
+		return opened, err
+	}
+	report, err := core.AppendLLMJournal(ctx, srv, self.Self(), args.Handle, args.Rematerialize, open)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(report)
+	return dagql.String(b), err
+}
+
+// llmFromJournal returns the journal's anchored conversation while its anchor
+// is alive (a handle load), and otherwise opens the last checkpoint (which
+// needs its state references alive).
+func (s *llmSchema) llmFromJournal(ctx context.Context, _ dagql.ObjectResult[*core.Query], args struct {
+	Handle string
+}) (inst dagql.ObjectResult[*core.LLM], _ error) {
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return inst, err
+	}
+	cp, anchor, err := core.ReadLLMJournal(args.Handle)
+	if err != nil {
+		return inst, err
+	}
+	if anchor != "" {
+		var id call.ID
+		if err := id.Decode(anchor); err == nil {
+			if obj, err := srv.Load(ctx, &id); err == nil {
+				if llm, ok := obj.(dagql.ObjectResult[*core.LLM]); ok {
+					return llm, nil
+				}
+			}
+		}
+	}
+	enc, err := core.EncodeLLMCheckpoint(cp)
+	if err != nil {
+		return inst, err
+	}
+	err = srv.Select(ctx, srv.Root(), &inst, dagql.Selector{
+		Field: "__llmFromCheckpoint",
+		Args:  []dagql.NamedInput{{Name: "checkpoint", Value: dagql.NewString(enc)}},
+	})
+	return inst, err
 }
 
 func (s *llmSchema) messageOrigin(_ context.Context, msg *core.LLMMessage, _ struct{}) (dagql.Nullable[*core.LLMMessageOrigin], error) {
@@ -835,14 +977,47 @@ func (s *llmSchema) step(ctx context.Context, parent dagql.ObjectResult[*core.LL
 // (resume-from-trace §4.2 — a miss used to boot an amnesiac twin from the
 // seed), spawn is the only verb that creates an entry, and every other verb
 // addresses one that exists.
-func (s *llmSchema) spawn(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args struct {
+func (s *llmSchema) spawn(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args llmSpawnArgs) (dagql.Result[core.AgentID], error) {
+	return s.spawnAgent(ctx, parent, args, nil)
+}
+
+type llmSpawnArgs struct {
 	Name         dagql.Optional[dagql.String]
 	Handle       dagql.Optional[dagql.String]
 	State        core.AgentState `default:"IDLE"`
 	Error        string          `default:""`
 	ParentHandle dagql.Optional[dagql.String]
 	Expertise    []dagql.ID[*core.Expertise] `default:"[]"`
+}
+
+// Prompt mode can edit an immutable conversation before it first spawns a
+// runtime. The seed alone then no longer identifies its synchronization base.
+func (s *llmSchema) spawnWithWorkspaceBaseline(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args struct {
+	Name     string
+	Baseline dagql.Optional[dagql.ID[*core.Workspace]]
 }) (res dagql.Result[core.AgentID], _ error) {
+	q, err := core.CurrentQuery(ctx)
+	if err != nil {
+		return res, err
+	}
+	if err := q.RequireMainClient(ctx); err != nil {
+		return res, err
+	}
+	var base dagql.ObjectResult[*core.Workspace]
+	if args.Baseline.Valid {
+		srv, err := core.CurrentDagqlServer(ctx)
+		if err != nil {
+			return res, err
+		}
+		base, err = args.Baseline.Value.Load(ctx, srv)
+		if err != nil {
+			return res, err
+		}
+	}
+	return s.spawnAgent(ctx, parent, llmSpawnArgs{Name: dagql.Opt(dagql.String(args.Name)), State: core.AgentStateIdle}, &base)
+}
+
+func (s *llmSchema) spawnAgent(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args llmSpawnArgs, baseline *dagql.ObjectResult[*core.Workspace]) (res dagql.Result[core.AgentID], _ error) {
 	name := args.Name.Value.String()
 	if name == "" {
 		// Derive a short display name from the seed conversation's recipe
@@ -942,7 +1117,7 @@ func (s *llmSchema) spawn(ctx context.Context, parent dagql.ObjectResult[*core.L
 	}); err != nil {
 		return fail(err)
 	}
-	if err := rt.CompleteComposition(ctx, pinned, parent); err != nil {
+	if err := rt.CompleteComposition(ctx, pinned, parent, baseline); err != nil {
 		return fail(err)
 	}
 	pinnedID, err := pinned.ID()

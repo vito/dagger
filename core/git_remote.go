@@ -1365,7 +1365,7 @@ func remoteTreeWithoutGitDir(ctx context.Context, srv *dagql.Server, dst *Direct
 		}
 	}()
 	if err := MountRef(ctx, child, func(root string, _ *ctdmount.Mount) error {
-		if err := os.RemoveAll(filepath.Join(root, ".git")); err != nil {
+		if err := discardCheckoutGitDir(root, filepath.Join(root, ".git")); err != nil {
 			return err
 		}
 		return unix.UtimesNanoAt(unix.AT_FDCWD, root, gitCheckoutTimes(), unix.AT_SYMLINK_NOFOLLOW)

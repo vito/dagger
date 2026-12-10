@@ -518,6 +518,9 @@ func sameSkillDirectory(a, b ownedSkillDirectory) bool {
 	if a.Owner != b.Owner {
 		return false
 	}
+	if a.unavailable || b.unavailable {
+		return a.unavailable && b.unavailable
+	}
 	aID, aErr := a.Directory.ID()
 	bID, bErr := b.Directory.ID()
 	return aErr == nil && bErr == nil && stableIDDigest(aID) == stableIDDigest(bID)

@@ -2,17 +2,11 @@ package schema
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"os"
-
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/dagger/dagger/core"
 	"github.com/dagger/dagger/core/workspace"
 	"github.com/dagger/dagger/dagql"
-	"github.com/dagger/dagger/engine"
 )
 
 // withUserConfig re-reads the calling host's user-level config and returns
@@ -91,24 +85,5 @@ func callerUserConfig(ctx context.Context) (*workspace.UserConfig, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve user config client: %w", err)
 	}
-	if hostMD.UserConfigPath == "" {
-		return nil, nil
-	}
-	hostCtx := engine.ContextWithClientMetadata(ctx, hostMD)
-	bk, err := query.Engine(hostCtx)
-	if err != nil {
-		return nil, fmt.Errorf("engine client: %w", err)
-	}
-	data, err := bk.ReadCallerHostFile(hostCtx, hostMD.UserConfigPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || status.Code(err) == codes.NotFound {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("reading user config %s: %w", hostMD.UserConfigPath, err)
-	}
-	userCfg, err := workspace.ParseUserConfig(data)
-	if err != nil {
-		return nil, fmt.Errorf("parsing user config %s: %w", hostMD.UserConfigPath, err)
-	}
-	return userCfg, nil
+	return core.ReadClientUserConfig(ctx, query, hostMD)
 }

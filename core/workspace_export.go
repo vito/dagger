@@ -150,6 +150,24 @@ func workspaceExportSnapshot(ctx context.Context, ws *gitMergeWorkspace, head st
 	if workspaceExportContentEmpty(content) {
 		return workspaceSnapshotTreeCommit(ctx, ws.workDir, head+"^{tree}")
 	}
+	// The transport is a superproject tree, so a successful git add -A
+	// would silently drop edits below a gitlink. The checkpoint still
+	// owns these files, but exporting them as a superproject diff is not
+	// representable. Use coalesced removals: deleting an entire gitlink
+	// is representable as its index entry's removal.
+	links, err := pinnedGitlinks(ctx, gitutil.NewGitCLI(gitutil.WithDir(ws.workDir)), head)
+	if err != nil {
+		return "", err
+	}
+	for _, paths := range [][]string{content.paths.Added, content.paths.Modified, content.paths.Removed} {
+		for _, p := range paths {
+			for ancestor := filepath.Dir(strings.TrimSuffix(p, "/")); ancestor != "." && ancestor != "/"; ancestor = filepath.Dir(ancestor) {
+				if _, found := links[ancestor]; found {
+					return "", fmt.Errorf("cannot export pending changes inside submodule %q", ancestor)
+				}
+			}
+		}
+	}
 	if _, err := runWorkspacePullGit(ctx, ws.workDir, nil, "reset", "--hard", head); err != nil {
 		return "", err
 	}

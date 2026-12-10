@@ -712,7 +712,7 @@ type capturePathCandidate struct {
 }
 
 func selectWorktreePaths(ctx context.Context, checkout, head string, policy *CaptureGitPolicy) ([]capturePathCandidate, []string, error) {
-	trackedOut, err := runHostGitBytes(ctx, checkout, nil, nil, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", head, "--")
+	trackedOut, err := runHostGitBytes(ctx, checkout, nil, nil, "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=none", head, "--")
 	if err != nil {
 		return nil, nil, errors.New("enumerate tracked worktree changes failed")
 	}

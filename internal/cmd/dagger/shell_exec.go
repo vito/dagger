@@ -1021,7 +1021,9 @@ func (h *shellCallHandler) loadModDef(ref string) *moduleDef {
 //
 // This is the main getter function for a module definition.
 func (h *shellCallHandler) GetDef(st *ShellState) *moduleDef {
-	dig := h.modDigest()
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	dig := h.wd.Module
 
 	if st != nil && st.ModDigest != "" && st.ModDigest != dig {
 		dig = st.ModDigest

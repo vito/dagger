@@ -31,6 +31,13 @@ func withoutOperationLease(ctx context.Context) context.Context {
 	return snapshots.WithoutLazyLease(ctx)
 }
 
+// WithFreshOperationLease gives detached work its own operation scope. The
+// resolver that scheduled the work can already have released both concrete
+// and lazy leases inherited through the request context.
+func WithFreshOperationLease(ctx context.Context) (context.Context, func(context.Context) error, error) {
+	return withOperationLease(withoutOperationLease(ctx))
+}
+
 func withOperationLease(ctx context.Context) (context.Context, func(context.Context) error, error) {
 	if leaseID, ok := leases.FromContext(ctx); ok && leaseID != "" {
 		return ctx, func(context.Context) error { return nil }, nil

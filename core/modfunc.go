@@ -103,6 +103,7 @@ func NewModFunction(
 }
 
 type CallOpts struct {
+	dispatch       *ModuleFunction // set by Call, never taken from the receiver or receipt
 	Inputs         []CallInput
 	ParentTyped    dagql.AnyResult
 	ParentFields   map[string]any
@@ -478,6 +479,10 @@ func (ud *UserDefault) CallInput(ctx context.Context) (*FunctionCallArgValue, er
 }
 
 func (ud *UserDefault) Value(ctx context.Context) (any, error) {
+	return ud.value(ctx, nil)
+}
+
+func (ud *UserDefault) value(ctx context.Context, proof *string) (any, error) {
 	if !ud.IsObject() && !ud.IsList() {
 		return ud.UserDefaultPrimitive.Value()
 	}
@@ -532,6 +537,9 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 		if err != nil {
 			return nil, ud.errorf(err, "get object ID")
 		}
+		if proof != nil {
+			*proof = ud.configuredSecretProof(mainCtx, srv, addr.Self(), result)
+		}
 		return id.Unwrap(), nil
 	}
 
@@ -563,10 +571,14 @@ func (ud *UserDefault) Value(ctx context.Context) (any, error) {
 }
 
 func (ud *UserDefault) DagqlID(ctx context.Context) (dagql.Input, error) {
+	return ud.dagqlID(ctx, nil)
+}
+
+func (ud *UserDefault) dagqlID(ctx context.Context, proof *string) (dagql.Input, error) {
 	if !ud.IsObject() && !ud.IsList() {
 		return nil, ud.errorf(nil, "DagqlID(): primitive type has no ID")
 	}
-	value, err := ud.Value(ctx)
+	value, err := ud.value(ctx, proof)
 	if err != nil {
 		return nil, ud.errorf(err, "DagqlInput(): decode value")
 	}
@@ -696,6 +708,23 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 	// composing agent as parent, while a cache-hit call that spawned when it
 	// first ran is not re-run and keeps naming that first child.
 	agentConcurrencyKey(ctx, req)
+	if parent != nil {
+		if obj, ok := dagql.UnwrapAs[*ModuleObject](parent); ok && obj.restoredSlot != nil {
+			secret, err := fn.checkpointCredential(ctx, obj)
+			if err != nil {
+				return err
+			}
+			if secret.Self() != nil {
+				id, err := secret.ID()
+				if err != nil {
+					return err
+				}
+				if err = req.SetImplicitInput(ctx, "restoredCredential", dagql.NewID[*Secret](id)); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	var ctxArgs []*FunctionArg
 	var workspaceArgs []*FunctionArg
 	var userDefaults []*UserDefault
@@ -803,20 +832,27 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 
 		// Process user-defined user defaults for objects (and lists of objects)
 		type userDefaultArgInput struct {
-			argName string
-			val     dagql.Input
+			argName         string
+			val             dagql.Input
+			credentialProof string
 		}
 		userDefaultVals := make([]*userDefaultArgInput, len(userDefaults))
 		for i, userDefault := range userDefaults {
 			eg.Go(func() error {
-				input, err := userDefault.DagqlID(ctx)
+				arg := userDefault.Arg
+				var proof string
+				var capture *string
+				if fn.metadata.Name == "" && arg.TypeDef.Self().Kind == TypeDefKindObject && arg.TypeDef.Self().ToType().Name() == "Secret" {
+					capture = &proof
+				}
+				input, err := userDefault.dagqlID(ctx, capture)
 				if err != nil {
 					return err
 				}
-				arg := userDefault.Arg
 				userDefaultVals[i] = &userDefaultArgInput{
-					argName: arg.Name,
-					val:     input,
+					credentialProof: proof,
+					argName:         arg.Name,
+					val:             input,
 				}
 				return nil
 			})
@@ -846,6 +882,14 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 		for _, arg := range userDefaultVals {
 			if arg != nil {
+				// Record the route on this call, never on a shared Secret row.
+				// Explicit arguments (even the very same ID) did not go through
+				// this branch. This is not evidence about the function's result.
+				if arg.credentialProof != "" {
+					if err := req.SetImplicitInput(ctx, configuredSecretInput+arg.argName, dagql.String(arg.credentialProof)); err != nil {
+						return err
+					}
+				}
 				args[arg.argName] = dagql.Opt(arg.val)
 				if err := req.SetArgInput(ctx, arg.argName, dagql.Opt(arg.val), false); err != nil {
 					return err
@@ -854,6 +898,13 @@ func (fn *ModuleFunction) DynamicInputsForCall(
 		}
 	}
 
+	// A cached method may return the result of an implicit tag lookup without
+	// running its body again. Separate that result just as we do the lookup.
+	if lock := ValueWorkspaceLockFromContext(ctx); lock != nil {
+		if err := req.SetImplicitInput(ctx, valueWorkspaceLockInput, dagql.String(lock.Scope)); err != nil {
+			return err
+		}
+	}
 	clientsDigest, err := fn.declaredClientsDigest(ctx)
 	if err != nil {
 		return err
@@ -1095,7 +1146,9 @@ func (fn *ModuleFunction) Call(ctx context.Context, opts *CallOpts) (t dagql.Any
 		}
 	}()
 
-	parentJSON, err := moduleFunctionReceiverJSON(ctx, opts)
+	receiverOpts := *opts
+	receiverOpts.dispatch = fn
+	parentJSON, err := moduleFunctionReceiverJSON(ctx, &receiverOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -1279,7 +1332,7 @@ func moduleFunctionReceiverJSON(ctx context.Context, opts *CallOpts) ([]byte, er
 		}
 		return parentJSON, nil
 	}
-	if _, ok := dagql.UnwrapAs[*ModuleObject](opts.ParentTyped); !ok {
+	if obj, ok := dagql.UnwrapAs[*ModuleObject](opts.ParentTyped); !ok || obj.restoredSlot != nil {
 		return convert(ctx)
 	}
 	// Scopes other than artifact views have no identity to key the result by.
@@ -1328,6 +1381,17 @@ func moduleFunctionReceiverFields(ctx context.Context, opts *CallOpts) (map[stri
 		return opts.ParentFields, nil
 	}
 	typ := &ModuleObjectType{mod: receiver.Module, typeDef: receiver.TypeDef}
+	if slot := receiver.restoredSlot; slot != nil {
+		sec, err := opts.dispatch.checkpointCredential(ctx, receiver)
+		if err != nil {
+			return nil, err
+		}
+		fields := maps.Clone(receiver.Fields)
+		if sec.Self() != nil {
+			fields[slot.slot.Field] = sec
+		}
+		return moduleObjectFieldsToSDKInput(ctx, typ, dagql.CurrentCall(ctx), fields)
+	}
 	value, err := typ.ConvertToSDKInput(ctx, opts.ParentTyped)
 	if err != nil {
 		return nil, err

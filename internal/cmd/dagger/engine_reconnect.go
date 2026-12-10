@@ -160,6 +160,10 @@ var errSessionClosed = errors.New("engine session closed")
 // Connect connects a session unless one is open, returning its client. ctx
 // bounds the connection; the session itself belongs to the command.
 func (e *commandEngine) Connect(ctx context.Context) (*client.Client, error) {
+	return e.connect(ctx, false)
+}
+
+func (e *commandEngine) connect(ctx context.Context, checkpoint bool) (*client.Client, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.fixed != nil {
@@ -186,7 +190,11 @@ func (e *commandEngine) Connect(ctx context.Context) (*client.Client, error) {
 	if e.reads != nil {
 		opts.noLogsPresence = e.reads.noLogsPresence()
 	}
-	sess, err := open(sessCtx, e.params, opts)
+	params := e.params
+	if checkpoint {
+		params = checkpointClientParams(params)
+	}
+	sess, err := open(sessCtx, params, opts)
 	if !stop() && err == nil {
 		// The asker gave up just as the session came up, ending the
 		// session's context with it: the session is of no use.
@@ -466,6 +474,12 @@ type commandReads struct {
 	// waking is set while a request made with no session connected is
 	// connecting one (wake).
 	waking atomic.Bool
+	// Turn-rotated sessions leave passive display requests pending until the
+	// next input/work reconnects. Ordinary idle sessions keep demand wakeups.
+	rotationParked atomic.Bool
+	// foldSlot serializes background span materialization with turn rotation.
+	// Acquire it before the engine gate, never while holding the connection lock.
+	foldSlot chan struct{}
 	// demandWait bounds how long a session connected for requests is held
 	// open for them to be read.
 	demandWait time.Duration
@@ -484,7 +498,16 @@ const wakeAttempts = 3
 const liveLogsDemandWait = 30 * time.Second
 
 func newCommandReads(eng *commandEngine, fe idtui.Frontend, traceID dagui.TraceID) *commandReads {
-	return &commandReads{eng: eng, fe: fe, traceID: traceID, demandWait: liveLogsDemandWait}
+	return &commandReads{eng: eng, fe: fe, traceID: traceID, demandWait: liveLogsDemandWait, foldSlot: make(chan struct{}, 1)}
+}
+
+func (r *commandReads) holdFold(ctx context.Context) (func(), error) {
+	select {
+	case r.foldSlot <- struct{}{}:
+		return func() { <-r.foldSlot }, nil
+	case <-ctx.Done():
+		return nil, context.Cause(ctx)
+	}
 }
 
 // noLogsPresence reports whether a session must push its display text: the
@@ -548,7 +571,7 @@ func (r *commandReads) detach(es *engineSession) {
 // wake connects a session for the display text requested while none is,
 // and holds it open until that is read. It never blocks.
 func (r *commandReads) wake() {
-	if !r.waking.CompareAndSwap(false, true) {
+	if r.rotationParked.Load() || !r.waking.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
@@ -597,6 +620,11 @@ func (q gatedSpanQuerier) SupportsTelemetryFeature(feature string) bool {
 }
 
 func (q gatedSpanQuerier) QuerySpans(ctx context.Context, query clientdb.SpanQuery, consume func(*coltracepb.ExportTraceServiceRequest) error) (int64, error) {
+	resume, err := q.eng.reads.holdFold(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer resume()
 	sess, release, err := q.eng.acquire(ctx)
 	if err != nil {
 		return 0, err
@@ -663,6 +691,17 @@ func canReconnectEngine() bool {
 	return !client.NestedSession() && os.Getenv("DAGGER_SESSION_CLIENT_ID") == ""
 }
 
+// Only the checkpoint supplies modules on a restore. Apply this after
+// engineClientParams, which honors --mod and DAGGER_MODULE for ordinary runs.
+func checkpointClientParams(p client.Params) client.Params {
+	p.Module = ""
+	p.ExtraModules = nil
+	p.LoadWorkspaceModules = false
+	p.SkipWorkspaceModules = true
+	p.WorkspaceModuleScope = ""
+	return p
+}
+
 // withReconnectableEngine is withEngine for a command that may close its
 // engine session while it runs and connect another later (see
 // commandEngine). Unless reconnectable is set and this process can
@@ -670,12 +709,15 @@ func canReconnectEngine() bool {
 func withReconnectableEngine(
 	ctx context.Context,
 	params client.Params,
-	reconnectable bool,
+	reconnectable, restoring bool,
 	fn func(context.Context, *commandEngine) error,
 ) error {
 	params, err := engineClientParams(params)
 	if err != nil {
 		return err
+	}
+	if restoring {
+		params = checkpointClientParams(params)
 	}
 	if open := takeOpenSession(ctx); open != nil {
 		return open.run(ctx, "", params, func(ctx context.Context, sess *client.Client) error {

@@ -12,6 +12,48 @@ import (
 )
 
 type workspaceContextKey struct{}
+type valueLockContextKey struct{}
+
+const valueWorkspaceLockInput = "valueWorkspaceLock"
+
+func init() { dagql.SessionScopedInput(valueWorkspaceLockInput) }
+
+// ValueWorkspaceLock selects the tree to use for implicit pins in a tool's
+// execution. Unlike WorkspaceToContext it grants no contextual arguments to
+// nested modules. The engine carries only this selection across their HTTP
+// requests; neither client metadata nor a path on the caller's host selects it.
+type ValueWorkspaceLock struct {
+	Workspace *Workspace
+	Scope     string // session + immutable workspace result (including pending edits)
+}
+
+func ValueWorkspaceLockFromContext(ctx context.Context) *ValueWorkspaceLock {
+	lock, _ := ctx.Value(valueLockContextKey{}).(*ValueWorkspaceLock)
+	return lock
+}
+
+func (lock *ValueWorkspaceLock) Context(ctx context.Context) context.Context {
+	if lock == nil {
+		return ctx
+	}
+	return dagql.WithNamedPerClientCacheScope(context.WithValue(ctx, valueLockContextKey{}, lock), lock.Scope)
+}
+
+func withValueWorkspaceLock(ctx context.Context, ws dagql.ObjectResult[*Workspace]) (context.Context, error) {
+	if !ws.Self().IsValueWorkspace() {
+		return ctx, nil
+	}
+	id, err := ws.ID()
+	if err != nil {
+		return nil, err
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	lock := &ValueWorkspaceLock{Workspace: ws.Self(), Scope: "tool-lock:" + md.SessionID + ":" + stableIDDigest(id).String()}
+	return lock.Context(ctx), nil
+}
 
 // WorkspaceToContext binds a Workspace into the context so that module function
 // execution resolves against it: contextual (+defaultPath) arguments and
@@ -192,6 +234,10 @@ func SetWorkspaceModulesLoader(loader func(context.Context, dagql.ObjectResult[*
 func LoadWorkspaceModules(ctx context.Context, ws dagql.ObjectResult[*Workspace]) (*InstalledWorkspaceModules, error) {
 	if workspaceModulesLoader == nil {
 		return nil, errors.New("no workspace module loader")
+	}
+	ctx, err := withValueWorkspaceLock(ctx, ws)
+	if err != nil {
+		return nil, err
 	}
 	return workspaceModulesLoader(ctx, ws)
 }

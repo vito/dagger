@@ -431,6 +431,8 @@ type clientRecord struct {
 // still use it. Its record remains session-long after the runtime is atomically
 // unpublished at the client's quiescent transition.
 type clientRuntime struct {
+	// Captured at nested transport registration, not supplied by the client.
+	valueWorkspaceLock *core.ValueWorkspaceLock
 	*clientRecord
 
 	// lifecycleLeases and transport ownership are protected by scopeMu.
@@ -1423,7 +1425,9 @@ func (srv *Server) removeDaggerSession(ctx context.Context, sess *daggerSession)
 			slog.Warn("error stopping agents", "error", err)
 			killErr := fmt.Errorf("stop session agents: %w", err)
 			errs = errors.Join(errs, killErr)
-			archiveErrs = errors.Join(archiveErrs, killErr)
+			// The producer witness above already records whether all
+			// control revisions settled. Later cleanup (including joining a
+			// checkpoint writer) cannot change that cut.
 		}
 	}
 
@@ -1574,6 +1578,11 @@ func (srv *Server) retireSession(sess *daggerSession) {
 		}
 		srv.releasedSessionIDs[sess.sessionID] = struct{}{}
 		delete(srv.daggerSessions, sess.sessionID)
+		srv.daggerSessionsMu.Unlock()
+		if sess.agents != nil {
+			sess.agents.LogCheckpointRetirement()
+		}
+		return
 	}
 	srv.daggerSessionsMu.Unlock()
 }
@@ -3220,6 +3229,7 @@ func (srv *Server) serveQuery(w http.ResponseWriter, r *http.Request, client *cl
 
 	// make query available via context to all APIs
 	ctx = core.ContextWithQuery(ctx, client.dagqlRoot)
+	ctx = client.valueWorkspaceLock.Context(ctx)
 	if client.fnCall != nil && client.fnCall.ResultScope != nil {
 		ctx = dagql.WithResultScope(ctx, client.fnCall.ResultScope)
 	}
@@ -3683,7 +3693,44 @@ func isSameModuleReference(a *core.ModuleSource, b *core.ModuleSource) bool {
 	}
 	return a.Pin() == b.Pin()
 }
+
+// valueWorkspaceLock resolves a tool's immutable lock selection, including
+// its working-tree edits. New lookups may update this in-memory lock, but it
+// never enters the session's list of dirty host lockfiles.
+func valueWorkspaceLock(ctx context.Context, binding *core.ValueWorkspaceLock) (*workspace.Lock, bool, error) {
+	ws := binding.Workspace
+	if !ws.IsValueWorkspace() {
+		return nil, false, errors.New("tool lock requires a value workspace")
+	}
+	if ws.LockFile == "" {
+		return nil, false, nil
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	res, err := cache.GetOrInitArbitrary(ctx, md.SessionID, binding.Scope, func(ctx context.Context) (any, error) {
+		return readTreeWorkspaceLock(ctx, ws)
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	return res.Value().(*workspace.Lock), true, nil
+}
+
 func (srv *Server) CurrentWorkspaceLock(ctx context.Context, requireWritable bool) (*workspace.Lock, bool, error) {
+	if binding := core.ValueWorkspaceLockFromContext(ctx); binding != nil {
+		lock, ok, err := valueWorkspaceLock(ctx, binding)
+		if !ok || err != nil {
+			return nil, ok, err
+		}
+		cloned, err := lock.Clone()
+		return cloned, true, err
+	}
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return nil, false, err
@@ -3731,6 +3778,16 @@ func (srv *Server) SetCurrentWorkspaceLookup(
 	inputs []any,
 	value string,
 ) error {
+	if binding := core.ValueWorkspaceLockFromContext(ctx); binding != nil {
+		lock, ok, err := valueWorkspaceLock(ctx, binding)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("workspace lock is not available")
+		}
+		return lock.SetLookup(namespace, operation, inputs, value)
+	}
 	client, err := srv.executableClientFromContext(ctx)
 	if err != nil {
 		return err
@@ -3914,9 +3971,14 @@ func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspac
 		return nil, false, nil
 	}
 
+	lock, err := readTreeWorkspaceLock(ctx, ws)
+	return lock, true, err
+}
+
+func readTreeWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspace.Lock, error) {
 	root := ws.Rootfs()
 	if root.Self() == nil {
-		return nil, true, fmt.Errorf("remote Git workspace has no root filesystem")
+		return nil, fmt.Errorf("workspace has no root filesystem")
 	}
 	var statFS core.StatFS = &core.DirectoryStatFS{Dir: root}
 	readFile := func(ctx context.Context, path string) ([]byte, error) {
@@ -3925,8 +3987,7 @@ func readRemoteWorkspaceLock(ctx context.Context, ws *core.Workspace) (*workspac
 	if fs, ok := ws.GitSparseTreeFS(); ok {
 		statFS, readFile = fs, fs.ReadFile
 	}
-	lock, err := readWorkspaceLockFromTree(ctx, statFS, readFile, ws.LockFile)
-	return lock, true, err
+	return readWorkspaceLockFromTree(ctx, statFS, readFile, ws.LockFile)
 }
 
 func readWorkspaceLockFromTree(

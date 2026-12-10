@@ -27,7 +27,7 @@ func TestCompleteCompositionLeavesSeedInputUnheld(t *testing.T) {
 	rt := testRuntime(t, ctx)
 	rt.composing = true
 	rt.held = true // a stale hold must not survive the composed seed's commit
-	require.NoError(t, rt.CompleteComposition(ctx, rt.self, seed))
+	require.NoError(t, rt.CompleteComposition(ctx, rt.self, seed, nil))
 	require.False(t, rt.held, "the seed's pending input is the loop's to step on send or resume")
 	require.False(t, rt.composing)
 	require.Same(t, seed.Self(), rt.Snapshot().Self())
@@ -37,6 +37,95 @@ func TestCompleteCompositionLeavesSeedInputUnheld(t *testing.T) {
 	// step, not as a completed turn.
 	rt.testTransition(func() { rt.started = true })
 	require.Equal(t, AgentStateRunning, rt.State())
+}
+
+func TestUnusedCheckpointPrompt(t *testing.T) {
+	_, ctx := stateRecorderCtx(t)
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	srv.InstallObject(dagql.NewClass[*Workspace](srv))
+	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	ws, err := dagql.NewObjectResultForCall(&Workspace{}, srv, testResultCall("ws", &Workspace{}, nil))
+	require.NoError(t, err)
+	m := newMCP()
+	m.workspace = ws
+	seed, err := dagql.NewObjectResultForCall(&LLM{mcp: m, OwnerAgentHandle: "test"}, srv, testResultCall("seed", &LLM{}, nil))
+	require.NoError(t, err)
+	t.Run("history imported during composition", func(t *testing.T) {
+		rt := testRuntime(t, ctx)
+		rt.seed, rt.composing = seed, true
+		answered, err := dagql.NewObjectResultForCall(&LLM{mcp: m, OwnerAgentHandle: rt.key, Messages: []*LLMMessage{{Role: LLMMessageRoleUser}, {Role: LLMMessageRoleAssistant}}}, srv, testResultCall("answer", &LLM{}, nil))
+		require.NoError(t, err)
+		require.NoError(t, rt.CompleteComposition(ctx, rt.self, answered, nil))
+		require.False(t, rt.unusedComposition)
+	})
+	for name, change := range map[string]func(*AgentRuntime){
+		"unused":         nil,
+		"completed turn": func(rt *AgentRuntime) { rt.testTransition(func() { rt.commitLast(ctx, seed) }) },
+		"mail":           func(rt *AgentRuntime) { rt.msgSeq++ },
+		"worker":         func(rt *AgentRuntime) { rt.ars.entries["worker"] = &AgentRuntime{} },
+		"restore":        func(rt *AgentRuntime) { rt.ars.restoredCheckpoint.name = "source" },
+		"edit then abort": func(rt *AgentRuntime) {
+			_, err := rt.BeginConversationEdit(ctx, "edit")
+			require.NoError(t, err)
+			rt.AbortConversationEdit("edit")
+		},
+		"export": func(rt *AgentRuntime) {
+			_, err := rt.ExportWorkspace(func(_, _ dagql.ObjectResult[*Workspace]) error { return nil })
+			require.NoError(t, err)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rt := testRuntime(t, ctx)
+			rt.ars = NewAgentRuntimes()
+			rt.ars.entries[rt.key] = rt
+			rt.controlOrigin, rt.seed, rt.composing = "main", seed, true
+			require.NoError(t, rt.CompleteComposition(ctx, rt.self, seed, nil))
+			if change != nil {
+				change(rt)
+			}
+			require.Equal(t, change == nil, rt.ars.unusedPrompt("main"))
+		})
+	}
+}
+
+// A composition can edit the checkout even before the first model step.
+// Pausing a later open turn also leaves that committed prefix saveable;
+// exporting it is not an acknowledgment of unfinished mailbox work.
+func TestWorkspaceBoundaryAroundCompositionAndPause(t *testing.T) {
+	_, ctx := stateRecorderCtx(t)
+	srv := newCoreDagqlServerForTest(t, &Query{})
+	srv.InstallObject(dagql.NewClass[*Workspace](srv))
+	srv.InstallObject(dagql.NewClass[*LLM](srv))
+	value := func(name string) dagql.ObjectResult[*LLM] {
+		ws, err := dagql.NewObjectResultForCall(&Workspace{Address: name}, srv, testResultCall(name, &Workspace{}, nil))
+		require.NoError(t, err)
+		m := newMCP()
+		m.workspace = ws
+		llm, err := dagql.NewObjectResultForCall(&LLM{mcp: m, OwnerAgentHandle: "test"}, srv, testResultCall(name+"LLM", &LLM{}, nil))
+		require.NoError(t, err)
+		return llm
+	}
+	rt := testRuntime(t, ctx)
+	rt.composing = true
+	rt.seed = value("checkout")
+	base := rt.seed.Self().Workspace()
+	composed := value("edited")
+	require.NoError(t, rt.CompleteComposition(ctx, rt.self, composed, nil))
+	require.Same(t, base.Self(), rt.SyncedWorkspace().Self())
+	rt.paused, rt.turnOpen, rt.stepping = true, true, true
+	export := func(src, from dagql.ObjectResult[*Workspace]) error {
+		require.Same(t, base.Self(), from.Self())
+		require.Same(t, composed.Self().Workspace().Self(), src.Self())
+		return nil
+	}
+	_, err := rt.ExportWorkspace(export)
+	require.ErrorContains(t, err, "not at a synchronization boundary")
+	rt.stepping = false
+	_, err = rt.ExportWorkspace(export)
+	require.NoError(t, err)
+	require.True(t, rt.turnOpen)
+	require.True(t, rt.paused)
+	require.Same(t, composed.Self().Workspace().Self(), rt.SyncedWorkspace().Self())
 }
 
 // A spawn whose composition fails leaves a STOPPED tombstone reserving its

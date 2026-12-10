@@ -645,6 +645,14 @@ func (repo *LocalGitRepository) attachDependencyResults(
 		repo.Directory = typed
 		owned = append(owned, typed)
 	}
+	if links := repo.Gitlinks; links != nil {
+		tree, err := attachLazyInput(attach, links.Tree, "checkpoint gitlink tree")
+		if err != nil {
+			return nil, err
+		}
+		repo.Gitlinks = &GitlinkSnapshot{Tree: tree, Commit: links.Commit}
+		owned = append(owned, tree)
+	}
 	if repo.HistorySource.Self() != nil {
 		if err := repo.validateHistorySource(ctx); err != nil {
 			return nil, err
@@ -754,6 +762,8 @@ type persistedGitRemotePayload struct {
 }
 
 type persistedLocalGitRepositoryPayload struct {
+	GitlinkTree           uint64                    `json:"gitlinkTree,omitempty"`
+	GitlinkCommit         string                    `json:"gitlinkCommit,omitempty"`
 	HistorySourceResultID uint64                    `json:"historySourceResultID,omitempty"`
 	UpstreamResultID      uint64                    `json:"upstreamResultID,omitempty"`
 	DirectoryResultID     uint64                    `json:"directoryResultID"`
@@ -886,6 +896,13 @@ func (repo *GitRepository) EncodePersistedObject(ctx context.Context, enc *dagql
 		payload.Local = &persistedLocalGitRepositoryPayload{
 			DirectoryResultID: dirID,
 		}
+		if links := backend.Gitlinks; links != nil {
+			payload.Local.GitlinkCommit = links.Commit
+			payload.Local.GitlinkTree, err = encodePersistedObjectRef(enc, links.Tree, "checkpoint gitlink tree")
+			if err != nil {
+				return dagql.PersistedObjectEncoding{}, err
+			}
+		}
 		if backend.HistorySource.Self() != nil {
 			if err := backend.validateHistorySource(ctx); err != nil {
 				return dagql.PersistedObjectEncoding{}, err
@@ -973,6 +990,16 @@ func (*GitRepository) DecodePersistedObject(ctx context.Context, dec *dagql.Pers
 			return nil, err
 		}
 		backend := &LocalGitRepository{Directory: dir}
+		if persisted.Local.GitlinkTree != 0 || persisted.Local.GitlinkCommit != "" {
+			if persisted.Local.GitlinkTree == 0 || !IsFullGitSHA(persisted.Local.GitlinkCommit) {
+				return nil, errors.New("invalid persisted checkpoint gitlink snapshot")
+			}
+			tree, err := loadPersistedObjectResultByResultID[*Directory](ctx, dec, persisted.Local.GitlinkTree, "checkpoint gitlink tree")
+			if err != nil {
+				return nil, err
+			}
+			backend.Gitlinks = &GitlinkSnapshot{Tree: tree, Commit: persisted.Local.GitlinkCommit}
+		}
 		if persisted.Local.HistorySourceResultID != 0 {
 			source, err := loadPersistedObjectResultByResultID[*GitRef](ctx, dec, persisted.Local.HistorySourceResultID, "git history source")
 			if err != nil {
@@ -1657,6 +1684,10 @@ func finishGitCheckout(
 	tmpref string,
 	reuse gitCheckoutReuse,
 ) error {
+	return finishGitCheckoutWithSubmodules(ctx, checkoutGit, remotes, cloneURL, ref, discardGitDir, tmpref, reuse, nil)
+}
+
+func finishGitCheckoutWithSubmodules(ctx context.Context, checkoutGit *gitutil.GitCLI, remotes []GitRemote, cloneURL string, ref *gitutil.Ref, discardGitDir bool, tmpref string, reuse gitCheckoutReuse, populate func() error) error {
 	checkoutDirGit, err := checkoutGit.GitDir(ctx)
 	if err != nil {
 		return fmt.Errorf("could not find git dir: %w", err)
@@ -1694,7 +1725,11 @@ func finishGitCheckout(
 	// TODO: this feels completely out-of-sync from how we do the rest
 	// of the clone - caching will not be as great here
 	subArgs := []string{"submodule", "update", "--init", "--recursive", "--depth=1"}
-	if _, err := checkoutGit.Run(ctx, subArgs...); err != nil {
+	if populate != nil {
+		if err := populate(); err != nil {
+			return err
+		}
+	} else if _, err := checkoutGit.Run(ctx, subArgs...); err != nil {
 		if errors.Is(err, gitutil.ErrShallowNotSupported) {
 			subArgs = slices.DeleteFunc(subArgs, func(s string) bool {
 				return strings.HasPrefix(s, "--depth")
@@ -1713,8 +1748,12 @@ func finishGitCheckout(
 	}
 
 	if discardGitDir {
-		if err := os.RemoveAll(checkoutDirGit); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("failed to remove .git: %w", err)
+		root, err := checkoutGit.WorkTree(ctx)
+		if err != nil {
+			return err
+		}
+		if err := discardCheckoutGitDir(root, checkoutDirGit); err != nil {
+			return err
 		}
 	}
 

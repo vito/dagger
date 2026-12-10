@@ -231,6 +231,38 @@ func TestCommandReadsFoldAcrossSessions(t *testing.T) {
 	require.Equal(t, 2, h.sessionCount(), "nothing connects after the end")
 }
 
+func TestRotationDefersFoldButNotWork(t *testing.T) {
+	h := newReconnectHarness(t)
+	_, err := h.eng.Connect(t.Context())
+	require.NoError(t, err)
+	ids := []dagui.SpanID{{SpanID: trace.SpanID{7: 1}}}
+	resume, err := h.eng.reads.holdFold(t.Context()) // the rotation owns the slot
+	require.NoError(t, err)
+	for _, parked := range []bool{false, true} {
+		if parked {
+			require.NoError(t, h.eng.Disconnect())
+		}
+		// A render while preparing must not advance the gate generation;
+		// a render after disconnect must not reconnect the session either.
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+		_, err = h.fold.query(ctx, ids)
+		cancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Zero(t, h.enters.Load())
+		require.Equal(t, 1, h.sessionCount())
+	}
+	// A non-fold admission can still reconnect. The pending fold reads
+	// the new store, never the retired session.
+	_, leave, err := h.eng.acquire(t.Context())
+	require.NoError(t, err)
+	resume()
+	leave()
+	spans, err := h.fold.query(t.Context(), ids)
+	require.NoError(t, err)
+	require.Equal(t, []string{"session 2"}, spanNames(spans))
+	require.Equal(t, h.enters.Load(), h.leaves.Load())
+}
+
 // TestCommandReadsLogsPresenceFollowsFirstSession: a session after the
 // first pushes its display text whole when the first did, the frontend not
 // reading it on demand.

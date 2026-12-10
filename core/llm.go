@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -141,6 +142,9 @@ type LLM struct {
 	endpointSessionID      string
 	endpointConfigRevision string
 	endpointMtx            *sync.Mutex
+
+	// Offline restores must never consult destination provider configuration.
+	checkpointRecordingOnly bool
 
 	// Whether to disable the default system prompt
 	disableDefaultSystemPrompt bool
@@ -1162,6 +1166,10 @@ func (q *Query) DefaultLLMRoute(ctx context.Context, provider string) (string, s
 	if err != nil {
 		return "", "", err
 	}
+	return router.defaultLLMRoute(provider)
+}
+
+func (router *LLMRouter) defaultLLMRoute(provider string) (string, string, error) {
 	if provider != "" {
 		model := router.providerDefaultModel(LLMProvider(provider))
 		if model == "" {
@@ -1189,6 +1197,11 @@ func (q *Query) DefaultLLMRoute(ctx context.Context, provider string) (string, s
 // provider has neither (as with an arbitrary local or unknown provider), the
 // current concrete route is returned unchanged.
 func (llm *LLM) SmallModelRoute(ctx context.Context) (string, string, error) {
+	if llm.checkpointRecordingOnly || os.Getenv("_DAGGER_RECORDING_CHECKPOINT_DIR") != "" {
+		_, err := checkpointRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
+		return llm.model, "", err
+	}
+
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return "", "", err
@@ -1335,6 +1348,9 @@ func (llm *LLM) AttachDependencyResults(
 		deps = append(deps, obj)
 	}
 	for i, skillDir := range llm.mcp.skillDirs {
+		if skillDir.unavailable {
+			continue // an unavailable checkpoint slot deliberately owns no result
+		}
 		attached, err := attach(skillDir.Directory)
 		if err != nil {
 			return nil, fmt.Errorf("attach llm skill directory: %w", err)
@@ -1354,6 +1370,9 @@ func (llm *LLM) AttachDependencyResults(
 // must remain available when credentials need repair; Endpoint authenticates the
 // route when inference actually needs it.
 func (llm *LLM) Route(ctx context.Context) (*LLMEndpoint, error) {
+	if llm.checkpointRecordingOnly || os.Getenv("_DAGGER_RECORDING_CHECKPOINT_DIR") != "" {
+		return checkpointRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
+	}
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
@@ -1376,6 +1395,9 @@ func (llm *LLM) Route(ctx context.Context) (*LLMEndpoint, error) {
 }
 
 func (llm *LLM) Endpoint(ctx context.Context) (*LLMEndpoint, error) {
+	if llm.checkpointRecordingOnly || os.Getenv("_DAGGER_RECORDING_CHECKPOINT_DIR") != "" {
+		return checkpointRecordingEndpoint(llm.model, llm.provider, llm.reasoningEffort)
+	}
 	llm.endpointMtx.Lock()
 	defer llm.endpointMtx.Unlock()
 

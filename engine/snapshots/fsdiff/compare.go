@@ -16,4 +16,15 @@ const (
 	// inspections. Distinct backing files always count as potentially changed,
 	// even if all their metadata matches.
 	CompareInodeOnly
+	// CompareArchive preserves directory mtimes and rewrites multiply-linked
+	// files, even on a content/metadata match, to encode their link groups.
+	CompareArchive
+	// CompareGitTree verifies checkout ownership, types, contents, symlink
+	// targets and modes, allowing only local/remote checkout umask pairs.
+	// Timestamps aren't Git history.
+	CompareGitTree
+	// CompareCheckoutContent compares Git-checkout paths by their contents,
+	// ownership and exact modes. Snapshotter mtimes and external hardlinks
+	// are not project edits.
+	CompareCheckoutContent
 )

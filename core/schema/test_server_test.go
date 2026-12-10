@@ -49,6 +49,10 @@ func (*currentTypeDefsTestServer) AuthorizeGitRead(context.Context, string) (*en
 	panic("unexpected AuthorizeGitRead")
 }
 
+func (*currentTypeDefsTestServer) SecretOwnerMetadata(ctx context.Context) (*engine.ClientMetadata, error) {
+	return engine.ClientMetadataFromContext(ctx)
+}
+
 func (*currentTypeDefsTestServer) AuthorizeSecret(context.Context, string) (*engine.ClientMetadata, error) {
 	return nil, nil
 }
@@ -188,6 +192,8 @@ func (s *currentTypeDefsTestServer) Services(context.Context) (*core.Services, e
 }
 
 func (s *currentTypeDefsTestServer) Platform() core.Platform { return s.platform }
+
+func (s *currentTypeDefsTestServer) AgentCheckpointDir() string { return "" }
 
 func (s *currentTypeDefsTestServer) Agents(context.Context) (*core.AgentRuntimes, error) {
 	return nil, nil

@@ -11,10 +11,50 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/muesli/termenv"
+	"github.com/stretchr/testify/require"
 	"github.com/vito/tuist"
 
 	"github.com/dagger/dagger/dagql/dagui"
 )
+
+func TestCheckpointHistoryRendersWithoutTelemetry(t *testing.T) {
+	db := dagui.NewDB()
+	root := prettyTestSpanID(1)
+	db.ImportSnapshots([]dagui.SpanSnapshot{{ID: root, TraceID: prettyTestTraceID(), Name: "dagger agent", StartTime: time.Now()}})
+	db.SetPrimarySpan(root)
+	fe := newWithTerminal(io.Discard, db, tuist.NewHeadlessTerminal(80, 20))
+	fe.shell = stubShellHandler{}
+	fe.ranShell = true
+	fe.FrontendOpts.Verbosity = dagui.ShowCompletedVerbosity
+	fe.setWindowSizeLocked(windowSize{Width: 80, Height: 20})
+	fe.showCheckpointHistory([]CheckpointTranscript{{Agent: "chief", Name: "Chief", Role: "user", Text: "remember this"}, {Agent: "chief", Name: "Chief", Role: "assistant", Text: "yes, remembered"}, {Agent: "worker", Name: "Worker", Role: "user", Text: "worker-only turn"}})
+	fe.pendingFocusAgent = "chief"
+	fe.recalculateViewLocked()
+	live := ansi.Strip(strings.Join(fe.tui.Frame(), "\n"))
+	require.NotContains(t, live, "worker-only turn")
+	require.Contains(t, live, "remember this")
+	require.Contains(t, live, "yes, remembered")
+	fe.pendingFocusAgent = "worker"
+	fe.recalculateViewLocked()
+	live = ansi.Strip(strings.Join(fe.tui.Frame(), "\n"))
+	require.Contains(t, live, "worker-only turn")
+	require.NotContains(t, live, "remember this")
+	// Simulate a log-cache sweep while the chief's tab is hidden. There
+	// are no backing engine spans to fetch when we show it again.
+	for _, node := range fe.checkpointConversation["chief"] {
+		id := node.Span.ID
+		delete(fe.requestedLogs, id)
+		fe.dropLogTerminal(id)
+	}
+	fe.pendingFocusAgent = "chief"
+	fe.recalculateViewLocked()
+	require.Contains(t, ansi.Strip(strings.Join(fe.tui.Frame(), "\n")), "remember this")
+	fe.pendingFocusAgent = ""
+	fe.shell = nil
+	var buf bytes.Buffer
+	require.NoError(t, fe.FinalRender(&buf))
+	require.Contains(t, buf.String(), "remember this")
+}
 
 // TestShellExitReprintsLiveTranscript: when an interactive shell (`dagger
 // agent`) exits, the final render reprints the conversation exactly as the

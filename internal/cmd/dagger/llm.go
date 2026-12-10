@@ -9,11 +9,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"dagger.io/dagger/core"
-
-	"go.opentelemetry.io/otel/trace"
-
 	"dagger.io/dagger"
+	"dagger.io/dagger/core"
 	"github.com/dagger/dagger/core/modelcatalog"
 	"github.com/dagger/dagger/dagql/idtui"
 	"github.com/dagger/dagger/engine/slog"
@@ -64,9 +61,11 @@ func (m interpreterMode) ContentType() string {
 // destination from what happens to be running, because with a roster the
 // busy agent and the focused agent are routinely different agents.
 type LLMSession struct {
-	frontend idtui.Frontend
-	dag      *dagger.Client
-	shell    *shellCallHandler
+	// The engine checkpoints the actual save boundary independently from the tip.
+	checkpointBaselines bool
+	frontend            idtui.Frontend
+	dag                 *dagger.Client
+	shell               *shellCallHandler
 
 	// agents are the session's conversations, in the order they joined, and
 	// target is the one prompts go to. Guarded by mu: a focus keypress and a
@@ -80,8 +79,8 @@ type LLMSession struct {
 	// onStepL keeps simultaneous conversation callbacks serialized.
 	onStepL sync.Mutex
 
-	plumbingCtx  context.Context
-	plumbingSpan trace.Span
+	plumbingCtx    context.Context
+	cancelPlumbing context.CancelFunc
 
 	// Title generation is attempted once per title identity; resetTitle
 	// starts a fresh identity after branch/resume. Both the model call that
@@ -119,8 +118,8 @@ type LLMSession struct {
 // retire takes the session out of service once another replaced it.
 func (s *LLMSession) retire() {
 	s.retired.Store(true)
-	if s.plumbingSpan != nil {
-		s.plumbingSpan.End()
+	if s.cancelPlumbing != nil {
+		s.cancelPlumbing()
 	}
 }
 
@@ -151,11 +150,11 @@ func newLLMSession(ctx context.Context, dag *dagger.Client, llmModel string, she
 
 	// Allocate a span to tuck all the internal plumbing into, so it doesn't
 	// clutter the top-level prior to receiving the Revealed spans
-	s.plumbingCtx, s.plumbingSpan = Tracer().Start(ctx, "LLM plumbing", telemetry.Internal())
-	go func() {
-		<-ctx.Done()
-		s.plumbingSpan.End()
-	}()
+	lifetime, cancel := context.WithCancel(ctx)
+	s.cancelPlumbing = cancel
+	plumbing, span := Tracer().Start(lifetime, "LLM plumbing", telemetry.Internal())
+	s.plumbingCtx = plumbing
+	context.AfterFunc(lifetime, func() { span.End() })
 
 	// Register a pricing function so the frontend can cost the live metric
 	// rollup (all models + sub-agents) at render time, keeping the status line
@@ -180,11 +179,13 @@ func newLLMSession(ctx context.Context, dag *dagger.Client, llmModel string, she
 		if initialLLM == nil {
 			workspace, err := snapshotWorkspace(ctx, dag)
 			if err != nil {
+				s.retire()
 				return nil, err
 			}
 			initialLLM = core.NewQuery(dag).LLM(core.LLMOpts{Model: llmModel}).WithWorkspace(workspace)
 		}
 		if err := own.setInitialLLM(initialLLM); err != nil {
+			s.retire()
 			return nil, err
 		}
 	}
@@ -372,26 +373,23 @@ func (s *LLMSession) attach(ctx context.Context, agentHandle, name, encodedID st
 	// Reset remains trace-authoritative even after export advances its separate
 	// comparison baseline, or an explicit Ctrl+U imports a new client workspace.
 	attached.tracedReset = snapshot.WithoutMessageHistory()
-	// An attached/trace-restored conversation does not carry the checkpoint it
-	// originally synchronized from. The runtime's seed says where it started,
-	// though: the workspace its loop was handed. Measured from the current
-	// snapshot instead, an agent first focused after finishing its work -- the
-	// usual case for a worker -- would show no changes at all. A restored
-	// agent's seed is the snapshot it was restored from, which is the right
-	// baseline for it too: its history before that is another session's.
-	//
-	// The snapshot workspace remains the fallback, for an engine without the
-	// seed field. Both are pinned by ID so later comparisons and exports
-	// reference the value rather than re-shipping a recipe. A later explicit
-	// save/reset advances the baseline.
-	for _, workspace := range []*core.Workspace{rt.agent.Seed().Workspace(), snapshot.Workspace()} {
-		id, err := workspace.ID(ctx)
+	if s.checkpointBaselines {
+		attached.checkpointReset = owned
+		baseline, err := rt.workspaceBoundary(ctx)
 		if err != nil {
-			slog.Debug("attached agent workspace is not a usable synchronization baseline", "error", err)
-			continue
+			return nil, fmt.Errorf("read synchronization baseline for %q: %w", name, err)
 		}
-		attached.setLastSynced(core.Ref[*core.Workspace](core.NewQuery(s.dag), id))
-		break
+		attached.setLastSynced(baseline) // nil means unknown; never substitute the edited snapshot
+	} else {
+		for _, workspace := range []*core.Workspace{rt.agent.Seed().Workspace(), snapshot.Workspace()} {
+			id, err := workspace.ID(ctx)
+			if err != nil {
+				slog.Debug("attached agent workspace is not a usable synchronization baseline", "error", err)
+				continue
+			}
+			attached.setLastSynced(core.Ref[*core.Workspace](core.NewQuery(s.dag), id))
+			break
+		}
 	}
 	if err := attached.setLLM(snapshot); err != nil {
 		return nil, fmt.Errorf("attach to agent %q: %w", name, err)
@@ -435,7 +433,9 @@ func (s *LLMSession) stepped(a *sessionAgent) {
 		return
 	}
 	a.stepWG.Add(1)
+	release := s.shell.reserveRotationWork()
 	go func() {
+		defer release()
 		defer a.stepWG.Done()
 		s.onStepL.Lock()
 		defer s.onStepL.Unlock()

@@ -79,6 +79,11 @@ func TestApprovedSecretReadsOnce(t *testing.T) {
 	require.Equal(t, 1, reads, "one approval reads the owner's host once")
 	require.Equal(t, core.SecretHandleFromPlaintext(srv.SecretSalt(), []byte("owner-token")), approved.Self().Handle)
 
+	ctx = core.ContextWithRestoredBindingLoad(ctx)
+	restored := mint(uri)
+	require.NotEqual(t, restored.Self().Handle, approved.Self().Handle)
+	require.NotEqual(t, restored.Self().Handle, mint(uri).Self().Handle, "distinct approvals have distinct held bindings")
+
 	unapproved := mint("env://UNAPPROVED")
 	require.Equal(t, core.SecretHandleFromCacheKey("shared-key"), unapproved.Self().Handle)
 	require.NotEqual(t, approved.Self().Handle, unapproved.Self().Handle,

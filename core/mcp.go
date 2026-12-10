@@ -583,6 +583,10 @@ func (m *MCP) withSkillsOwner(dir dagql.ObjectResult[*Directory], owner string) 
 }
 
 func (m *MCP) Tools(ctx context.Context) ([]LLMTool, error) {
+	ctx, err := withValueWorkspaceLock(ctx, m.workspace)
+	if err != nil {
+		return nil, err
+	}
 	srv, err := m.baseServer(ctx)
 	if err != nil {
 		return nil, err
@@ -2189,6 +2193,10 @@ func (m *MCP) CallContent(ctx context.Context, tools []LLMTool, toolCall *LLMToo
 		// Bind the LLM's Workspace so the tool's contextual (+defaultPath) and
 		// Workspace-typed args resolve against it, not the ambient workspace.
 		toolCtx = WorkspaceToContext(toolCtx, m.workspace)
+		toolCtx, err = withValueWorkspaceLock(toolCtx, m.workspace)
+		if err != nil {
+			return errorResult(err.Error())
+		}
 	}
 	result, err := tool.Call(toolCtx, args)
 	if err != nil {

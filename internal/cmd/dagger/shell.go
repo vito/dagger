@@ -230,6 +230,18 @@ type shellCallHandler struct {
 	cancel func()
 	// exitRequested is set when the user leaves with exit or /exit.
 	exitRequested atomic.Bool
+	// /exit --force deliberately skipped the cut; never claim a final
+	// checkpoint is resumable just because an older cut or archive exists.
+	exitWithoutCheckpoint atomic.Bool
+	// Before tearing down an agent prompt, make a final durable cut. An
+	// unsupported or busy cut leaves the shell and its engine session live.
+	flushBeforeExit func(ctx context.Context, allowUnused bool) error
+	// Sticky, including work scheduled locally but not yet seen by the engine.
+	promptUsed     atomic.Bool
+	exitInProgress atomic.Bool
+	// Guard against taking the cut while a submitted command is still
+	// preparing its engine mutation (which the registry cannot yet see).
+	inputMu sync.RWMutex
 	// afterPrompt, when set, runs after each handled prompt.
 	afterPrompt func()
 
@@ -287,6 +299,12 @@ func (h *shellCallHandler) SubmitToTarget(msg string) bool {
 }
 
 func (h *shellCallHandler) SubmitPromptToTarget(input idtui.PromptInput) bool {
+	if h.flushBeforeExit != nil {
+		if !h.inputMu.TryRLock() {
+			return false
+		}
+		defer h.inputMu.RUnlock()
+	}
 	// Commands (known or unknown), exit, and shell input are never messages.
 	// This gate must precede the fast path to an agent's running mailbox.
 	if h.SerialPrompt(input) {
@@ -294,7 +312,7 @@ func (h *shellCallHandler) SubmitPromptToTarget(input idtui.PromptInput) bool {
 	}
 	// Rejected inputs must go through HandlePrompt to surface the error, never
 	// bypass command/attachment validation by joining an in-flight turn.
-	if h.validatePromptInput(input) != nil {
+	if h.ValidatePrompt(input) != nil {
 		return false
 	}
 	s, err := h.llmMaybe()
@@ -316,7 +334,7 @@ func (h *shellCallHandler) InterruptTarget() bool {
 	if err != nil || s == nil {
 		return false
 	}
-	return s.InterruptTarget()
+	return h.admitUserWork() && s.InterruptTarget()
 }
 
 // Serial reports whether handling input would occupy the handler's single
@@ -549,8 +567,15 @@ func (h *shellCallHandler) QueuedPromptSummary() string {
 // reseeded in place, since the engine refuses to reseed a running agent. A
 // nil error means the frontend may load the branched-from prompt's text.
 func (h *shellCallHandler) BranchFromID(ctx context.Context, encodedID string, summary idtui.BranchSummary) func() error {
+	done := h.holdUserWork()
+	if done == nil {
+		return func() error { return errors.New("the agent session is closing") }
+	}
 	target, err := h.focusedConversation()
+	release := h.reserveRotationWork()
 	return func() error {
+		defer done()
+		defer release()
 		leave, enterErr := h.enterEngine(ctx)
 		if enterErr != nil {
 			return enterErr
@@ -601,14 +626,23 @@ func (h *shellCallHandler) focusedConversation() (*sessionAgent, error) {
 // target before the goroutine starts preserves focus routing even if the user
 // switches agents while the interrupt is landing.
 func (h *shellCallHandler) EditFromID(ctx context.Context, encodedID string) func() error {
+	done := h.holdUserWork()
+	if done == nil {
+		return func() error { return errors.New("the agent session is closing") }
+	}
 	target, err := h.focusedConversation()
 	if err != nil {
+		done()
 		return func() error { return err }
 	}
 	if target == nil {
+		done()
 		return func() error { return fmt.Errorf("no LLM session active") }
 	}
+	release := h.reserveRotationWork()
 	return func() error {
+		defer done()
+		defer release()
 		leave, err := h.enterEngine(ctx)
 		if err != nil {
 			return err
@@ -865,13 +899,26 @@ func (h *shellCallHandler) Handle(ctx context.Context, line string) error {
 
 // ValidatePrompt is called before the frontend clears the submitted draft.
 func (h *shellCallHandler) ValidatePrompt(input idtui.PromptInput) error {
-	return h.validatePromptInput(input)
+	if err := h.validatePromptInput(input); err != nil {
+		return err
+	}
+	if !input.Empty() && !h.exitCommand(strings.TrimSpace(input.Text)) && !h.admitUserWork() {
+		return errors.New("the agent session is closing")
+	}
+	return nil
+}
+
+func (h *shellCallHandler) exitCommand(line string) bool {
+	return line == "exit" || line == "/exit" || (h.flushBeforeExit != nil && line == "/exit --force")
 }
 
 func (h *shellCallHandler) validatePromptInput(input idtui.PromptInput) error {
+	if h.exitInProgress.Load() {
+		return errors.New("the agent session is closing")
+	}
 	line := strings.TrimSpace(input.Text)
 	mode := h.promptInputMode(input)
-	if mode == modePrompt && strings.HasPrefix(line, "/") && line != "/exit" {
+	if mode == modePrompt && strings.HasPrefix(line, "/") && line != "/exit" && !(h.flushBeforeExit != nil && line == "/exit --force") {
 		if _, known := h.slashCommand(line); !known {
 			return fmt.Errorf("unknown agent command %q; use /help for available commands", strings.Fields(line)[0])
 		}
@@ -891,7 +938,7 @@ func (h *shellCallHandler) validatePromptInput(input idtui.PromptInput) error {
 func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptInput) (rerr error) {
 	// Validate before interpreting commands, including exit: never execute a
 	// command or silently drop attachments from an image-bearing draft.
-	if err := h.validatePromptInput(input); err != nil {
+	if err := h.ValidatePrompt(input); err != nil {
 		return err
 	}
 	input = input.Clone()
@@ -903,15 +950,31 @@ func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptI
 	}
 
 	// If in exit command
-	if line == "exit" || line == "/exit" {
+	if h.exitCommand(line) {
+		if h.flushBeforeExit != nil && line != "/exit --force" {
+			if err := h.CheckpointExitGuard()(ctx); err != nil {
+				return err
+			}
+		}
+		if line == "/exit --force" {
+			h.exitWithoutCheckpoint.Store(true)
+		}
 		h.exitRequested.Store(true)
 		h.cancel()
 		return nil
 	}
-	if h.afterPrompt != nil {
+	if h.flushBeforeExit != nil {
+		if !h.inputMu.TryRLock() {
+			return errors.New("the agent session is closing")
+		}
+		defer h.inputMu.RUnlock()
+		if h.exitInProgress.Load() {
+			return errors.New("the agent session is closing")
+		}
+	}
+	if h.afterPrompt != nil && (h.flushBeforeExit == nil || !input.Empty()) {
 		defer h.afterPrompt()
 	}
-
 	// Empty input (an image-only prompt is valid).
 	if input.Empty() {
 		return nil
@@ -932,6 +995,13 @@ func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptI
 	// than as markdown.
 	shellLine := line
 	contentType := mode.ContentType()
+	if mode == modeShell && h.parker != nil && h.parker.rotateTurns > 0 {
+		// A shell script can start an untracked asynchronous job (also via
+		// eval or a sourced script). Don't guess when it has finished.
+		h.parker.mu.Lock()
+		h.parker.shellUsed = true
+		h.parker.mu.Unlock()
+	}
 
 	// Handle based on the mode captured when the command was submitted.
 	if mode == modePrompt {
@@ -961,6 +1031,9 @@ func (h *shellCallHandler) HandlePrompt(ctx context.Context, input idtui.PromptI
 			}
 			_, selected := target.llmSnapshot()
 			h.noteModel(selected.Model)
+			if h.parker != nil {
+				h.parker.completedTurn()
+			}
 			return nil
 		}
 	}
@@ -1277,6 +1350,9 @@ func (h *shellCallHandler) ReactToInput(ctx context.Context, ev uv.KeyPressEvent
 		if h.llmSession != nil {
 			// Run async, like ctrl+t: binding and shutting down the HTTP server
 			// must not block the input goroutine.
+			if !h.admitUserWork() {
+				return noop
+			}
 			return func() {
 				h.toggleDebugServer(ctx)
 			}
@@ -1337,7 +1413,14 @@ func (h *shellCallHandler) ReactToInput(ctx context.Context, ev uv.KeyPressEvent
 // withEngine wraps a key's asynchronous work in enterEngine: work that reaches
 // the engine reconnects a session closed while idle, and holds it open.
 func (h *shellCallHandler) withEngine(ctx context.Context, work func()) func() {
+	done := h.holdUserWork()
+	if done == nil {
+		return noop
+	}
+	release := h.reserveRotationWork()
 	return func() {
+		defer done()
+		defer release()
 		leave, err := h.enterEngine(ctx)
 		if err != nil {
 			slog.Error("could not reconnect to the engine", "error", err)

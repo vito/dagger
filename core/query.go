@@ -70,6 +70,9 @@ type SpecificClientAttachableConnOpts struct {
 
 // APIs from the server+session+client that are needed by core APIs
 type Server interface {
+	// Default directory for the dedicated engine's local agent checkpoints.
+	AgentCheckpointDir() string
+
 	// Register a unique nested transport using the creating context's held
 	// client scope before the proxy begins serving.
 	RegisterNestedClientTransport(context.Context, *engine.ClientMetadata, string) (*engine.NestedClientTransport, error)
@@ -145,6 +148,10 @@ type Server interface {
 	// secrets take that same approval, never allowed forever there (see
 	// IsRestoredBindingLoad): no approval carries over a resume.
 	AuthorizeSecret(context.Context, string) (*engine.ClientMetadata, error)
+
+	// The host whose user config supplies a destination credential setting.
+	// This is the owner AuthorizeSecret would ask, not an approval to read it.
+	SecretOwnerMetadata(context.Context) (*engine.ClientMetadata, error)
 
 	// AuthorizeHostSocket returns the trusted owner whose host
 	// Host.unixSocket(path:) forwards its socket from, once the owner

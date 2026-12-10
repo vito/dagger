@@ -81,6 +81,46 @@ func commitFile(t *testing.T, repo, home, name, content, msg string) {
 	gitCmd(t, home, repo, "commit", "-m", msg)
 }
 
+func TestCheckpointDirtyModuleInputs(t *testing.T) {
+	repo, home := initRepo(t, "main")
+	write := func(name, body string) {
+		require.NoError(t, os.WriteFile(filepath.Join(repo, name), []byte(body), 0600))
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(repo, "tools/nested"), 0755))
+	for _, p := range []string{"README.md", ".gitignore", "dagger.toml", "tools/nested/main.dang"} {
+		commitFile(t, repo, home, p, "initial", p)
+	}
+	check := func(want bool) {
+		t.Helper()
+		res, err := (GitAttachable{}).CheckoutState(t.Context(), &CheckoutStateRequest{CheckoutPath: repo, IncludeOpeningBase: true, VerifyPaths: []string{"dagger.toml", "dagger.lock", "tools", "tools/nested"}})
+		require.NoError(t, err)
+		require.Nil(t, res.GetError())
+		require.Equal(t, want, res.PathsMatchHead)
+	}
+	write(".gitignore", "ignored\n")
+	write("README.md", "after save")
+	write("unrelated", "scratch")
+	check(true)
+	write(".gitignore", "tools/nested\n")
+	check(false)
+	write(".gitignore", "ignored\n")
+	write("tools/ignored", "untracked code input")
+	check(false)
+	require.NoError(t, os.Remove(filepath.Join(repo, "tools/ignored")))
+	gitCmd(t, home, repo, "update-index", "--assume-unchanged", "tools/nested/main.dang")
+	write("tools/nested/main.dang", "new implementation")
+	check(false)
+	write("tools/nested/main.dang", "initial")
+	check(true)
+	write("identical", "initial")
+	require.NoError(t, os.Remove(filepath.Join(repo, "dagger.toml")))
+	require.NoError(t, os.Symlink("identical", filepath.Join(repo, "dagger.toml")))
+	check(false)
+	require.NoError(t, os.Remove(filepath.Join(repo, "dagger.toml")))
+	write("dagger.toml", "different installation")
+	check(false)
+}
+
 // checkoutDigest calls CheckoutState and asserts a digest result, returning it.
 func checkoutDigest(t *testing.T, path string) string {
 	t.Helper()
@@ -140,6 +180,59 @@ func TestCheckoutStateDigestStableAndChanges(t *testing.T) {
 	gitCmd(t, home, repo, "checkout", "--detach")
 	afterDetach := checkoutDigest(t, repo)
 	require.NotEqual(t, afterTag, afterDetach, "detaching HEAD must change the digest")
+}
+
+// An opening probe after Ctrl+S or a host edit must return committed HEAD,
+// not a capture of the new worktree or a fresh advertisement from a remote.
+func TestCheckoutStateOpeningBase(t *testing.T) {
+	skipIfNoGit(t)
+	repo, home := initRepo(t, "main")
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_ALLOW_PROTOCOL", "file") // no network, even by accident
+	commitFile(t, repo, home, "tracked", "initial", "base")
+	gitCmd(t, home, repo, "remote", "add", "origin", "https://example.invalid/project")
+	probe := func() *CheckoutStateResponse {
+		res, err := (GitAttachable{}).CheckoutState(t.Context(), &CheckoutStateRequest{CheckoutPath: repo, IncludeOpeningBase: true})
+		require.NoError(t, err)
+		require.Nil(t, res.GetError())
+		return res
+	}
+	base := probe()
+	require.Equal(t, gitCmd(t, home, repo, "rev-parse", "HEAD"), base.HeadSha)
+	require.Equal(t, "https://example.invalid/project", base.Remotes[0].Url)
+
+	// A generated tracked file, a file exported by the agent and an unrelated
+	// untracked file are all outside the immutable base. Preserve all three.
+	for path, content := range map[string]string{"tracked": "regenerated", "agent": "saved", "unrelated": "local"} {
+		require.NoError(t, os.WriteFile(filepath.Join(repo, path), []byte(content), 0600))
+	}
+	gitCmd(t, home, repo, "add", "agent")
+	require.Equal(t, base, probe())
+	for path, content := range map[string]string{"tracked": "regenerated", "agent": "saved", "unrelated": "local"} {
+		got, err := os.ReadFile(filepath.Join(repo, path))
+		require.NoError(t, err)
+		require.Equal(t, content, string(got))
+	}
+	gitCmd(t, home, repo, "commit", "-m", "host moved HEAD")
+	require.NotEqual(t, base.HeadSha, probe().HeadSha)
+	gitCmd(t, home, repo, "remote", "set-url", "origin", "https://example.invalid/other")
+	require.NotEqual(t, base.Remotes, probe().Remotes)
+
+	// While tracking origin the branch may publish its HEAD only to a fork.
+	// Use the locally observed ref and sanitize the selected push route just
+	// as capture does; never query the remote or copy userinfo into metadata.
+	gitCmd(t, home, repo, "remote", "add", "fork", "https://example.invalid/fork")
+	gitCmd(t, home, repo, "update-ref", "refs/remotes/fork/main", "HEAD")
+	gitCmd(t, home, repo, "update-ref", "refs/remotes/origin/main", base.HeadSha)
+	gitCmd(t, home, repo, "branch", "--set-upstream-to=origin/main")
+	gitCmd(t, home, repo, "config", "remote.fork.pushurl", "https://username:fake@example.invalid/push")
+	routed := probe()
+	require.Equal(t, "origin", routed.UpstreamRemote)
+	require.Equal(t, "fork", routed.OpeningRemote)
+	require.NotContains(t, routed.String(), "username")
+	require.NotContains(t, routed.String(), "fake")
+	require.Equal(t, "https://example.invalid/push", routed.Remotes[0].PushUrl)
 }
 
 func TestCheckoutStateWorktree(t *testing.T) {

@@ -1483,6 +1483,7 @@ type interactivePromptModeOpts struct {
 	// exitedResumable, when set, is called with the session's trace ID once
 	// the prompt exits, if the session left agents behind to resume.
 	exitedResumable func(traceID string)
+	exitedUnused    func()
 	// resumable, when set, is called with the session's trace ID whenever the
 	// session may have become resumable: at start and after each prompt,
 	// once it holds an agent runtime. It must be cheap and idempotent.
@@ -1495,6 +1496,7 @@ type interactivePromptModeOpts struct {
 	// input (see agentParker).
 	engine         *commandEngine
 	idleDisconnect time.Duration
+	rotateTurns    int
 }
 
 func newInteractivePromptHandler(dag *dagger.Client, opts interactivePromptModeOpts) *shellCallHandler {
@@ -1505,6 +1507,7 @@ func newInteractivePromptHandler(dag *dagger.Client, opts interactivePromptModeO
 		// Shell conveniences may use the destination checkout, but its module
 		// must not be loaded or composed into a traced agent graph.
 		handler.noModule = true
+		handler.moduleURL = moduleURLDefault // the shell starts at cwd, not a -m ref
 	}
 	return handler
 }
@@ -1576,21 +1579,85 @@ func startInteractivePromptModeWithResume(ctx context.Context, dag *dagger.Clien
 			}
 		}
 		handler.afterPrompt = checkResumable
-		checkResumable()
 	}
 
-	if parker := newAgentParker(ctx, opts.engine, handler, opts.idleDisconnect); parker != nil {
+	var checkpoints bool
+	if opts.engine != nil && nestedEngineSession() == nil {
+		var err error
+		checkpoints, err = startAgentCheckpoints(ctx, dag)
+		if err != nil {
+			return fmt.Errorf("start automatic agent checkpoints: %w", err)
+		}
+	}
+	// Don't advertise a fresh composition before its checkpointability is
+	// known. A restored or legacy trace retains the usual initial report.
+	if handler.afterPrompt != nil && (!checkpoints || opts.initialAgent == nil) {
+		handler.afterPrompt()
+	}
+	if checkpoints {
+		s := handler.llmSession
+		s.checkpointBaselines = true
+		if opts.initialAgent != nil {
+			// The snapshot used to initialize the UI is post-composition.
+			// Preview against the same input boundary that export will use.
+			a := s.Target()
+			base, err := (liveAgent{dag: dag, agent: opts.initialAgent}).workspaceBoundary(ctx)
+			if err != nil {
+				return fmt.Errorf("read initial agent synchronization baseline: %w", err)
+			}
+			a.setLastSynced(base)
+			a.scheduleUIRefresh()
+		}
+	}
+	if parker := newAgentParker(ctx, opts.engine, handler, opts.idleDisconnect, opts.rotateTurns, checkpoints); parker != nil {
 		handler.parker = parker
 		parker.start()
-		defer parker.stop()
+	}
+
+	if checkpoints {
+		handler.flushBeforeExit = func(ctx context.Context, allowUnused bool) error {
+			// Serialize against a concurrent park/rejoin, but never wake an
+			// already-parked session: its checkpoint is complete.
+			if p := handler.parker; p != nil {
+				p.connMu.Lock()
+				defer p.connMu.Unlock()
+				if err := p.resolveParkAbort(ctx); err != nil {
+					return err
+				}
+			}
+			if current := opts.engine.Client(); current != nil {
+				saved, err := checkpointForExit(ctx, current.Dagger(), allowUnused && opts.initialAgent != nil && opts.restore.traceID == "")
+				if err != nil {
+					return err
+				}
+				opts.engine.noteResumable(saved)
+				if !saved {
+					handler.exitWithoutCheckpoint.Store(true)
+					if opts.exitedUnused != nil {
+						opts.exitedUnused()
+					}
+				}
+			}
+			return nil
+		}
 	}
 
 	// Start interactive mode
 	err := handler.runInteractive(ctx)
+	if handler.parker != nil {
+		handler.parker.stop()
+	}
+	if checkpoints && !handler.exitRequested.Load() {
+		// A cancellation that bypassed the ordinary exit guard. Best effort:
+		// the frontend has already ended and cannot offer a retry.
+		if flushErr := handler.flushBeforeExit(ctx, false); flushErr != nil {
+			err = errors.Join(err, fmt.Errorf("save final agent checkpoint: %w", flushErr))
+		}
+	}
 	if opts.exited != nil {
 		opts.exited(exitedDeliberately(ctx, handler))
 	}
-	if opts.exitedResumable != nil {
+	if opts.exitedResumable != nil && err == nil && !handler.exitWithoutCheckpoint.Load() {
 		if s, _ := handler.llmMaybe(); s != nil && s.Resumable() && traceID.IsValid() {
 			opts.exitedResumable(traceID.String())
 		}

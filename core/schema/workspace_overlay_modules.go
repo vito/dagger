@@ -387,12 +387,16 @@ func (s *workspaceSchema) rootModuleSource(
 	srv *dagql.Server,
 	ref string,
 ) (src dagql.ObjectResult[*core.ModuleSource], relevant bool, _ error) {
+	args := []dagql.NamedInput{
+		{Name: "refString", Value: dagql.String(ref)},
+		{Name: "disableFindUp", Value: dagql.Boolean(true)},
+	}
+	if core.CheckpointModuleDiscovery(ctx) {
+		args = append(args, dagql.NamedInput{Name: "requireKind", Value: dagql.Opt(core.ModuleSourceKindGit)})
+	}
 	if err := srv.Select(ctx, srv.Root(), &src, dagql.Selector{
 		Field: "moduleSource",
-		Args: []dagql.NamedInput{
-			{Name: "refString", Value: dagql.String(ref)},
-			{Name: "disableFindUp", Value: dagql.Boolean(true)},
-		},
+		Args:  args,
 	}); err != nil {
 		return src, false, err
 	}

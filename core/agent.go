@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dagger/dagger/engine/agentcontrol"
@@ -140,11 +141,15 @@ func (ars *AgentRuntimes) Reference(ctx context.Context, handle string) (dagql.O
 	if err != nil {
 		return result, err
 	}
-	resource := dagql.SessionResourceHandle("agent-reference:" + ars.incarnation + ":" + handle)
+	resource := agentReferenceResource(rt.controlNamespace.Incarnation, handle)
 	if err := cache.BindSessionResource(ctx, md.SessionID, md.ClientID, resource, true); err != nil {
 		return result, err
 	}
 	return result.WithSessionResourceHandle(ctx, resource)
+}
+
+func agentReferenceResource(incarnation, handle string) dagql.SessionResourceHandle {
+	return dagql.SessionResourceHandle("agent-reference:" + incarnation + ":" + handle)
 }
 
 // AgentState is the computed lifecycle state of an agent's runtime entry.
@@ -370,6 +375,15 @@ type AgentRuntimes struct {
 	closeMu     sync.Mutex
 	closing     bool
 	incarnation string
+	// Writer-only projection hints for the previous successful checkpoint save.
+	checkpointMemo checkpointSaveMemo // guarded by mu
+	// Installed only by the main client of a private checkpoint session.
+	// Notify under entry locks without taking the registry lock.
+	checkpoint atomic.Pointer[agentCheckpointWriter]
+	// Set on seal, cleared on abandon; survives writer teardown until retirement.
+	sealedCheckpoint atomic.Pointer[slog.Logger]
+	// Exact local receipt installed with the roster, guarded by mu.
+	restoredCheckpoint checkpointBase
 	// controlTorn records, under closeMu, why teardown closed the publishers
 	// without a fixed cut. No later expectation witness can be trusted.
 	controlTorn error
@@ -482,6 +496,7 @@ func (ars *AgentRuntimes) beginAgentWait(ctx context.Context, target *AgentRunti
 		} else {
 			ars.waits[waiterID][target.key] = edges
 		}
+		ars.notifyCheckpoint()
 	}, nil
 }
 
@@ -661,6 +676,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	ars.mu.Lock()
 	_, found := ars.entries[key]
 	closing := ars.closing
+	incarnation := ars.incarnation
 	var parentErr error
 	if parentHandle != "" {
 		parentErr = ars.checkParentLocked(key, name, parentHandle)
@@ -685,7 +701,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	rt.composing = composing
 	rt.clientScopeLease = lease
 	rt.restored = restored
-	rt.controlNamespace = agentcontrol.Namespace{Trace: trace.SpanContextFromContext(ctx).TraceID().String(), Incarnation: ars.incarnation}
+	rt.controlNamespace = agentcontrol.Namespace{Trace: trace.SpanContextFromContext(ctx).TraceID().String(), Incarnation: incarnation}
 	if md, err := engine.ClientMetadataFromContext(ctx); err == nil {
 		rt.controlNamespace.Session, rt.controlOrigin = md.SessionID, md.ClientID
 	}
@@ -710,7 +726,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	}
 	rt.create(ctx, state, loopErr)
 	ars.mu.Lock()
-	if _, found := ars.entries[key]; found || ars.closing {
+	if _, found := ars.entries[key]; found || ars.closing || incarnation != ars.incarnation {
 		ars.mu.Unlock()
 		lease.Release()
 		return nil, fmt.Errorf("agent %q acquired a runtime entry or registry closed while creation was staging", name)
@@ -727,6 +743,7 @@ func (ars *AgentRuntimes) create(ctx context.Context, agent dagql.ObjectResult[*
 	}
 	rt.control = newAgentControlPublisher(ctx)
 	ars.entries[key] = rt
+	ars.notifyCheckpoint()
 	// Creation and initial publication are complete before exposing the entry.
 	rt.mu.Lock()
 	rt.publishControlLocked()
@@ -1042,6 +1059,7 @@ func (rt *AgentRuntime) installSubscriptionLocked(subscriber string, set map[Age
 	if immediate && set[cur] {
 		rt.queueEventLocked(subscriber, cur)
 	}
+	rt.ars.notifyCheckpoint()
 }
 
 // queueEventsLocked fans one projection transition out to every subscriber
@@ -1135,6 +1153,7 @@ func (rt *AgentRuntime) dispatchEvents() {
 		rt.mu.Lock()
 		if len(rt.eventQueue) == 0 {
 			rt.eventDispatchRunning = false
+			rt.ars.notifyCheckpoint()
 			rt.mu.Unlock()
 			return
 		}
@@ -1241,6 +1260,12 @@ func (ars *AgentRuntimes) MessageResponse(ctx context.Context, msg *AgentMessage
 // the error reports the stuck loop, but teardown never stays half-done.
 func (ars *AgentRuntimes) KillAll(ctx context.Context, cause error) error {
 	_, err := ars.closeControl(ctx, cause)
+	if writer := ars.checkpoint.Load(); writer != nil {
+		if stopErr := writer.stop(ctx); stopErr != nil {
+			return errors.Join(err, fmt.Errorf("join agent checkpoint writer: %w", stopErr))
+		}
+		ars.checkpoint.CompareAndSwap(writer, nil)
+	}
 	return err
 }
 
@@ -1255,6 +1280,7 @@ type AgentRuntime struct {
 	// The registry retains executable dependencies even for dormant snapshots.
 	// Session teardown stops loops before releasing these tombstone leases.
 	clientScopeLease *engine.ClientLifecycleLease
+	loopClientID     string // route authority used by the live loop; guarded by mu
 
 	key  string
 	name string
@@ -1270,6 +1296,12 @@ type AgentRuntime struct {
 	self dagql.ObjectResult[*Agent]
 
 	mu sync.Mutex
+
+	// The client synchronization boundary is independent of both seed and last.
+	// Guarded by mu. A pending export excludes checkpoint cuts until the host
+	// operation has settled and this boundary has been advanced or retained.
+	syncedWorkspace dagql.ObjectResult[*Workspace]
+	exporting       bool
 
 	// Facts, guarded by mu. State() is a pure projection of these.
 	composing     bool                     // spawn is still composing the initial seed
@@ -1294,6 +1326,9 @@ type AgentRuntime struct {
 	// never abandons a turn or changes the caller's pause/start decisions.
 	edit         *agentConversationEdit
 	lastRevision uint64
+	// True only at the initial fresh composition boundary. Even a rewind or
+	// export back to the same value must not make a used session unused.
+	unusedComposition bool
 
 	// Mailbox, guarded by mu. mailbox is the FIFO of pending (not yet
 	// consumed) message IDs; messages holds every record ever enqueued —
@@ -1393,6 +1428,7 @@ func (rt *AgentRuntime) LoopError() string {
 // in the runtime goes through here, so publishing the projection here is
 // what guarantees a client's roster can never miss a transition.
 func (rt *AgentRuntime) transitionLocked(mut func()) {
+	rt.unusedComposition = false
 	mut()
 	close(rt.stateChanged)
 	rt.stateChanged = make(chan struct{})
@@ -1401,6 +1437,9 @@ func (rt *AgentRuntime) transitionLocked(mut func()) {
 	if state != rt.lastEventState {
 		rt.lastEventState = state
 		rt.queueEventsLocked(state)
+	}
+	if state == AgentStateIdle || state == AgentStatePaused {
+		rt.ars.notifyCheckpoint()
 	}
 }
 
@@ -1490,13 +1529,24 @@ func (rt *AgentRuntime) stateLocked() AgentState {
 
 // CompleteComposition publishes the finalized seed and public agent identity
 // before any lifecycle operation runs.
-func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.ObjectResult[*Agent], seed dagql.ObjectResult[*LLM]) error {
+func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.ObjectResult[*Agent], seed dagql.ObjectResult[*LLM], baseline *dagql.ObjectResult[*Workspace]) error {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if !rt.composing || rt.closing {
 		return fmt.Errorf("agent %q is not awaiting initial composition", rt.name)
 	}
 	rt.self = self
+	if baseline != nil {
+		rt.syncedWorkspace = *baseline
+	} else if input := rt.seed.Self(); input != nil && input.mcp != nil {
+		// Expertise can itself edit or replace the workspace. Its output is
+		// the conversation seed, not the input checkpoint handed to spawn.
+		rt.syncedWorkspace = input.Workspace()
+	}
+	// Only a newly minted prompt with no incoming conversation history or
+	// caller-supplied synchronization boundary qualifies. Expertise can add
+	// setup messages and tools; the completed seed is their fixed boundary.
+	fresh := !rt.restored && baseline == nil && rt.seed.Self() != nil && len(rt.seed.Self().Messages) == 0
 	rt.seed = seed
 	rt.transitionLocked(func() {
 		// commitLast leaves the seed's pending input unheld: spawn's contract
@@ -1505,6 +1555,18 @@ func (rt *AgentRuntime) CompleteComposition(ctx context.Context, self dagql.Obje
 		rt.commitLast(ctx, seed)
 		rt.composing = false
 	})
+	rt.unusedComposition = fresh && seed.Self() != nil
+	if rt.unusedComposition {
+		// Expertise may return an independent, already-used conversation.
+		// System instructions are setup, but user input and model results
+		// aren't disposable just because they arrived through composition.
+		for _, msg := range seed.Self().Messages {
+			if msg == nil || msg.Role != LLMMessageRoleSystem {
+				rt.unusedComposition = false
+				break
+			}
+		}
+	}
 	return nil
 }
 
@@ -1992,6 +2054,8 @@ func (rt *AgentRuntime) start(ctx context.Context) error {
 		rt.mu.Unlock()
 		return fmt.Errorf("acquire agent client scope: %w", err)
 	}
+	scope, _ := engine.ClientScopeFromContext(base)
+	rt.loopClientID = scope.ClientID()
 	loopCtx, cancel := context.WithCancelCause(base)
 	rt.cancel = cancel
 	rt.transitionLocked(func() {
@@ -2597,6 +2661,8 @@ func (rt *AgentRuntime) Resume(ctx context.Context) error {
 			rt.mu.Unlock()
 			return fmt.Errorf("acquire resumed agent client scope: %w", err)
 		}
+		scope, _ := engine.ClientScopeFromContext(base)
+		rt.loopClientID = scope.ClientID()
 		loopCtx, cancel := context.WithCancelCause(base)
 		rt.transitionLocked(func() {
 			rt.resetForRelaunchLocked()
@@ -2672,6 +2738,15 @@ func (rt *AgentRuntime) Resume(ctx context.Context) error {
 // rather than being answered on their own. Resume leaves held input held, so
 // a resume-then-send caller still gets a single turn opened by its message.
 func (rt *AgentRuntime) Reseed(ctx context.Context, next dagql.ObjectResult[*LLM]) error {
+	return rt.reseed(ctx, next, false)
+}
+
+// ReloadWorkspace records an explicit checkout import together with its conversation.
+func (rt *AgentRuntime) ReloadWorkspace(ctx context.Context, next dagql.ObjectResult[*LLM]) error {
+	return rt.reseed(ctx, next, true)
+}
+
+func (rt *AgentRuntime) reseed(ctx context.Context, next dagql.ObjectResult[*LLM], reload bool) error {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if rt.edit != nil {
@@ -2689,6 +2764,9 @@ func (rt *AgentRuntime) Reseed(ctx context.Context, next dagql.ObjectResult[*LLM
 	case AgentStateRunning:
 		return fmt.Errorf("agent %q is mid-turn; wait for the turn to finish (or interrupt it) before reseeding", rt.name)
 	}
+	if reload && rt.exporting {
+		return errors.New("a workspace export is in progress")
+	}
 	if rt.draining {
 		// PAUSED can still have a popped prompt being recorded outside the
 		// mutex. That drain must finish before replacing the history it read.
@@ -2705,6 +2783,9 @@ func (rt *AgentRuntime) Reseed(ctx context.Context, next dagql.ObjectResult[*LLM
 			}
 			rt.consumed = nil
 			rt.turnOpen = false
+		}
+		if reload {
+			rt.syncedWorkspace = next.Self().Workspace()
 		}
 		rt.publishRewindLocked(ctx, next)
 		rt.commitLast(ctx, next)
