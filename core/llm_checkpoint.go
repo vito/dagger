@@ -174,6 +174,9 @@ func (llm *LLM) Checkpoint(ctx context.Context, srv *dagql.Server, rematerialize
 		cp.Tools = append(cp.Tools, LLMCheckpointTool{LLMCheckpointRef: *r, Except: b.Except, Owner: b.Owner, Version: b.Version})
 	}
 	for _, s := range llm.mcp.skillDirs {
+		if s.unavailable {
+			return nil, fmt.Errorf("cannot represent unavailable skill directory in %s", LLMCheckpointFormat)
+		}
 		r, err := ref("skills", s.Directory)
 		if err != nil {
 			return nil, err

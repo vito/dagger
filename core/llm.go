@@ -1348,6 +1348,9 @@ func (llm *LLM) AttachDependencyResults(
 		deps = append(deps, obj)
 	}
 	for i, skillDir := range llm.mcp.skillDirs {
+		if skillDir.unavailable {
+			continue // an unavailable checkpoint slot deliberately owns no result
+		}
 		attached, err := attach(skillDir.Directory)
 		if err != nil {
 			return nil, fmt.Errorf("attach llm skill directory: %w", err)

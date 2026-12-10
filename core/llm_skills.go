@@ -60,8 +60,9 @@ func (*LLMSkill) TypeDescription() string {
 // ownedSkillDirectory retains the installing module's identity for recomposition.
 // An empty owner denotes a directory installed outside a module.
 type ownedSkillDirectory struct {
-	Directory dagql.ObjectResult[*Directory]
-	Owner     string
+	Directory   dagql.ObjectResult[*Directory]
+	Owner       string
+	unavailable bool // checkpoint retained the slot, not its session-bound producer
 }
 
 // skillSource enumerates and reads skills from one origin.
@@ -81,11 +82,28 @@ type skillSource interface {
 // workspace, so an installed skill wins a name collision with an ambient one.
 func (m *MCP) skillSources() []skillSource {
 	sources := []skillSource{engineSkills, daggerSkills}
-	for _, dir := range m.skillDirs {
+	for i, dir := range m.skillDirs {
+		if dir.unavailable {
+			sources = append(sources, unavailableSkillSource{slot: i + 1, owner: dir.Owner})
+			continue
+		}
 		sources = append(sources, directorySkillSource{m: m, dir: dir.Directory})
 	}
 	return append(sources, workspaceSkillSource{m: m})
 }
+
+// The receipt does not say which skill names a nonportable directory held.
+// Report that gap without fabricating entries or hiding snapshotted siblings.
+type unavailableSkillSource struct {
+	slot  int
+	owner string
+}
+
+func (s unavailableSkillSource) Error() string {
+	return fmt.Sprintf("skill directory unavailable after checkpoint (slot %d, owner %q): no safe producer replay", s.slot, s.owner)
+}
+func (s unavailableSkillSource) list(context.Context) ([]*LLMSkill, error)            { return nil, s }
+func (s unavailableSkillSource) read(context.Context, string, string) (string, error) { return "", s }
 
 // dangSkillName is the engine-embedded skill teaching Dang.
 const dangSkillName = "dang-language"
@@ -457,14 +475,25 @@ func readSkill(ctx context.Context, sources []skillSource, name, file string) (s
 	if name == "" {
 		return "", fmt.Errorf("skill name is required")
 	}
+	var unavailable error
 	for _, src := range sources {
+		if dropped, ok := src.(unavailableSkillSource); ok {
+			unavailable = errors.Join(unavailable, dropped)
+			continue
+		}
 		content, err := src.read(ctx, name, file)
 		if err == nil {
+			if unavailable != nil {
+				return fmt.Sprintf("%v\nReading from the next available source:\n\n%s", unavailable, content), nil
+			}
 			return content, nil
 		}
 		if !errors.Is(err, errSkillNotFound) {
-			return "", err
+			return "", errors.Join(unavailable, err)
 		}
+	}
+	if unavailable != nil {
+		return "", unavailable
 	}
 	return "", fmt.Errorf("unknown skill %q — call ListSkills to see what is available", name)
 }
@@ -528,7 +557,13 @@ func (m *MCP) loadSkillTools(srv *dagql.Server, allTools *LLMToolSet) {
 			if err != nil {
 				return nil, err
 			}
-			return renderSkillList(skills), nil
+			text := renderSkillList(skills)
+			for _, src := range sources {
+				if dropped, ok := src.(unavailableSkillSource); ok {
+					text += "\n" + dropped.Error()
+				}
+			}
+			return text, nil
 		}),
 	})
 

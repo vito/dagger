@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -65,8 +66,9 @@ func (d *checkpointConversation) liveDestination(ctx context.Context) (checkpoin
 }
 
 type checkpointSkill struct {
-	Value snapshotEdge
-	Owner string
+	Value       snapshotEdge
+	Owner       string
+	Unavailable bool `json:"unavailable,omitempty"` // no producer, bytes, grant or locator
 }
 type checkpointTool struct {
 	Value       snapshotEdge
@@ -156,12 +158,19 @@ func (w *CheckpointSnapshotWriter) conversation(ctx context.Context, res dagql.O
 		}
 		d.Tools = append(d.Tools, checkpointTool{s, b.Owner, b.typeName(), b.Except, b.Version})
 	}
-	for _, sk := range m.skillDirs {
-		s, err := w.edge(ctx, sk.Directory)
-		if err != nil {
-			return nil, err
+	for i, sk := range m.skillDirs {
+		s := checkpointSkill{Owner: sk.Owner, Unavailable: sk.unavailable}
+		if !s.Unavailable {
+			s.Value, err = w.edge(ctx, sk.Directory)
+			if w.opening != nil && (errors.Is(err, errCheckpointSessionResource) || errors.Is(err, errCheckpointPendingProducer)) {
+				// Keep the position and composition ownership. Don't guess which
+				// credential to inject or execute the producer to discover names.
+				s.Unavailable = true
+			} else if err != nil {
+				return nil, fmt.Errorf("skill directory %d: %w", i+1, err)
+			}
 		}
-		d.Skills = append(d.Skills, checkpointSkill{s, sk.Owner})
+		d.Skills = append(d.Skills, s)
 	}
 	for _, e := range l.Expertise {
 		s, err := w.edge(ctx, e)
@@ -284,6 +293,13 @@ func (r *CheckpointSnapshotReader) conversation(ctx context.Context, d *checkpoi
 		l.mcp = l.mcp.withToolsOwner(o, srv.Schema(), t.Except, t.Owner, t.Version)
 	}
 	for _, s := range d.Skills {
+		if s.Unavailable {
+			if !s.Value.Empty() {
+				return out, errors.New("unavailable skill directory carries a value")
+			}
+			l.mcp.skillDirs = append(l.mcp.skillDirs, ownedSkillDirectory{Owner: s.Owner, unavailable: true})
+			continue
+		}
 		o, err := r.valueOfType(ctx, s.Value, "Directory")
 		if err != nil {
 			return out, err
@@ -310,6 +326,12 @@ func (p *checkpointConversation) snapshotEdges(visit snapshotEdgeVisitor) error 
 		}
 	}
 	for i := range p.Skills {
+		if p.Skills[i].Unavailable {
+			if !p.Skills[i].Value.Empty() {
+				return errors.New("unavailable skill directory carries a value")
+			}
+			continue
+		}
 		if err := visit(&p.Skills[i].Value, "Directory"); err != nil {
 			return err
 		}

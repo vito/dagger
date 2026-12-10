@@ -325,7 +325,7 @@ func (w *CheckpointSnapshotWriter) edge(ctx context.Context, o dagql.AnyObjectRe
 	case dagql.ObjectResult[*Changeset]:
 		v, err = w.changeset(ctx, x)
 	case dagql.ObjectResult[*Directory], dagql.ObjectResult[*File]:
-		v, err = w.filesystem(ctx, o, reqs...)
+		v, err = w.filesystemOrSelection(ctx, o, reqs...)
 	default:
 		if _, ok := dagql.UnwrapAs[*ModuleObject](o); !ok {
 			return empty, fmt.Errorf("unsupported checkpoint value %s", o.Type().Name())
@@ -370,6 +370,8 @@ func (r *CheckpointSnapshotReader) value(ctx context.Context, e snapshotEdge) (d
 		o, err = r.gitRef(ctx, p)
 	case *checkpointChangeset:
 		o, err = r.changeset(ctx, p)
+	case *checkpointSelection:
+		o, err = r.selection(ctx, p)
 	case *checkpointFilesystem:
 		o, err = r.filesystem(ctx, p)
 	case *checkpointExpertise:
@@ -434,6 +436,8 @@ func snapshotLogicalType(p snapshotPayload) string {
 		got = s.Type
 	case *checkpointExpertise:
 		got = "Expertise"
+	case *checkpointSelection:
+		got = s.Kind
 	case *checkpointFilesystem:
 		got = s.Kind
 	case *checkpointGitRef:
@@ -480,4 +484,5 @@ func init() {
 	registerFrozen[*checkpointDangObject]()
 	registerFrozen[*checkpointExpertise]()
 	registerFrozen[*checkpointFilesystem]()
+	registerFrozen[*checkpointSelection]()
 }
