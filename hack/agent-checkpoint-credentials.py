@@ -18,6 +18,8 @@ the script installs a local test CA and registry config there.
 Add --replay-skill to run just source and approved resume. The pinned
 Contributor installs its skill from the local fixture. ReadSkill must see
 the new session's response after approval, not the saved source bytes.
+--unavailable-skill tests a different outcome: one source install and two
+resumes reporting an unavailable attachment without reading any credential.
 
 To avoid contacting GitHub, the registry serves a tiny alpine:3.22 fixture.
 Its gh stand-in accepts the pinned extension setup, a read-only user lookup,
@@ -69,7 +71,7 @@ def toolbox_fixture(endpoint, replay_skill=False):
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}[platform.machine()]
     install_skill = f'''  'skill install github/gh-stack skills/gh-stack --pin v0.2.1 --dir /skills')
     mkdir -p /skills/gh-stack
-    exec /bin/curl -fsS --header "Authorization: Bearer $GH_TOKEN" -o /skills/gh-stack/SKILL.md {endpoint}/skill;;
+    exec /bin/curl -fsS --header "Authorization: Bearer $GH_TOKEN" -D /skills/gh-stack/install-headers.txt -o /skills/gh-stack/SKILL.md {endpoint}/skill;;
 ''' if replay_skill else ''
     gh = f'''#!/bin/sh
 set -eu
@@ -120,15 +122,19 @@ class Service(BaseHTTPRequestHandler):
         f = self.server.fixture
         path = urlsplit(self.path).path
         headers = {}
-        if path == '/skill' and f.replay_skill and self.command == 'GET':
+        if path == '/skill' and f.skill_mode and self.command == 'GET':
             # The fixture isn't testing GitHub. It is testing that the actual
             # Contributor composed a directory with a credentialed producer,
             # and that replay used the destination credential, not old bytes.
-            ok = (f.phase == 'source' or f.issued and f.answered) and self.headers.get('Authorization') == 'Bearer ' + f.expected
+            authorized = f.phase == 'source' or f.issued and f.answered
+            ok = (authorized and f.expected is not None and
+                  self.headers.get('Authorization') == 'Bearer ' + f.expected)
             f.skill_requests.append(ok)
             if not ok:
                 self.send_error(403)
                 return
+            # Unlike SKILL.md, this sibling never enters the conversation.
+            headers['X-Unread-Skill-Canary'] = f.skill_canary
             mime = 'text/plain'
             data = f'---\nname: gh-stack\ndescription: Local skill\n---\nfixture skill for {f.phase}\n'.encode()
         elif path == '/user' and self.command == 'GET':
@@ -195,8 +201,8 @@ def assert_clean(data, forbidden):
 
 
 class Credentials:
-    def __init__(self, agents, dogfood, replay_skill=False):
-        self.agents, self.dogfood, self.replay_skill = agents, dogfood, replay_skill
+    def __init__(self, agents, dogfood, skill_mode=None):
+        self.agents, self.dogfood, self.skill_mode = agents, dogfood, skill_mode
 
     def install(self, home, git):
         self.home, self.forbidden, self.schemas = home, [], None
@@ -219,7 +225,7 @@ class Credentials:
                 server.socket = tls.wrap_socket(server.socket, server_side=True)
             server.fixture = self
             threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.image = toolbox_fixture(f'http://{API}:5080', self.replay_skill)
+        self.image = toolbox_fixture(f'http://{API}:5080', self.skill_mode)
         # Commit the fixture image lock with the opening checkout. Otherwise
         # the first successful gh leaves an untracked dagger.lock at exit;
         # refusing changed tool configuration on resume is correct.
@@ -252,8 +258,10 @@ class Credentials:
         actions = []
         if label == 'source':
             actions.append(('DangEval', {'source': f'ws = ws.withNewFile("main.go", "{self.edit}")'}, 'ws written'))
-        if self.replay_skill:
-            return actions + [('ReadSkill', {'name': 'gh-stack'}, 'fixture skill for ' + label)]
+        if self.skill_mode:
+            expected = ('skill directory unavailable after checkpoint' if self.skill_mode == 'unavailable' and label != 'source'
+                        else 'fixture skill for ' + label)
+            return actions + [('ReadSkill', {'name': 'gh-stack'}, expected)]
         # A failed/denied gh does not prevent the *next* tool and model reply.
         return actions + [('gh', {'args': ['api', 'user']}, 'read-only fixture user' if label in ('source', 'approved', 'readded') else self.failure),
                           ('DangEval', {'source': 'print(ws.git.head.commit + ":" + ws.file("main.go").contents)'}, head + ':' + self.edit)]
@@ -309,6 +317,7 @@ class Credentials:
             return
         if f'Run "{self.key}" on your machine to read a secret?' not in screen:
             return
+        assert self.skill_mode != 'unavailable', 'unavailable skill requested a credential'
         assert self.issued, 'credential approval requested before the model requested an authenticated operation'
         assert not self.reads.exists(), 'destination provider executed before approval'
         if 'y  Allow once' not in screen:
@@ -328,9 +337,15 @@ class Credentials:
     def verify(self, server, env, pid, session):
         trace = None
         destination_key = 'PROBE_' + secrets.token_hex(8).upper()
-        phases = ('source', 'approved') if self.replay_skill else ('source', 'approved', 'declined', 'absent', 'readded')
+        phases = ('source', 'approved') if self.skill_mode else ('source', 'approved', 'declined', 'absent', 'readded')
+        if self.skill_mode == 'unavailable':
+            # Resume again to verify that re-saving preserves the failed slot.
+            phases = ('source', 'approved', 'declined')
         for label in phases:
             self.skill_requests = []
+            if self.skill_mode:
+                self.skill_canary = secrets.token_hex(24)
+                self.forbidden.append(self.skill_canary.encode())
             config = self.home / (label + '.toml')
             local = dict(env, DAGGER_CONFIG=str(config), DO_NOT_TRACK='1')
             self.phase, self.issued, self.expected, self.answered, self.auth = label, False, None, False, []
@@ -372,10 +387,13 @@ printf %s "$PROBE_VALUE"
                 for p in store.rglob('*'):
                     if p.is_file():
                         assert_clean(p.read_bytes(), self.forbidden)
-            assert self.skill_requests == ([True] if self.replay_skill else []), 'expected exactly one authenticated skill install in each session'
-            assert self.auth == ([True] if self.expected and not self.replay_skill else []), 'missing, replayed or unexpected authenticated read'
-            assert self.answered == (label in ('approved', 'readded', 'declined'))
-            if label in ('approved', 'readded'):
+            installed = self.skill_mode and (label == 'source' or self.skill_mode == 'replay')
+            assert self.skill_requests == ([True] if installed else []), 'unexpected skill install count or credential'
+            assert self.auth == ([True] if self.expected and not self.skill_mode else []), 'missing, replayed or unexpected authenticated read'
+            assert self.answered == (label in ('approved', 'readded', 'declined') and self.skill_mode != 'unavailable')
+            if self.skill_mode == 'unavailable' and label != 'source':
+                assert not self.reads.exists(), 'unavailable skill invoked the provider'
+            elif label in ('approved', 'readded'):
                 assert self.reads.read_text() == 'attempt\n', 'approval must hold one provider read'
             if label == 'declined':
                 assert not self.reads.exists(), 'denial must never invoke the host command'
@@ -509,7 +527,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--agents', type=Path, required=True, help='local vito/agents checkout containing the pinned commit')
     parser.add_argument('--away', action='store_true', help='delete checkout A and continue from an empty directory, then a dirty B with different tool code')
-    parser.add_argument('--replay-skill', action='store_true', help='exercise a successful authenticated skill install at source, then approve a fresh install on resume')
+    skills = parser.add_mutually_exclusive_group()
+    skills.add_argument('--unavailable-skill', dest='skill_mode', action='store_const', const='unavailable', help='verify an unavailable skill does not block checkpoint, resume, workspace use or a second resume')
+    skills.add_argument('--replay-skill', dest='skill_mode', action='store_const', const='replay', help='exercise a successful authenticated skill install at source, then approve a fresh install on resume')
     opts = parser.parse_args()
     if (not __debug__ or not shutil.which('dagger-entrypoint.sh') or
             not Path('/var/lib/dagger').is_dir() or any(Path('/var/lib/dagger').iterdir())):
@@ -518,6 +538,6 @@ if __name__ == '__main__':
     subprocess.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
     subprocess.run(['ip', 'addr', 'add', API+'/32', 'dev', 'lo'], check=True)
     dogfood = runpy.run_path(str(DOGFOOD))
-    fixture = (Away if opts.away else Credentials)(opts.agents.resolve(), dogfood, opts.replay_skill)
+    fixture = (Away if opts.away else Credentials)(opts.agents.resolve(), dogfood, opts.skill_mode)
     with tempfile.TemporaryDirectory() as home:
         dogfood['run'](home, 0, False, None, 0, 0, None, None, False, fixture)
