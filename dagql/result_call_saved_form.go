@@ -322,69 +322,76 @@ func callFromEncodedID(encoded string) (*ResultCall, error) {
 // calls that JSON names by their IDs (ResultCallLiteral.CallID): each
 // literal names its call by reference again, as the frame the save wrote
 // did. Each ID is decoded by itself, as an argument given as a recipe is.
+//
+// The calls the JSON wrote nested are a tree, each frame its own, and are
+// visited for theirs. A decoded call holds no ID, and its frames are shared:
+// it is not visited. A frame that names no call by ID costs a walk of its
+// arguments, and nothing allocated.
 func (frame *ResultCall) loadCallIDs() error {
 	if frame == nil {
 		return nil
 	}
-	var err error
-	var load func(frame *ResultCall) bool
-	literal := func(lit *ResultCallLiteral) bool {
-		if lit.CallID == nil {
-			return true
+	if ref := frame.Receiver; ref != nil {
+		if err := ref.Call.loadCallIDs(); err != nil {
+			return err
 		}
-		if ref := lit.ResultRef; lit.Kind != ResultCallLiteralKindResultRef ||
-			ref != nil && (ref.ResultID != savedCallIDRow || ref.Call != nil) {
-			err = fmt.Errorf("%s literal names a call by its ID beside its value", lit.Kind)
-			return false
-		}
-		var named *ResultCall
-		if named, err = callFromEncodedID(*lit.CallID); err != nil {
-			err = fmt.Errorf("call ID: %w", err)
-			return false
-		}
-		lit.ResultRef, lit.CallID = &ResultCallRef{Call: named}, nil
-		return true
 	}
-	load = func(frame *ResultCall) bool {
-		// The calls the JSON wrote nested are a tree, each frame its own.
-		// They are visited before any ID of the frame is decoded: a
-		// decoded call holds no ID, and its frames are shared.
-		if !frame.inlineCalls(func(named *ResultCall, _ *ResultCallLiteral) bool { return load(named) }) {
-			return false
+	if mod := frame.Module; mod != nil && mod.ResultRef != nil {
+		if err := mod.ResultRef.Call.loadCallIDs(); err != nil {
+			return err
 		}
-		for _, args := range [2][]*ResultCallArg{frame.Args, frame.ImplicitInputs} {
-			for _, arg := range args {
-				if arg != nil && !arg.Value.literals(literal) {
-					return false
-				}
+	}
+	for _, arg := range frame.Args {
+		if arg != nil {
+			if err := arg.Value.loadCallIDs(); err != nil {
+				return err
 			}
 		}
-		return true
 	}
-	load(frame)
-	return err
+	for _, input := range frame.ImplicitInputs {
+		if input != nil {
+			if err := input.Value.loadCallIDs(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
-// literals calls visit with lit and each literal in it. It stops, and returns
-// false, once visit does.
-func (lit *ResultCallLiteral) literals(visit func(*ResultCallLiteral) bool) bool {
+func (lit *ResultCallLiteral) loadCallIDs() error {
 	if lit == nil {
-		return true
+		return nil
 	}
-	if !visit(lit) {
-		return false
+	if lit.CallID != nil {
+		if ref := lit.ResultRef; lit.Kind != ResultCallLiteralKindResultRef ||
+			ref != nil && (ref.ResultID != savedCallIDRow || ref.Call != nil) {
+			return fmt.Errorf("%s literal names a call by its ID beside its value", lit.Kind)
+		}
+		named, err := callFromEncodedID(*lit.CallID)
+		if err != nil {
+			return fmt.Errorf("call ID: %w", err)
+		}
+		lit.ResultRef, lit.CallID = &ResultCallRef{Call: named}, nil
+		return nil
+	}
+	if ref := lit.ResultRef; ref != nil {
+		if err := ref.Call.loadCallIDs(); err != nil {
+			return err
+		}
 	}
 	for _, item := range lit.ListItems {
-		if !item.literals(visit) {
-			return false
+		if err := item.loadCallIDs(); err != nil {
+			return err
 		}
 	}
 	for _, field := range lit.ObjectFields {
-		if field != nil && !field.Value.literals(visit) {
-			return false
+		if field != nil {
+			if err := field.Value.loadCallIDs(); err != nil {
+				return err
+			}
 		}
 	}
-	return true
+	return nil
 }
 
 // sameCalls compares a call with the one its ID decoded to, and remembers
