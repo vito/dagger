@@ -17,6 +17,14 @@ import (
 // replay it from its recipe, counting the calls that run.
 func replaySavedTestServer(t *testing.T, session string, cache *dagql.Cache) (context.Context, *dagql.Server, *int) {
 	t.Helper()
+	return replaySavedTestServerWithArg(t, session, cache, true)
+}
+
+// replaySavedTestServerWithArg is replaySavedTestServer with withTools taking
+// its object by lazy reference, as LLM.withTools does, or as an ordinary
+// argument (the eager withTools experiment).
+func replaySavedTestServerWithArg(t *testing.T, session string, cache *dagql.Cache, lazy bool) (context.Context, *dagql.Server, *int) {
+	t.Helper()
 	query := &Query{Server: &mockServer{}}
 	srv := newCoreDagqlServerForTest(t, query)
 	srv.InstallObject(dagql.NewClass[*LLM](srv))
@@ -59,7 +67,7 @@ func replaySavedTestServer(t *testing.T, session string, cache *dagql.Cache) (co
 				return nil, err
 			}
 			return llm.WithToolsOwner(obj, srv.Schema(), nil, "", 0), nil
-		}).Args(dagql.Arg("object").LazyRef()),
+		}).Args(toolObjectArgForTest(lazy)),
 		// As a tool that returns its object's own type leaves the binding:
 		// the object loaded, by its recipe when the binding was lazy.
 		dagql.Func("withToolsLoaded", func(ctx context.Context, llm *LLM, _ struct{}) (*LLM, error) {

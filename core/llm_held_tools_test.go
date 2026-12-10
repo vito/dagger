@@ -31,6 +31,21 @@ type heldToolFixture struct {
 
 	ran, tokenCalls, restoredTokenCalls int
 	deny                                error
+
+	// eagerArg takes the tool object as an ordinary argument rather than by
+	// lazy reference (the eager withTools experiment).
+	eagerArg bool
+}
+
+// toolObjectArgForTest is the object argument of a test's withTools: by lazy
+// reference as LLM.withTools declares it, or an ordinary argument, for the
+// eager withTools experiment.
+func toolObjectArgForTest(lazy bool) dagql.Argument {
+	arg := dagql.Arg("object")
+	if lazy {
+		arg = arg.LazyRef()
+	}
+	return arg
 }
 
 func (f *heldToolFixture) session(t *testing.T, session string) (context.Context, *dagql.Server) {
@@ -88,7 +103,7 @@ func (f *heldToolFixture) session(t *testing.T, session string) (context.Context
 				return nil, err
 			}
 			return llm.WithToolsOwner(obj, srv.Schema(), nil, "", 0), nil
-		}).Args(dagql.Arg("object").LazyRef()),
+		}).Args(toolObjectArgForTest(!f.eagerArg)),
 	}.Install(srv)
 	ctx := engine.ContextWithClientMetadata(t.Context(), &engine.ClientMetadata{SessionID: session, ClientID: session})
 	return ContextWithQuery(dagql.ContextWithCache(ctx, f.cache), query), srv
