@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/containerd/containerd/v2/core/content"
@@ -34,7 +35,7 @@ type checkpointFilesystem struct {
 
 func (*checkpointFilesystem) snapshotName() string { return "FrozenFilesystem" }
 
-func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.AnyObjectResult) (_ dagql.AnyObjectResult, rerr error) {
+func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.AnyObjectResult, accepted ...dagql.SessionResourceHandle) (_ dagql.AnyObjectResult, rerr error) {
 	q, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, err
@@ -50,82 +51,85 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 	// producer. Automatic cuts already checked the row's session resources
 	// in edge; copy the selected immutable bytes, never start its services.
 	// Leave the recording-only codec's admission policy unchanged.
-	switch d := src.(type) {
-	case dagql.ObjectResult[*Directory]:
-		v := d.Self()
-		v.outputMu.RLock()
-		bound, revision = len(v.Services) > 0, v.OutputRev
-		v.outputMu.RUnlock()
-		revisionOf = v.PersistedOutputRevision
-		if bound && w.opening == nil {
-			return nil, fmt.Errorf("checkpoint: service-bound Directory")
+	err = func() error {
+		switch d := src.(type) {
+		case dagql.ObjectResult[*Directory]:
+			v := d.Self()
+			unlock, err := v.lockForPersistence()
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			bound, revision = len(v.Services) > 0, v.OutputRev
+			revisionOf = v.PersistedOutputRevision
+			if bound && w.opening == nil {
+				return fmt.Errorf("checkpoint: service-bound Directory")
+			}
+			if v.stored == nil && v.Lazy != nil && !v.Lazy.IsEvaluated() {
+				return fmt.Errorf("checkpoint: Directory not materialized (%T); sync before save", v.Lazy)
+			}
+			if v.Snapshot == nil || v.Dir == nil {
+				return fmt.Errorf("checkpoint: incomplete directory")
+			}
+			var ok bool
+			ref, ok = v.Snapshot.Peek()
+			if !ok {
+				return fmt.Errorf("checkpoint: missing directory snapshot")
+			}
+			selected, ok = v.Dir.Peek()
+			if !ok {
+				return fmt.Errorf("checkpoint: missing directory path")
+			}
+			platform = v.Platform
+			spec.Name = path.Base(selected)
+			if spec.Name == ".." {
+				return fmt.Errorf("checkpoint: invalid directory basename")
+			}
+		case dagql.ObjectResult[*File]:
+			v := d.Self()
+			unlock, err := v.lockForPersistence()
+			if err != nil {
+				return err
+			}
+			defer unlock()
+			bound, revision = len(v.Services) > 0, v.OutputRev
+			revisionOf = v.PersistedOutputRevision
+			if bound && w.opening == nil {
+				return fmt.Errorf("checkpoint: service-bound File")
+			}
+			if v.stored == nil && v.Lazy != nil && !v.Lazy.IsEvaluated() {
+				return fmt.Errorf("checkpoint: File not materialized (%T); sync before save", v.Lazy)
+			}
+			if v.Snapshot == nil || v.File == nil {
+				return fmt.Errorf("checkpoint: incomplete file")
+			}
+			var ok bool
+			ref, ok = v.Snapshot.Peek()
+			if !ok || ref == nil {
+				return fmt.Errorf("checkpoint: missing file snapshot")
+			}
+			selected, ok = v.File.Peek()
+			if !ok {
+				return fmt.Errorf("checkpoint: missing file path")
+			}
+			platform = v.Platform
+			spec.Name = path.Base(selected)
+			if spec.Name == "/" || spec.Name == "." || spec.Name == ".." {
+				return fmt.Errorf("checkpoint: invalid filename")
+			}
+		default:
+			return fmt.Errorf("checkpoint: expected filesystem value")
 		}
-		if v.HasPendingLazyComputation() {
-			return nil, fmt.Errorf("checkpoint: Directory not materialized (%T); sync before save", v.Lazy)
-		}
-		if v.Snapshot == nil || v.Dir == nil {
-			return nil, fmt.Errorf("checkpoint: incomplete directory")
-		}
-		var ok bool
-		ref, ok = v.Snapshot.Peek()
-		if !ok {
-			return nil, fmt.Errorf("checkpoint: missing directory snapshot")
-		}
-		selected, ok = v.Dir.Peek()
-		if !ok {
-			return nil, fmt.Errorf("checkpoint: missing directory path")
-		}
-		platform = v.Platform
-		spec.Name = path.Base(selected)
-		if spec.Name == ".." {
-			return nil, fmt.Errorf("checkpoint: invalid directory basename")
-		}
-	case dagql.ObjectResult[*File]:
-		v := d.Self()
-		v.outputMu.RLock()
-		bound, revision = len(v.Services) > 0, v.OutputRev
-		v.outputMu.RUnlock()
-		revisionOf = v.PersistedOutputRevision
-		if bound && w.opening == nil {
-			return nil, fmt.Errorf("checkpoint: service-bound File")
-		}
-		if v.HasPendingLazyComputation() {
-			return nil, fmt.Errorf("checkpoint: File not materialized (%T); sync before save", v.Lazy)
-		}
-		if v.Snapshot == nil || v.File == nil {
-			return nil, fmt.Errorf("checkpoint: incomplete file")
-		}
-		var ok bool
-		ref, ok = v.Snapshot.Peek()
-		if !ok || ref == nil {
-			return nil, fmt.Errorf("checkpoint: missing file snapshot")
-		}
-		selected, ok = v.File.Peek()
-		if !ok {
-			return nil, fmt.Errorf("checkpoint: missing file path")
-		}
-		platform = v.Platform
-		spec.Name = path.Base(selected)
-		if spec.Name == "/" || spec.Name == "." || spec.Name == ".." {
-			return nil, fmt.Errorf("checkpoint: invalid filename")
-		}
-	default:
-		return nil, fmt.Errorf("checkpoint: expected filesystem value")
+		return nil
+	}()
+	if err != nil {
+		return nil, err
 	}
 	// The producer may have published a service dependency after edge's
 	// initial admission check. Check the completed output's closure, then
 	// use the body latch/revision to reject overlapping publication before
 	// exporting any bytes. No cache lock is held across filesystem I/O.
 	if bound {
-		// evaluateLazy publishes the output revision before adding service
-		// dependencies, but holds its body latch across both operations.
-		settled, err := revisionOf()
-		if err != nil {
-			return nil, err
-		}
-		if settled != revision {
-			return nil, errors.New("checkpoint: service output changed during capture")
-		}
 		cache, err := dagql.EngineCache(ctx)
 		if err != nil {
 			return nil, err
@@ -134,8 +138,10 @@ func (w *CheckpointSnapshotWriter) filesystem(ctx context.Context, src dagql.Any
 		if err != nil {
 			return nil, err
 		}
-		if len(reqs) != 0 {
-			return nil, fmt.Errorf("checkpoint: service output %w", errCheckpointSessionResource)
+		slices.Sort(reqs)
+		slices.Sort(accepted)
+		if !slices.Equal(reqs, accepted) {
+			return nil, errors.New("checkpoint: service output requirements changed during capture")
 		}
 	}
 	finalRevision, err := revisionOf()

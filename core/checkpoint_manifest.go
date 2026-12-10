@@ -325,7 +325,7 @@ func (w *CheckpointSnapshotWriter) edge(ctx context.Context, o dagql.AnyObjectRe
 	case dagql.ObjectResult[*Changeset]:
 		v, err = w.changeset(ctx, x)
 	case dagql.ObjectResult[*Directory], dagql.ObjectResult[*File]:
-		v, err = w.filesystem(ctx, o)
+		v, err = w.filesystem(ctx, o, reqs...)
 	default:
 		if _, ok := dagql.UnwrapAs[*ModuleObject](o); !ok {
 			return empty, fmt.Errorf("unsupported checkpoint value %s", o.Type().Name())
