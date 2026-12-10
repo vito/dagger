@@ -14,9 +14,10 @@ import (
 // saves in its own right. Never widen the selected input to its parent merely
 // to make replay possible: the unselected siblings could be private.
 type checkpointSelection struct {
-	Parent snapshotEdge `json:"parent"`
-	Kind   string       `json:"kind"`
-	Path   string       `json:"path"`
+	Parent    snapshotEdge `json:"parent"`
+	Kind      string       `json:"kind"`
+	Path      string       `json:"path"`
+	Completed bool         `json:"completed,omitempty"`
 }
 
 func (*checkpointSelection) snapshotName() string { return "FrozenSelection" }
@@ -39,13 +40,30 @@ func (s *checkpointSelection) snapshotEdges(visit snapshotEdgeVisitor) error {
 // Only live, independently owned operands; never addresses from a receipt.
 type checkpointSelectionRoots struct{}
 type checkpointSelectionBinding struct{}
+type checkpointBindingMemo struct{}
 
 func (w *CheckpointSnapshotWriter) bindingEdge(ctx context.Context, o dagql.AnyObjectResult) (snapshotEdge, error) {
 	switch o.(type) {
 	case dagql.ObjectResult[*Directory], dagql.ObjectResult[*File]:
 		ctx = context.WithValue(ctx, checkpointSelectionBinding{}, true)
 	}
-	return w.edge(ctx, o)
+	memo, _ := ctx.Value(checkpointBindingMemo{}).(map[uint64]snapshotEdge)
+	if memo == nil || ctx.Value(checkpointSelectionBinding{}) != true {
+		return w.edge(ctx, o)
+	}
+	id, err := o.ID()
+	if err != nil {
+		return snapshotEdge{}, err
+	}
+	key := id.EngineResultID()
+	if edge, ok := memo[key]; ok {
+		return edge, nil
+	}
+	edge, err := w.edge(ctx, o)
+	if err == nil {
+		memo[key] = edge
+	}
+	return edge, err
 }
 
 var errCheckpointPendingProducer = errors.New("pending filesystem producer has no safe checkpoint replay")
@@ -63,7 +81,7 @@ func (w *CheckpointSnapshotWriter) filesystemOrSelection(ctx context.Context, o 
 			return nil, err
 		}
 		if lazy, ok := x.Self().Lazy.(*DirectorySubdirectoryLazy); ok && !lazy.ResolveBrokenSymlinks && len(x.Self().Services) == 0 {
-			parent, s.Path = lazy.Parent, lazy.Subdir
+			parent, s.Path, s.Completed = lazy.Parent, strings.TrimRight(lazy.Subdir, "/"), lazy.IsEvaluated()
 		}
 		unlock()
 	case dagql.ObjectResult[*File]:
@@ -72,7 +90,7 @@ func (w *CheckpointSnapshotWriter) filesystemOrSelection(ctx context.Context, o 
 			return nil, err
 		}
 		if lazy, ok := x.Self().Lazy.(*FileSubfileLazy); ok && len(x.Self().Services) == 0 {
-			parent, s.Path = lazy.Parent, lazy.Path
+			parent, s.Path, s.Completed = lazy.Parent, lazy.Path, lazy.IsEvaluated()
 		}
 		unlock()
 	}
@@ -88,7 +106,7 @@ func (w *CheckpointSnapshotWriter) filesystemOrSelection(ctx context.Context, o 
 		// A different agent saving this parent does not give this tip a
 		// new replay root (and roster iteration order must not matter).
 		if roots[id.EngineResultID()] {
-			s.Parent, err = w.edge(ctx, parent)
+			s.Parent, err = w.bindingEdge(ctx, parent)
 			if err != nil {
 				return nil, err
 			}
@@ -119,16 +137,26 @@ func (r *CheckpointSnapshotReader) selection(ctx context.Context, s *checkpointS
 	}
 	// Use the same lazy core operation as the original producer. Nothing
 	// here can load a recipe, invoke module code or resolve host defaults.
+	finish := func(o dagql.AnyObjectResult, err error) (dagql.AnyObjectResult, error) {
+		if err != nil || !s.Completed {
+			return o, err
+		}
+		cache, err := dagql.EngineCache(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return o, cache.Evaluate(ctx, o)
+	}
 	if s.Kind == "File" {
 		f, err := parent.Self().Subfile(ctx, parent, s.Path)
 		if err != nil {
 			return nil, err
 		}
-		return checkpointAttach(ctx, r.srv, f)
+		return finish(checkpointAttach(ctx, r.srv, f))
 	}
 	d, err := parent.Self().Subdirectory(ctx, parent, s.Path, false)
 	if err != nil {
 		return nil, err
 	}
-	return checkpointAttach(ctx, r.srv, d)
+	return finish(checkpointAttach(ctx, r.srv, d))
 }

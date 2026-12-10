@@ -53,6 +53,14 @@ func TestCheckpointPendingSelection(t *testing.T) {
 	b, err := restored.Self().Contents(dst, restored, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, "source bytes", string(b))
+	// Dropping the parent binding on a later turn must not turn an
+	// already-completed file back into an unsaveable pending producer.
+	require.NoError(t, cache.Evaluate(ctx, file))
+	completed, err := w.bindingEdge(ctx, file)
+	require.NoError(t, err)
+	ready, err := thawEdge[*File](dst, r, completed)
+	require.NoError(t, err)
+	require.False(t, dagql.HasPendingLazyComputation(ready))
 	// These operands occur leaf first. Both ancestors are independently
 	// installed, so freeze them on demand without changing skill order.
 	srv.InstallObject(dagql.NewClass[*LLM](srv))

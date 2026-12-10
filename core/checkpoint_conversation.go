@@ -155,6 +155,9 @@ func (w *CheckpointSnapshotWriter) conversation(ctx context.Context, res dagql.O
 			}
 		}
 		for _, b := range m.boundTools {
+			if b.object == nil && b.id != nil && b.id.IsHandle() && b.typeName() == "Directory" {
+				roots[b.id.EngineResultID()] = true
+			}
 			if d, ok := b.object.(dagql.ObjectResult[*Directory]); ok {
 				if err := declare(d); err != nil {
 					return nil, err
@@ -162,6 +165,7 @@ func (w *CheckpointSnapshotWriter) conversation(ctx context.Context, res dagql.O
 			}
 		}
 		ctx = context.WithValue(ctx, checkpointSelectionRoots{}, roots)
+		ctx = context.WithValue(ctx, checkpointBindingMemo{}, map[uint64]snapshotEdge{})
 	}
 	var err error
 	if m.workspace.Self() != nil {
