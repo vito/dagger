@@ -54,7 +54,7 @@ type Case {
   pub name: String!
   let module: Mod!
   let inputs: Inputs!
-  pub verify: Void @check {
+  pub verify(selection: Packages!): Void @check {
     module.run(inputs).withExec(["sh", "-c", "test -s /in && test " + name + " != c00"]).stdout
     null
   }
@@ -217,6 +217,16 @@ func (EngineSuite) TestCheckRunResultsAreReleased(ctx context.Context, t *testct
 				WithNewFile("input.txt", tag)
 		}
 
+		// A "-narrow" mode selects some of each package's tests, as an agent
+		// selects "go/test?go-test=TestX": the checks then run in a filtered
+		// view of the collections.
+		narrow := strings.HasSuffix(mode, "-narrow")
+		var keys []string
+		for i := range items - 1 {
+			keys = append(keys, fmt.Sprintf("suite-case=c%02d", i))
+		}
+		filter := "?" + strings.Join(keys, "&")
+
 		var run func(tag string)
 		if kind == "agent" || kind == "hired" {
 			// The agent's model, recorded: each turn it edits the
@@ -239,7 +249,13 @@ func (EngineSuite) TestCheckRunResultsAreReleased(ctx context.Context, t *testct
 				require.NoError(t, err)
 				edit := core.LLMContentBlockInput{Kind: core.LLMContentBlockKindToolCall, CallID: "call_edit_" + tag, ToolName: "edit", Arguments: core.JSON(editArgs)}
 				script = script.WithResponse([]core.LLMContentBlockInput{edit}).WithToolResult(edit.CallID, "", false)
-				check := core.LLMContentBlockInput{Kind: core.LLMContentBlockKindToolCall, CallID: "call_check_" + tag, ToolName: "check", Arguments: core.JSON(`{"targets":"suite/**"}`)}
+				targets := "suite/**"
+				if narrow {
+					targets += filter
+				}
+				checkArgs, err := json.Marshal(map[string]string{"targets": targets})
+				require.NoError(t, err)
+				check := core.LLMContentBlockInput{Kind: core.LLMContentBlockKindToolCall, CallID: "call_check_" + tag, ToolName: "check", Arguments: core.JSON(checkArgs)}
 				script = script.WithResponse([]core.LLMContentBlockInput{check}).WithToolResult(check.CallID, "", false)
 				script, err = script.WithResponse([]core.LLMContentBlockInput{{Kind: core.LLMContentBlockKindText, Text: "done " + tag}}).Sync(ctx)
 				require.NoError(t, err)
@@ -295,7 +311,13 @@ func (EngineSuite) TestCheckRunResultsAreReleased(ctx context.Context, t *testct
 		if run == nil {
 		run = func(tag string) {
 			t.Helper()
-			id, err := workspace(tag).AsWorkspace().Artifacts().ID(ctx)
+			artifacts := workspace(tag).AsWorkspace().Artifacts()
+			checks := 2 * items
+			if narrow {
+				artifacts = artifacts.FilterURI(filter)
+				checks = 2 * (items - 1)
+			}
+			id, err := artifacts.ID(ctx)
 			require.NoError(t, err)
 			vars := map[string]any{"id": id}
 			if kind == "module" {
@@ -317,7 +339,7 @@ func (EngineSuite) TestCheckRunResultsAreReleased(ctx context.Context, t *testct
 				Query:     `query($id: ID!) { node(id: $id) { ... on Artifacts { filterTypes(types: ["Check"]) { asChecks { sync { pass } } } } } }`,
 				Variables: vars,
 			}, &dagger.Response{Data: &res}))
-			require.Len(t, res.Node.FilterTypes.AsChecks, 2*items)
+			require.Len(t, res.Node.FilterTypes.AsChecks, checks)
 			passed := 0
 			for _, check := range res.Node.FilterTypes.AsChecks {
 				if check.Sync.Pass {
@@ -326,7 +348,7 @@ func (EngineSuite) TestCheckRunResultsAreReleased(ctx context.Context, t *testct
 			}
 			// c00 fails in each package, as some tests do while an agent
 			// works.
-			require.Equal(t, 2*items-2, passed)
+			require.Equal(t, checks-2, passed)
 		}
 		}
 
@@ -340,6 +362,24 @@ func (EngineSuite) TestCheckRunResultsAreReleased(ctx context.Context, t *testct
 		for i := range runs {
 			run(fmt.Sprintf("%s-%d", mode, i))
 			out.perRun = append(out.perRun, settled(t))
+			// EXPERIMENT (check-release-study): the owner scopes still
+			// holding results, and the clients, when one holds many.
+			var scopes struct {
+				List []string `json:"owner_scope_list"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(e.debugGet(ctx, t, outer, "/debug/dagql/ownership")), &scopes))
+			t.Logf("%s: after run %d, owner scopes: %s", mode, i+1, strings.Join(scopes.List, "; "))
+			for _, scope := range scopes.List {
+				var n int
+				if _, err := fmt.Sscanf(scope[strings.Index(scope, " edges=")+1:], "edges=%d", &n); err == nil && n >= 50 {
+					lifecycle := e.debugGet(ctx, t, outer, "/debug/client-lifecycle")
+					if len(lifecycle) > 6000 {
+						lifecycle = lifecycle[:6000]
+					}
+					t.Logf("%s: a scope holds %d results; client lifecycle: %s", mode, n, lifecycle)
+					break
+				}
+			}
 		}
 		out.after = out.perRun[len(out.perRun)-1]
 		var sites struct {
@@ -380,6 +420,9 @@ func (EngineSuite) TestCheckRunResultsAreReleased(ctx context.Context, t *testct
 	}
 
 	require.Len(t, names, items)
+	rootNarrow := session(t, "root-narrow", "root")
+	moduleNarrow := session(t, "module-narrow", "module")
+	agentNarrow := session(t, "agent-narrow", "agent")
 	hired := session(t, "hired", "hired")
 	agent := session(t, "agent", "agent")
 	cli := session(t, "root", "root")
@@ -389,5 +432,6 @@ func (EngineSuite) TestCheckRunResultsAreReleased(ctx context.Context, t *testct
 	e.debugGet(ctx, t, outer, "/debug/dagql/ownership?scoped_release=on")
 
 	perRun := func(g growth) float64 { return float64(g.after.Results-g.before.Results) / runs }
-	t.Logf("results added per run: hired=%.1f agent=%.1f module=%.1f root=%.1f module-off=%.1f", perRun(hired), perRun(agent), perRun(module), perRun(cli), perRun(off))
+	t.Logf("results added per run: root-narrow=%.1f module-narrow=%.1f agent-narrow=%.1f hired=%.1f agent=%.1f module=%.1f root=%.1f module-off=%.1f",
+		perRun(rootNarrow), perRun(moduleNarrow), perRun(agentNarrow), perRun(hired), perRun(agent), perRun(module), perRun(cli), perRun(off))
 }
