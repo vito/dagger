@@ -442,7 +442,7 @@ func (h *shellCallHandler) rejoinEngine(ctx, baseCtx context.Context, dag *dagge
 	if len(agents) == 0 {
 		return errors.New("the closed session left no agent records")
 	}
-	plan := appliedRestorePlan{rebuild: fe.EncodedIDForCallDigest}
+	plan := appliedRestorePlan{rebuild: fe.EncodedIDForCallDigest, named: fe.AgentHandlesNamedBy}
 	focus := old.TargetAgentID()
 	focusRestored := false
 	for _, a := range agents {
