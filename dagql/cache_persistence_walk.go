@@ -542,6 +542,7 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 			case frameKept:
 				result.frame, result.frameKept, result.keptFrame = frame, true, prev.frame
 				result.frameCarried, result.frameSettled = prev.frameCarried, true
+				result.inputsKept = next.recordInputs == prev.recordInputs
 			case frame != nil:
 				result.frame = frame.clone()
 				result.frameCarried = result.frame.ContentPreferred

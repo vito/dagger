@@ -541,6 +541,18 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		}
 		record := recordPrint(c.persistSeed, recordPartsPrint(c.persistSeed, frame, result.row.SelfPayload), links)
 		if result.frameKept && record != result.keptRecord {
+			if result.inputsKept {
+				// Nothing the cache keeps of the entry moved, and its
+				// record did: its value changed inside itself.
+				name := result.row.RecordType
+				if result.self != nil && result.self.Type() != nil {
+					name = result.self.Type().Name()
+				}
+				if snapshot.changedInside == nil {
+					snapshot.changedInside = map[string]int{}
+				}
+				snapshot.changedInside[name]++
+			}
 			// The record's other bytes moved, so its row is written, and
 			// the row holds the frame's JSON too: the frame is encoded
 			// after all, from a copy, as one not kept is.

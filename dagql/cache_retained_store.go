@@ -77,10 +77,13 @@ type retainedStore struct {
 	// what the cache's own store holds, and leftOut the roots the last save
 	// left out for good, for its log line. framesTooLarge are the entries
 	// it left out for their frames (maxSavedInlineCallBytes), for theirs.
+	// changedInside is the last save's count of values that changed inside
+	// themselves (persistStateSnapshot.changedInside).
 	mu             sync.Mutex
 	kept           persistKept
 	leftOut        []sharedResultID
 	framesTooLarge []sharedResultID
+	changedInside  map[string]int
 
 	wake      chan struct{}
 	quit      chan struct{}
@@ -348,6 +351,12 @@ func (c *Cache) saveRetained(ctx context.Context) error {
 		}
 	}
 	rs.kept = snapshot.next
+	rs.changedInside = snapshot.changedInside
+	if len(snapshot.changedInside) > 0 {
+		// A save encodes every live value because one can change inside
+		// itself with no write to its entry's record counted. These did.
+		slog.Warn("dagql retained store: values changed inside themselves, unseen by their entries", "byType", snapshot.changedInside)
+	}
 	if !slices.Equal(rs.framesTooLarge, snapshot.framesTooLarge) {
 		rs.framesTooLarge = snapshot.framesTooLarge
 		if err := snapshot.framesTooLargeErr(); err != nil {

@@ -84,6 +84,9 @@ type persistResultSnapshot struct {
 	keptFrame    uint64
 	frameCarried *ResultCallContentPreferred
 	frameSettled bool
+	// inputsKept says the entry's fields its record takes are as the
+	// database holds them (keptEntry.recordInputs).
+	inputsKept bool
 	// recordWritten says the write wrote the record: its bytes differed.
 	recordWritten bool
 }
@@ -164,6 +167,12 @@ type persistStateSnapshot struct {
 	writes uint64
 	// written is how many entries the save wrote, once it has committed.
 	written int
+	// changedInside counts, by the type of their values, the records whose
+	// bytes moved while everything the cache keeps of them said they
+	// hadn't: the entry's count of record writes, its fields the record
+	// takes, its dependencies and its frame (inputsKept, frameKept). Each
+	// is a value that changed inside itself, unseen by its entry.
+	changedInside map[string]int
 	// full is, while a test checks saves (testPersistFullSave), the
 	// snapshot of a full save taken in the save's last hold.
 	full *persistStateSnapshot

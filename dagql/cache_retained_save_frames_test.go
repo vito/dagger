@@ -83,9 +83,12 @@ func TestRetainedSaveEncodesOnlyFramesThatCanHaveChanged(t *testing.T) {
 	frames, _ = save()
 	require.Equal(t, map[sharedResultID]int{id(3): 1}, framesSaved)
 	require.Equal(t, 1, frames)
+	require.Equal(t, map[string]int{"RetainedCostObj": 1}, c.retained.changedInside,
+		"the save counts the value that changed with nothing its entry keeps saying so")
 	retainedFullSaveCheck(t, closure)
 	frames, _ = save()
 	require.Zero(t, frames, "the row was written: its frame is kept again")
+	require.Empty(t, c.retained.changedInside)
 
 	// A frame is replaced, as a taught content digest replaces it.
 	res := closure.results[5].cacheSharedResult()
@@ -97,6 +100,7 @@ func TestRetainedSaveEncodesOnlyFramesThatCanHaveChanged(t *testing.T) {
 	frames, _ = save()
 	require.Equal(t, map[sharedResultID]int{id(5): 1}, framesSaved)
 	require.Equal(t, 1, frames)
+	require.Empty(t, c.retained.changedInside, "a frame replaced is a write its entry counted")
 	retainedFullSaveCheck(t, closure)
 
 	// A frame gains, in place, the content-preferred digest computed for
