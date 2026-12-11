@@ -157,6 +157,15 @@ func setupDebugHandlers(addr string, eng *server.Server) error {
 			http.Error(rw, "conversation_detach must be on or off", http.StatusBadRequest)
 			return
 		}
+		// EXPERIMENT (check-release-study): ?claim_sites=on|off counts, from
+		// then on, where claims under a session's own scope are made.
+		switch req.URL.Query().Get("claim_sites") {
+		case "":
+		case "on":
+			dagql.SetSessionClaimSites(true)
+		case "off":
+			dagql.SetSessionClaimSites(false)
+		}
 		rw.Header().Set("Content-Type", "application/json")
 		enc := json.NewEncoder(rw)
 		enc.SetIndent("", "  ")

@@ -1486,10 +1486,13 @@ type DagqlOwnershipDebugSnapshot struct {
 	// lets go of the conversations it came from.
 	ConversationDetach bool `json:"conversation_detach"`
 	dagql.CacheDebugOwnership
+	// EXPERIMENT (check-release-study): where claims under a session's own
+	// scope were made, while counting is on (?claim_sites=on).
+	SessionClaimSites map[string]int `json:"session_claim_sites,omitempty"`
 }
 
 func (srv *Server) DagqlOwnershipDebugSnapshot() DagqlOwnershipDebugSnapshot {
-	out := DagqlOwnershipDebugSnapshot{ScopedResultRelease: ScopedResultRelease(), ConversationDetach: ConversationDetach()}
+	out := DagqlOwnershipDebugSnapshot{ScopedResultRelease: ScopedResultRelease(), ConversationDetach: ConversationDetach(), SessionClaimSites: dagql.SessionClaimSites()}
 	if srv.engineCache != nil {
 		out.CacheDebugOwnership = srv.engineCache.DebugOwnership()
 	}

@@ -969,6 +969,7 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 		return true, len(edges), nil
 	}
 	edges[shared.id] = struct{}{}
+	recordSessionClaimSite(ctx, shared) // EXPERIMENT (check-release-study)
 	if c.testAfterSessionResultRecord != nil {
 		c.testAfterSessionResultRecord()
 	}
