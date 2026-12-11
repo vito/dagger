@@ -6,6 +6,7 @@ package dagql
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"runtime"
 	"strings"
@@ -34,6 +35,27 @@ func SessionClaimSites() map[string]int {
 	sessionClaimSites.mu.Lock()
 	defer sessionClaimSites.mu.Unlock()
 	return maps.Clone(sessionClaimSites.counts)
+}
+
+// DebugOwnerScopes lists every session's owner scopes other than its own:
+// "<scope> edges=<n> pins=<n> releasePending=<bool>".
+func (c *Cache) DebugOwnerScopes() []string {
+	if c == nil {
+		return nil
+	}
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	var out []string
+	for sessionID, scopes := range c.sessionScopedResultIDs {
+		for scope, edges := range scopes {
+			pins, pending := 0, false
+			if pin := c.sessionScopePins[sessionID][scope]; pin != nil {
+				pins, pending = pin.count, pin.releasePending
+			}
+			out = append(out, fmt.Sprintf("%s edges=%d pins=%d releasePending=%t", scope, len(edges), pins, pending))
+		}
+	}
+	return out
 }
 
 func recordSessionClaimSite(ctx context.Context, shared *sharedResult) {
