@@ -325,18 +325,6 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 		// it is left out too, with all that owns it.
 		e.valid = false
 	}
-	// A frame's JSON writes a call the frame names inline once for every
-	// path to it, unless the save writes the call as its ID
-	// (ResultCall.savedForm). An entry whose frame would write more than
-	// maxSavedInlineCallBytes of those it writes out is left out as well,
-	// with all that owns it, and its frame is not read: the stored roots
-	// that own it are not there after a restart, and their calls run again,
-	// as they did before anything kept them.
-	frameTooLarge := !c.blobBacked && res.loadResultCall().savedInlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes
-	if frameTooLarge {
-		e.valid = false
-		rd.framesTooLarge = append(rd.framesTooLarge, id)
-	}
 	e.edgeAt = int32(len(rd.edges))
 	for depID := range c.ownedResultIDsLocked(res) {
 		rd.edges = append(rd.edges, depID)
@@ -446,6 +434,36 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 		return fmt.Errorf("persist result %d: %w", id, err)
 	}
 	next.recordWrites = payload.recordWrites
+	// A frame is replaced, never changed in place (entryFrame), and each
+	// replacement counts a write to the record (storeResultCall). So while
+	// the count is the one kept, the frame is the one the record row the
+	// database holds was encoded from: its JSON is what it was then, the
+	// fingerprint kept of it stands for it, and the save neither copies the
+	// frame nor encodes it again. The rows it names were checked then to be
+	// the entry's dependencies (checkSavedRecord), which are those kept too.
+	// The one thing a frame gains in place is the content-preferred digest
+	// computed for it (ResultCall.ContentPreferred), which its JSON carries:
+	// the frame is kept while it carries the one its JSON has.
+	frame := res.loadResultCall()
+	frameKept := !c.blobBacked && held && frame != nil && prev.frame != 0 &&
+		next.recordWrites == prev.recordWrites && next.deps == prev.deps &&
+		frame.carriedContentPreferred() == prev.frameCarried
+	if frameKept {
+		next.frame, next.frameCarried = prev.frame, prev.frameCarried
+	}
+	// A frame's JSON writes a call the frame names inline once for every
+	// path to it, unless the save writes the call as its ID
+	// (ResultCall.savedForm). An entry whose frame would write more than
+	// maxSavedInlineCallBytes of those it writes out is left out as well,
+	// with all that owns it, and its frame is not read: the stored roots
+	// that own it are not there after a restart, and their calls run again,
+	// as they did before anything kept them. A frame kept was not too large
+	// when it was encoded.
+	frameTooLarge := !c.blobBacked && !frameKept && frame.savedInlineCallBytes(maxSavedInlineCallBytes) > maxSavedInlineCallBytes
+	if frameTooLarge {
+		e.valid = false
+		rd.framesTooLarge = append(rd.framesTooLarge, id)
+	}
 	// A record held encoded is the one the database holds while its write
 	// count and the fields it takes haven't moved. A live value can change
 	// inside itself: it is encoded and compared.
@@ -519,8 +537,14 @@ func (c *Cache) readEntryLocked(rd *persistRead, id sharedResultID, res *sharedR
 			result.runRan = res.runRan
 			result.pendingOffers = offers
 			result.storedParts = res.storedPartsLocked()
-			if !frameTooLarge {
-				result.frame = res.loadResultCall().clone()
+			switch {
+			case frameTooLarge:
+			case frameKept:
+				result.frame, result.frameKept, result.keptFrame = frame, true, prev.frame
+				result.frameCarried, result.frameSettled = prev.frameCarried, true
+			case frame != nil:
+				result.frame = frame.clone()
+				result.frameCarried = result.frame.ContentPreferred
 			}
 			result.self = payload.self
 			result.isObject = payload.isObject

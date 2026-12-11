@@ -91,11 +91,20 @@ func (k *persistKept) empty() bool {
 // results row, of its record row with its snapshot links, and of each other
 // kind of its rows. recordWrites and recordInputs are the entry's count of
 // writes to its record and the fingerprint of its fields the record takes,
-// as they were when its record row was last written or read.
+// as they were when its record row was last written or read. frame is the
+// fingerprint of the frame's JSON in that record row (framePrint), when a
+// save of this process encoded it and it holds for as long as the frame
+// does, and 0 otherwise; frameCarried is the content-preferred digest that
+// JSON carries. While the count of writes, the entry's dependencies and the
+// digest its frame carries are those kept, the frame is the one the row was
+// encoded from and encodes to the same JSON, and a save doesn't encode it
+// again (readEntryLocked).
 type keptEntry struct {
 	id           sharedResultID
 	row          uint64
 	record       uint64
+	frame        uint64
+	frameCarried *ResultCallContentPreferred
 	recordInputs uint64
 	deps         uint64
 	classes      uint64
@@ -173,7 +182,18 @@ func resultRowPrint(seed maphash.Seed, row persistdb.MirrorResult) uint64 {
 // recordBytesPrint fingerprints an entry's record row: its call frame and
 // its self payload.
 func recordBytesPrint(seed maphash.Seed, callFrameJSON string, selfPayload []byte) uint64 {
-	return maphash.Comparable(seed, [2]uint64{maphash.String(seed, callFrameJSON), maphash.Bytes(seed, selfPayload)})
+	return recordPartsPrint(seed, framePrint(seed, callFrameJSON), selfPayload)
+}
+
+// framePrint fingerprints the call frame of an entry's record row.
+func framePrint(seed maphash.Seed, callFrameJSON string) uint64 {
+	return maphash.String(seed, callFrameJSON)
+}
+
+// recordPartsPrint is recordBytesPrint from the frame's own fingerprint
+// (framePrint): for a record whose frame a save didn't encode again.
+func recordPartsPrint(seed maphash.Seed, frame uint64, selfPayload []byte) uint64 {
+	return maphash.Comparable(seed, [2]uint64{frame, maphash.Bytes(seed, selfPayload)})
 }
 
 // recordPrint fingerprints an entry's record row, from recordBytesPrint, with

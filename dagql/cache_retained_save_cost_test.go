@@ -71,6 +71,7 @@ func init() {
 // retainedCostClosure is a retained closure for the cost of a save of it:
 // one retained root that owns a chain of entries live values.
 type retainedCostClosure struct {
+	path    string
 	ctx     context.Context
 	c       *Cache
 	srv     *Server
@@ -97,7 +98,7 @@ func newRetainedCostClosure(tb testing.TB, entries, recipeDepth int) *retainedCo
 	srv.InstallObject(NewClass(srv, ClassOpts[*retainedCostObj]{}))
 	ctx = srvToContext(ContextWithCache(ctx, c), srv)
 
-	closure := &retainedCostClosure{ctx: ctx, c: c, srv: srv, session: currentEntryTestSession(ctx, c, "source")}
+	closure := &retainedCostClosure{path: path, ctx: ctx, c: c, srv: srv, session: currentEntryTestSession(ctx, c, "source")}
 	var prev AnyResult
 	for i := range entries {
 		closure.add(tb, fmt.Sprintf("retained-cost-%d", i), recipeDepth, prev)

@@ -250,20 +250,14 @@ func (c *Cache) encodePersistedResultRow(ctx context.Context, resultSnapshot *pe
 		return fmt.Errorf("persist result %d payload: %w", resultSnapshot.resultID, err)
 	}
 	switch {
+	case resultSnapshot.frameKept:
+		// The frame's JSON is the one the database holds (readEntryLocked):
+		// it is encoded only if the record's other bytes moved, for the row
+		// then written (applyPersistStateSnapshot).
 	case resultSnapshot.frame != nil:
-		written := resultSnapshot.frame
-		if !c.blobBacked {
-			// A call an argument names inline is written as its ID. A
-			// blob-backed cache's frames are a bundle's, which write none.
-			if written, err = written.savedForm(ctx); err != nil {
-				return fmt.Errorf("persist result %d call frame: %w", resultSnapshot.resultID, err)
-			}
+		if resultSnapshot.row.CallFrameJSON, resultSnapshot.frameSettled, err = c.savedFrameJSON(ctx, resultSnapshot.resultID, resultSnapshot.frame); err != nil {
+			return err
 		}
-		callFrameJSON, err := json.Marshal(written)
-		if err != nil {
-			return fmt.Errorf("persist result %d call frame JSON: %w", resultSnapshot.resultID, err)
-		}
-		resultSnapshot.row.CallFrameJSON = string(callFrameJSON)
 	case resultSnapshot.stored.holdsFrame():
 		// A frame held in the body is written out as it is held: the JSON
 		// the frame itself encodes to (storedBody.withFrame).
@@ -284,6 +278,33 @@ func (c *Cache) encodePersistedResultRow(ctx context.Context, resultSnapshot *pe
 		}
 	}
 	return nil
+}
+
+// savedFrameJSON returns the JSON a save writes for frame, a copy of the
+// frame of the entry numbered id, and whether it is settled: whether the
+// frame it was copied from encodes to the same JSON for as long as it
+// carries the content-preferred digest the copy has. One that writes a call
+// nested is not: that call's frames gain digests of their own, which the
+// JSON carries too. A call written as its ID carries none (savedForm).
+func (c *Cache) savedFrameJSON(ctx context.Context, id sharedResultID, frame *ResultCall) (_ string, settled bool, _ error) {
+	if c.testSavedFrame != nil {
+		c.testSavedFrame(id)
+	}
+	written := frame
+	if !c.blobBacked {
+		// A call an argument names inline is written as its ID. A
+		// blob-backed cache's frames are a bundle's, which write none.
+		var err error
+		if written, err = written.savedForm(ctx); err != nil {
+			return "", false, fmt.Errorf("persist result %d call frame: %w", id, err)
+		}
+		settled = written.inlineCalls(func(*ResultCall, *ResultCallLiteral) bool { return false })
+	}
+	callFrameJSON, err := json.Marshal(written)
+	if err != nil {
+		return "", false, fmt.Errorf("persist result %d call frame JSON: %w", id, err)
+	}
+	return string(callFrameJSON), settled, nil
 }
 
 // checkSavedRecord checks a record an engine's save is about to write as the
@@ -314,12 +335,23 @@ func checkSavedRecord(result *persistResultSnapshot, encoding *PersistedResultEn
 		// A frame held in a stored body is a blob-backed cache's.
 		return nil
 	}
-	_, err := VisitEncodedReferences(PersistedRecord{
+	record := PersistedRecord{
 		ResultID:      uint64(result.resultID),
 		Envelope:      env,
 		Call:          frame,
 		SnapshotLinks: encoding.SnapshotLinks,
-	}, func(ref *PersistedRef) error {
+	}
+	visit := VisitEncodedReferences
+	if result.frameKept {
+		// The rows the frame names were checked when it was encoded,
+		// against the dependencies the entry still has (readEntryLocked):
+		// only the payload's are checked again.
+		visit = func(rec PersistedRecord, visit PersistedRefVisitor) (PersistedRecord, error) {
+			_, _, err := visitEncodedPayloadReferences(rec, visit)
+			return PersistedRecord{}, err
+		}
+	}
+	_, err := visit(record, func(ref *PersistedRef) error {
 		if ref.RecipeID != nil {
 			return nil
 		}
@@ -503,8 +535,34 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		for _, row := range result.resultSnapshotLinks {
 			links.add(rowPrint(c.persistSeed, row))
 		}
-		record := recordPrint(c.persistSeed, recordBytesPrint(c.persistSeed, result.row.CallFrameJSON, result.row.SelfPayload), links)
-		snapshot.next.entries[result.kept].record = record
+		frame := result.keptFrame
+		if !result.frameKept {
+			frame = framePrint(c.persistSeed, result.row.CallFrameJSON)
+		}
+		record := recordPrint(c.persistSeed, recordPartsPrint(c.persistSeed, frame, result.row.SelfPayload), links)
+		if result.frameKept && record != result.keptRecord {
+			// The record's other bytes moved, so its row is written, and
+			// the row holds the frame's JSON too: the frame is encoded
+			// after all, from a copy, as one not kept is.
+			written := result.frame.clone()
+			callFrameJSON, settled, err := c.savedFrameJSON(ctx, result.resultID, written)
+			if err != nil {
+				refuse(result, err)
+				continue
+			}
+			result.row.CallFrameJSON = callFrameJSON
+			result.frameCarried, result.frameSettled = written.ContentPreferred, settled
+			frame = framePrint(c.persistSeed, callFrameJSON)
+			record = recordPrint(c.persistSeed, recordPartsPrint(c.persistSeed, frame, result.row.SelfPayload), links)
+		}
+		kept := &snapshot.next.entries[result.kept]
+		kept.record = record
+		// The frame's fingerprint is kept only if it holds for as long as
+		// the frame carries what its JSON does (savedFrameJSON).
+		kept.frame, kept.frameCarried = 0, nil
+		if result.frameSettled {
+			kept.frame, kept.frameCarried = frame, result.frameCarried
+		}
 		if !result.held || record != result.keptRecord {
 			result.recordWritten = true
 			if err := q.UpsertMirrorResultRecord(ctx, result.row); err != nil {

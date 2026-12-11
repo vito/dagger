@@ -3025,6 +3025,9 @@ type Cache struct {
 	// egraphMu let go, before the save reads again what writers noted.
 	testPersistRead   func()
 	testPersistWalked func()
+	// testSavedFrame runs each time a save puts an entry's frame in the
+	// form it writes (savedFrameJSON).
+	testSavedFrame func(sharedResultID)
 
 	// testRecordPayloadPreparing runs as a merge starts preparing the
 	// record of an ordinal with its payload; an error refuses that record.

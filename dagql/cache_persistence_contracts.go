@@ -73,6 +73,17 @@ type persistResultSnapshot struct {
 	kept       int
 	held       bool
 	keptRecord uint64
+	// frameKept says frame is the one the record row the database holds
+	// was encoded from (readEntryLocked), and not a copy: the save doesn't
+	// encode it again, and keptFrame is the fingerprint of its JSON there.
+	// frameCarried is the content-preferred digest the frame's JSON
+	// carries, and frameSettled says, once the save has encoded the frame,
+	// that the JSON holds for as long as the frame carries that digest
+	// (savedFrameJSON).
+	frameKept    bool
+	keptFrame    uint64
+	frameCarried *ResultCallContentPreferred
+	frameSettled bool
 	// recordWritten says the write wrote the record: its bytes differed.
 	recordWritten bool
 }
