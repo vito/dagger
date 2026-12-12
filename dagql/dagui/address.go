@@ -238,8 +238,19 @@ func ConstantDimensions(names []string) []string {
 // dimension (dag://?check=go/test-all) and ones that name it by module and
 // name columns (dag+check://?module=go&name=test-all, dagger/dagger#15177).
 func ParseAddress(name string) (*Address, bool) {
+	// Matrix identities put their name and dimensions after '#'. Parse
+	// those separately, so the fragment is not mistaken for a path and
+	// collection keys still reach the shared table model.
+	base, fragment, matrix := strings.Cut(name, "#")
 	// Keys can hold URLs: split the query off before the scheme.
-	rest, query, _ := strings.Cut(name, "?")
+	rest, query, _ := strings.Cut(base, "?")
+	matrixName := ""
+	if matrix {
+		matrixName, query, _ = strings.Cut(fragment, "&")
+		if matrixName == "" {
+			return nil, false
+		}
+	}
 	scheme, rest, ok := strings.Cut(rest, "://")
 	if !ok || (scheme != "dag" && !strings.HasPrefix(scheme, "dag+")) {
 		return nil, false
@@ -265,6 +276,9 @@ func ParseAddress(name string) (*Address, bool) {
 		rest = path
 	}
 	addr.Path = strings.ReplaceAll(rest, ":", "/")
+	if matrix {
+		addr.Path = matrixName
+	}
 
 	typeKey := -1
 	if addr.Path == "" {

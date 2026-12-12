@@ -291,15 +291,14 @@ main = true
 		// generator again, and suggests itself again.
 		{
 			Name:     "generate-fail-rerun",
-			Function: "--by-viztest",
-			Args:     []string{"--name=generateFail"},
+			Function: "dag://#Viztest.generateFail",
 			Generate: true,
 			Fail:     true,
 			FuzzyTest: func(t *testctx.T, out string) {
-				require.Contains(t, out, "✘ generate-fail ")
+				require.Contains(t, out, "✘ Viztest.generateFail ")
 				require.Contains(t, out, "boom")
-				require.Contains(t, out, "\n  dagger generate --by-viztest --name=generateFail\n")
-				require.Equal(t, []string{"dagger generate --by-viztest --name=generateFail"},
+				require.Contains(t, out, "\n  dagger generate 'dag://#Viztest.generateFail'\n")
+				require.Equal(t, []string{"dagger generate 'dag://#Viztest.generateFail'"},
 					goldenRerunCommands(t, "testdata/TestTelemetry/TestGolden/generate-fail"),
 					"generate-fail must suggest the command this example runs")
 			},
@@ -308,11 +307,11 @@ main = true
 		// generate-fail-agent), and every report that can't name flags.
 		{
 			Name:     "generate-fail-rerun-address",
-			Function: "dag://?name=generateFail",
+			Function: "dag://#Viztest.generateFail",
 			Generate: true,
 			Fail:     true,
 			FuzzyTest: func(t *testctx.T, out string) {
-				require.Contains(t, out, "✘ generate-fail ")
+				require.Contains(t, out, "✘ Viztest.generateFail ")
 				require.Contains(t, out, "boom")
 			},
 		},
