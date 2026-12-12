@@ -312,7 +312,7 @@ func prepareCheckRerunCommands(ctx context.Context, dag *dagger.Client, ws *core
 	if len(generatorPaths) == 0 {
 		return
 	}
-	generators, err := commandArtifactTargets(ctx, dag, generateCmd, ws.Artifacts(core.WorkspaceArtifactsOpts{Include: generatorPaths}))
+	generators, err := commandArtifactTargets(ctx, dag, ws, generateCmd, ws.Artifacts(core.WorkspaceArtifactsOpts{Include: generatorPaths}))
 	if err != nil {
 		slog.Debug("failed to name the generators to re-run", "error", err)
 		return
