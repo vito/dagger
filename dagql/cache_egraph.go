@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/dagger/dagger/dagql/call"
@@ -1056,13 +1057,37 @@ func (c *Cache) removeResultDigestsLocked(resID sharedResultID, outputEqClasses 
 	delete(c.broadlyIndexedResults, resID)
 }
 
-// A stored operation such as __rebindState also reads the fields of its
-// object arguments. Distinguish the handles locally, not in the recipe.
+// Stored operations can read objects passed directly (__rebindState) or
+// inside an input like __withField's value.node. Distinguish each handle
+// at its argument path locally, not in the recipe.
 func (frame *ResultCall) storedArgumentIDs() string {
-	var ids string
+	var ids []byte
+	var path [64]byte
 	for i, arg := range frame.Args {
-		if arg != nil && arg.Value != nil && arg.Value.ResultRef != nil {
-			ids += fmt.Sprintf(":%d=%d", i, arg.Value.ResultRef.ResultID)
+		if arg != nil {
+			ids = appendStoredArgumentIDs(ids, strconv.AppendInt(path[:0], int64(i), 10), arg.Value)
+		}
+	}
+	return string(ids)
+}
+
+func appendStoredArgumentIDs(ids, path []byte, lit *ResultCallLiteral) []byte {
+	if lit == nil {
+		return ids
+	}
+	if lit.ResultRef != nil {
+		ids = append(ids, ':')
+		ids = append(ids, path...)
+		return strconv.AppendUint(append(ids, '='), lit.ResultRef.ResultID, 10)
+	}
+	for i, item := range lit.ListItems {
+		child := strconv.AppendInt(append(path, '['), int64(i), 10)
+		ids = appendStoredArgumentIDs(ids, append(child, ']'), item)
+	}
+	for _, field := range lit.ObjectFields {
+		if field != nil {
+			child := strconv.AppendQuote(append(path, '.'), field.Name)
+			ids = appendStoredArgumentIDs(ids, child, field.Value)
 		}
 	}
 	return ids

@@ -509,6 +509,33 @@ func TestModuleObjectExpiredStateSelectors(t *testing.T) {
 	}
 }
 
+func TestModuleObjectWithFieldRepublishedObjectValue(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("holder")
+	shape := f.batchType(ctx)
+	target, err := dagql.NewObjectResultForCall(shape, f.dag, moduleObjectTestSyntheticCall("target", shape))
+	require.NoError(t, err)
+	attached, err := f.cache.AttachResult(ctx, "holder", f.dag, target)
+	require.NoError(t, err)
+	for _, message := range []string{"one", "two"} {
+		previous := f.publishExpired(ctx, shape, map[string]any{"other": message})
+		val, err := stateValueInput(previous)
+		require.NoError(t, err)
+		var result dagql.ObjectResult[*ModuleObject]
+		require.NoError(t, f.dag.Select(ctx, attached.(dagql.AnyObjectResult), &result, dagql.Selector{
+			Field: withModuleObjectFieldName,
+			Args: []dagql.NamedInput{
+				{Name: "name", Value: dagql.String("extra")},
+				{Name: "value", Value: val},
+			},
+		}))
+		stored, ok := result.Self().Fields["extra"].(dagql.AnyResult)
+		require.True(t, ok)
+		require.Equal(t, resultID(t, previous), resultID(t, stored))
+	}
+}
+
 func TestModuleObjectRebindRepublishedPrevious(t *testing.T) {
 	t.Parallel()
 	f := newModuleOwnershipTest(t)

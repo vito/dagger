@@ -47,6 +47,29 @@ func (s *callScopesTest) expiresAt(res AnyResult) int64 {
 	return res.cacheSharedResult().expiresAtUnix
 }
 
+func TestStoredArgumentIDsIncludeNestedPaths(t *testing.T) {
+	t.Parallel()
+	ref := func(id uint64) *ResultCallLiteral {
+		return &ResultCallLiteral{Kind: ResultCallLiteralKindResultRef, ResultRef: &ResultCallRef{ResultID: id}}
+	}
+	key := func(field string, items ...*ResultCallLiteral) string {
+		list := &ResultCallLiteral{Kind: ResultCallLiteralKindList, ListItems: items}
+		value := &ResultCallLiteral{Kind: ResultCallLiteralKindObject, ObjectFields: []*ResultCallArg{{Name: field, Value: list}}}
+		frame := &ResultCall{Args: []*ResultCallArg{{Name: "value", Value: value}}}
+		return frame.storedArgumentIDs()
+	}
+
+	scalar := &ResultCallLiteral{Kind: ResultCallLiteralKindString, StringValue: "scalar"}
+	require.Empty(t, key("items", scalar))
+	original := key("items", ref(7), ref(8))
+	require.NotEmpty(t, original)
+	require.Equal(t, original, key("items", ref(7), ref(8), scalar))
+	require.NotEqual(t, original, key("items", ref(9), ref(8)))
+	require.NotEqual(t, original, key("items", ref(7), ref(9)))
+	require.NotEqual(t, original, key("others", ref(7), ref(8)))
+	require.NotEqual(t, original, key("items", scalar, ref(7), ref(8)))
+}
+
 func TestInlineFieldRetentionOnExpiredReceiver(t *testing.T) {
 	s := newCallScopesTest(t)
 	parent := s.call(s.ctx, "parent", false, false, 0, func(ctx context.Context) (AnyResult, error) {
