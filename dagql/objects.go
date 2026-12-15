@@ -620,6 +620,8 @@ func scopeDynamicInputs(ctx context.Context, srv *Server, scope ResultScope, spe
 	return nil
 }
 
+type storedArgumentKey struct{}
+
 func prepareSelectorInputs(ctx context.Context, srv *Server, spec *FieldSpec, view call.View, selectorArgs []NamedInput) (map[string]Input, []*ResultCallArg, error) {
 	inputArgs := make(map[string]Input, len(selectorArgs))
 	frameArgs := make([]*ResultCallArg, 0, len(selectorArgs))
@@ -648,7 +650,11 @@ func prepareSelectorInputs(ctx context.Context, srv *Server, spec *FieldSpec, vi
 				namedInput.Value = updated
 			}
 			inputArgs[argSpec.Name] = namedInput.Value
-			frameArg, err := resultCallArgFromInput(ctx, argSpec.Name, namedInput.Value, argSpec.Sensitive)
+			argCtx := ctx
+			if argSpec.PreserveHandles {
+				argCtx = context.WithValue(ctx, storedArgumentKey{}, true)
+			}
+			frameArg, err := resultCallArgFromInput(argCtx, argSpec.Name, namedInput.Value, argSpec.Sensitive)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1323,6 +1329,11 @@ type InputSpec struct {
 	// object only to expose its type's methods as tools, so restoring the
 	// conversation must not re-run the call that produced that object.
 	LazyRef bool
+
+	// PreserveHandles keeps the supplied result IDs, including nested ones,
+	// in the selector's call frame. A stored field that uses those IDs in
+	// its local key must also resolve them with LoadStoredHandle.
+	PreserveHandles bool
 
 	// Volatile marks an argument whose value goes to the resolver but never
 	// into the call: not its cache identity, its ID, or its telemetry. Calls

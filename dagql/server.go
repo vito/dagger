@@ -1559,7 +1559,20 @@ func beginLoadTypeCacheOperation(ctx context.Context, id *call.ID) (*Cache, cach
 	return cache, cacheOp, clientMetadata.SessionID, nil
 }
 
-func (s *Server) LoadType(ctx context.Context, id *call.ID) (ret AnyResult, rerr error) {
+func (s *Server) LoadType(ctx context.Context, id *call.ID) (AnyResult, error) {
+	return s.loadType(ctx, id, sharedResultLookupCanonicalEquivalentForSession)
+}
+
+// LoadStoredHandle resolves the exact publication named by a stored value,
+// with the same session, resource and type checks as LoadType.
+func (s *Server) LoadStoredHandle(ctx context.Context, id *call.ID) (AnyResult, error) {
+	if id == nil || !id.IsHandle() {
+		return nil, fmt.Errorf("load stored handle: expected a handle ID")
+	}
+	return s.loadType(ctx, id, sharedResultLookupExactForSession)
+}
+
+func (s *Server) loadType(ctx context.Context, id *call.ID, mode sharedResultLookupMode) (ret AnyResult, rerr error) {
 	ctx = srvToContext(ctx, s)
 	if id == nil {
 		return nil, fmt.Errorf("load type: nil ID")
@@ -1568,7 +1581,7 @@ func (s *Server) LoadType(ctx context.Context, id *call.ID) (ret AnyResult, rerr
 		return nil, fmt.Errorf("load type: invalid recipe ID")
 	}
 	if c := s.canonical; c != nil {
-		return c.LoadType(ctx, id)
+		return c.loadType(ctx, id, mode)
 	}
 
 	leaseCtx, release, err := withOperationLease(ctx)
@@ -1593,7 +1606,7 @@ func (s *Server) LoadType(ctx context.Context, id *call.ID) (ret AnyResult, rerr
 		}
 	}()
 	if id.IsHandle() {
-		res, err := cache.loadResultByResultID(ctx, sessionID, s, id.EngineResultID())
+		res, err := cache.loadResultByResultIDWithMode(ctx, sessionID, s, id.EngineResultID(), mode)
 		if err != nil {
 			return nil, err
 		}

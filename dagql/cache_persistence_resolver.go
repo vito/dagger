@@ -17,6 +17,9 @@ const (
 	// the result whenever no canonical candidate passed the session filter,
 	// omitting the resource checks that request and digest lookups enforce.
 	sharedResultLookupCanonicalEquivalentForSession
+	// Stored arguments name a specific publication, even after its TTL.
+	// Unlike sessionless persistence reads, they must check the session's resources.
+	sharedResultLookupExactForSession
 )
 
 func (c *Cache) PersistedSnapshotLinksByResultID(ctx context.Context, resultID uint64) ([]PersistedSnapshotRefLink, error) {
@@ -71,7 +74,7 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 		return sharedResultLookup{}, fmt.Errorf("resolve result: zero result ID")
 	}
 	if mode != sharedResultLookupExact && sessionID == "" {
-		return sharedResultLookup{}, fmt.Errorf("resolve result %d: canonical equivalent lookup requires session ID", resultID)
+		return sharedResultLookup{}, fmt.Errorf("resolve result %d: lookup requires session ID", resultID)
 	}
 	if sessionID == "" {
 		// A decode under a load that read its graph (graphReads) finds the
@@ -121,7 +124,7 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 	if c.testInResultIDLookup != nil {
 		c.testInResultIDLookup(res)
 	}
-	if mode != sharedResultLookupExact {
+	if mode == sharedResultLookupCanonicalEquivalent || mode == sharedResultLookupCanonicalEquivalentForSession {
 		// Require clean attachment, as publication adoption does: without it
 		// the canonicalization can redirect an ID load onto a sibling whose
 		// attachment is still open or has failed, and the load then inherits
@@ -129,7 +132,7 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 		// exact result it asked for is settled and healthy.
 		res = c.canonicalEquivalentSharedResultLocked(sessionID, res, time.Now().Unix(), true)
 	}
-	if mode == sharedResultLookupCanonicalEquivalentForSession &&
+	if (mode == sharedResultLookupCanonicalEquivalentForSession || mode == sharedResultLookupExactForSession) &&
 		!c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
 		return sharedResultLookup{}, fmt.Errorf("resolve result %d: session %q has not bound the session resources this result requires", resultID, sessionID)
 	}
@@ -156,7 +159,10 @@ func (c *Cache) loadResultByResultID(ctx context.Context, sessionID string, dag 
 	if sessionID != "" {
 		mode = sharedResultLookupCanonicalEquivalentForSession
 	}
+	return c.loadResultByResultIDWithMode(ctx, sessionID, dag, resultID, mode)
+}
 
+func (c *Cache) loadResultByResultIDWithMode(ctx context.Context, sessionID string, dag *Server, resultID uint64, mode sharedResultLookupMode) (AnyResult, error) {
 	lookup, err := c.sharedResultByResultID(ctx, sessionID, sharedResultID(resultID), mode)
 	if err != nil {
 		return nil, err
@@ -234,17 +240,12 @@ func (c *Cache) loadResultCallByResultID(ctx context.Context, sessionID string, 
 	return frame.clone(), nil
 }
 
-func (c *Cache) resultCallRefByResultID(ctx context.Context, sessionID string, resultID uint64) (*ResultCallRef, error) {
+func (c *Cache) resultCallRefByResultID(ctx context.Context, sessionID string, resultID uint64, mode sharedResultLookupMode) (*ResultCallRef, error) {
 	op, err := c.beginSessionOperation(sessionID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve result %d call ref: %w", resultID, err)
 	}
-	lookup, lookupErr := c.sharedResultByResultID(
-		ctx,
-		sessionID,
-		sharedResultID(resultID),
-		sharedResultLookupCanonicalEquivalent,
-	)
+	lookup, lookupErr := c.sharedResultByResultID(ctx, sessionID, sharedResultID(resultID), mode)
 	var ref *ResultCallRef
 	if lookupErr == nil {
 		frame := lookup.res.loadResultCall()

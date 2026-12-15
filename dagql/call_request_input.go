@@ -116,7 +116,11 @@ func resultCallRefFromIDInput(ctx context.Context, id *call.ID, memo recipeCallM
 	if err != nil {
 		return nil, fmt.Errorf("resolve ID input %q: current dagql cache: %w", idInputDebugString(id), err)
 	}
-	ref, err := cache.resultCallRefByResultID(ctx, clientMetadata.SessionID, id.EngineResultID())
+	mode := sharedResultLookupCanonicalEquivalent
+	if stored, _ := ctx.Value(storedArgumentKey{}).(bool); stored {
+		mode = sharedResultLookupExactForSession
+	}
+	ref, err := cache.resultCallRefByResultID(ctx, clientMetadata.SessionID, id.EngineResultID(), mode)
 	if err != nil {
 		return nil, fmt.Errorf("resolve ID input %q: %w", idInputDebugString(id), err)
 	}

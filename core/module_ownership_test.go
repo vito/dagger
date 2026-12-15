@@ -518,22 +518,92 @@ func TestModuleObjectWithFieldRepublishedObjectValue(t *testing.T) {
 	require.NoError(t, err)
 	attached, err := f.cache.AttachResult(ctx, "holder", f.dag, target)
 	require.NoError(t, err)
-	for _, message := range []string{"one", "two"} {
-		previous := f.publishExpired(ctx, shape, map[string]any{"other": message})
+	store := func(name string, previous dagql.AnyResult) uint64 {
+		t.Helper()
 		val, err := stateValueInput(previous)
 		require.NoError(t, err)
 		var result dagql.ObjectResult[*ModuleObject]
 		require.NoError(t, f.dag.Select(ctx, attached.(dagql.AnyObjectResult), &result, dagql.Selector{
 			Field: withModuleObjectFieldName,
 			Args: []dagql.NamedInput{
-				{Name: "name", Value: dagql.String("extra")},
+				{Name: "name", Value: dagql.String(name)},
 				{Name: "value", Value: val},
 			},
 		}))
-		stored, ok := result.Self().Fields["extra"].(dagql.AnyResult)
+		stored, ok := result.Self().Fields[name].(dagql.AnyResult)
 		require.True(t, ok)
-		require.Equal(t, resultID(t, previous), resultID(t, stored))
+		return resultID(t, stored)
 	}
+	for _, message := range []string{"one", "two"} {
+		previous := f.publishExpired(ctx, shape, map[string]any{"other": message})
+		require.Equal(t, resultID(t, previous), store("extra", previous))
+	}
+
+	// A is still held when B becomes the live publication of the same recipe.
+	frame := moduleObjectTestSyntheticCall("batch", shape)
+	publish := func(message string, ttl int64) dagql.AnyResult {
+		t.Helper()
+		req := &dagql.CallRequest{ResultCall: frame, TTL: ttl}
+		published, err := f.cache.GetOrInitCall(ctx, "holder", f.dag, req, func(ctx context.Context) (dagql.AnyResult, error) {
+			return dagql.NewObjectResultForCall(&ModuleObject{
+				Module: shape.Module, TypeDef: shape.TypeDef, Fields: map[string]any{"other": message},
+			}, f.dag, frame)
+		})
+		require.NoError(t, err)
+		return published
+	}
+	a := publish("A", 1)
+	first := store("extra", a)
+	time.Sleep(1100 * time.Millisecond)
+	b := publish("B", 3600)
+	aID, bID := resultID(t, a), resultID(t, b)
+	require.NotEqual(t, aID, bID)
+	require.Equal(t, []uint64{aID, bID, aID}, []uint64{first, store("extra", b), store("extra", a)})
+	// A fresh field must attach A even without a cached setter result.
+	require.Equal(t, aID, store("fresh", a))
+
+	// Ordinary ID loads still select the live publication.
+	id, err := a.ID()
+	require.NoError(t, err)
+	live, err := f.dag.LoadType(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, bID, resultID(t, live))
+}
+
+func TestModuleObjectWithFieldRequiresNodeResources(t *testing.T) {
+	t.Parallel()
+	f := newModuleOwnershipTest(t)
+	ctx := f.session("holder")
+	shape := f.batchType(ctx)
+	node, err := dagql.NewObjectResultForCall(shape, f.dag, moduleObjectTestSyntheticCall("node", shape))
+	require.NoError(t, err)
+	handle := dagql.SessionResourceHandle(digest.FromString("node-resource"))
+	node, err = node.WithSessionResourceHandle(ctx, handle)
+	require.NoError(t, err)
+	stored, err := f.cache.AttachResult(ctx, "holder", f.dag, node)
+	require.NoError(t, err)
+	id, err := stored.ID()
+	require.NoError(t, err)
+	other := f.session("other")
+	_, err = f.dag.LoadStoredHandle(other, id)
+	require.ErrorContains(t, err, "has not bound the session resources")
+
+	target := f.publishExpired(ctx, shape, nil)
+	val, err := stateValueInput(map[string]any{"nodes": []any{stored}})
+	require.NoError(t, err)
+	sel := dagql.Selector{
+		Field: withModuleObjectFieldName,
+		Args: []dagql.NamedInput{
+			{Name: "name", Value: dagql.String("extra")},
+			{Name: "value", Value: val},
+		},
+	}
+	var result dagql.ObjectResult[*ModuleObject]
+	require.ErrorContains(t, f.dag.Select(other, target, &result, sel), "has not bound the session resources")
+	require.NoError(t, f.cache.BindSessionResource(other, "other", "other", handle, true))
+	require.NoError(t, f.dag.Select(other, target, &result, sel))
+	items := result.Self().Fields["extra"].(map[string]any)["nodes"].([]any)
+	require.Equal(t, id.EngineResultID(), resultID(t, items[0].(dagql.AnyResult)))
 }
 
 func TestModuleObjectRebindRepublishedPrevious(t *testing.T) {
