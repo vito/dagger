@@ -1572,6 +1572,16 @@ func (s *Server) LoadStoredHandle(ctx context.Context, id *call.ID) (AnyResult, 
 	return s.loadType(ctx, id, sharedResultLookupExactForSession)
 }
 
+// LoadStoredObject is LoadStoredHandle for object references. It returns the
+// source object: a view, if requested, must be applied to that publication.
+func (s *Server) LoadStoredObject(ctx context.Context, id *call.ID) (AnyObjectResult, error) {
+	res, err := s.LoadStoredHandle(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return s.toSelectable(ctx, res)
+}
+
 func (s *Server) loadType(ctx context.Context, id *call.ID, mode sharedResultLookupMode) (ret AnyResult, rerr error) {
 	ctx = srvToContext(ctx, s)
 	if id == nil {

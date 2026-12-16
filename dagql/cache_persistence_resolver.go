@@ -64,6 +64,24 @@ type sharedResultLookup struct {
 	trackedCount       int
 }
 
+// selectHandleLocked is the substitution boundary for both ID lookups and
+// resolvers returning an existing result. Ordinary evaluation may reuse a
+// live equivalent. A reference in stored state names the row itself, not
+// another evaluation of its recipe. The ForSession modes check resources on
+// the selected row. The caller holds egraphMu.
+func (c *Cache) selectHandleLocked(sessionID string, res *sharedResult, mode sharedResultLookupMode) (*sharedResult, error) {
+	if mode == sharedResultLookupCanonicalEquivalent || mode == sharedResultLookupCanonicalEquivalentForSession {
+		// Don't redirect a settled result onto a sibling whose dependency
+		// attachment is still open or has failed.
+		res = c.canonicalEquivalentSharedResultLocked(sessionID, res, time.Now().Unix(), true)
+	}
+	if (mode == sharedResultLookupCanonicalEquivalentForSession || mode == sharedResultLookupExactForSession) &&
+		!c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
+		return nil, fmt.Errorf("resolve result %d: session %q has not bound the session resources this result requires", res.id, sessionID)
+	}
+	return res, nil
+}
+
 // sharedResultByResultID resolves resultID for sessionID under the given
 // lookup mode.
 func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, resultID sharedResultID, mode sharedResultLookupMode) (sharedResultLookup, error) {
@@ -124,17 +142,9 @@ func (c *Cache) sharedResultByResultID(ctx context.Context, sessionID string, re
 	if c.testInResultIDLookup != nil {
 		c.testInResultIDLookup(res)
 	}
-	if mode == sharedResultLookupCanonicalEquivalent || mode == sharedResultLookupCanonicalEquivalentForSession {
-		// Require clean attachment, as publication adoption does: without it
-		// the canonicalization can redirect an ID load onto a sibling whose
-		// attachment is still open or has failed, and the load then inherits
-		// that sibling's barrier wait or attachment error even though the
-		// exact result it asked for is settled and healthy.
-		res = c.canonicalEquivalentSharedResultLocked(sessionID, res, time.Now().Unix(), true)
-	}
-	if (mode == sharedResultLookupCanonicalEquivalentForSession || mode == sharedResultLookupExactForSession) &&
-		!c.sessionSatisfiesResourceRequirementsLocked(sessionID, res) {
-		return sharedResultLookup{}, fmt.Errorf("resolve result %d: session %q has not bound the session resources this result requires", resultID, sessionID)
+	res, err := c.selectHandleLocked(sessionID, res, mode)
+	if err != nil {
+		return sharedResultLookup{}, err
 	}
 	// Captured inside the same critical section as the requirement pre-check
 	// above, for the same reason lookupCacheForRequest captures before its

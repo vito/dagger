@@ -27,8 +27,6 @@ type loadedIfaceImpl struct {
 	valType ModType
 }
 
-var _ ModType = (*InterfaceType)(nil)
-
 func (iface *InterfaceType) ConvertFromSDKResult(ctx context.Context, value any) (dagql.AnyResult, error) {
 	if value == nil {
 		// TODO remove if this is OK. Why is this not handled by a wrapping Nullable instead?
@@ -36,98 +34,47 @@ func (iface *InterfaceType) ConvertFromSDKResult(ctx context.Context, value any)
 		return nil, nil
 	}
 
-	// TODO: this seems expensive
-	fromID := func(id *call.ID) (dagql.AnyObjectResult, error) {
-		loadedImpl, err := iface.loadImpl(ctx, id)
-		if err != nil {
-			return nil, fmt.Errorf("load interface implementation: %w", err)
-		}
-		typeName := loadedImpl.val.Type().Name()
-		checkTypeRes, err := loadedImpl.valType.TypeDef(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("load interface implementation typedef: %w", err)
-		}
-		checkType := checkTypeRes.Self()
-
-		// Verify that the object provided actually implements the interface. This
-		// is also enforced by only adding "As*" fields to objects in a schema once
-		// they implement the interface, but in theory an SDK could provide
-		// arbitrary IDs of objects here, so we need to check again to be fully
-		// robust.
-		ifaceTypeRes, err := iface.TypeDef(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("interface typedef: %w", err)
-		}
-		if ok := checkType.IsSubtypeOf(ifaceTypeRes.Self(), CallerView(ctx)); !ok {
-			return nil, fmt.Errorf("type %s does not implement interface %s", typeName, iface.typeDef.Name)
-		}
-
-		return loadedImpl.val, nil
-	}
-
-	switch value := value.(type) {
-	case dagql.AnyObjectResult:
-		// Retained fields carry attached results. Resolve their concrete type
-		// through the implementation's call, just as for SDK handles: the
-		// interface's module need not depend on the implementing module.
-		if id, err := value.ID(); err == nil {
-			return fromID(id)
-		}
-		// Detached objects have no handle; use the available dependency types.
-		typeName := value.Type().Name()
-		loadedImpl := &loadedIfaceImpl{val: value}
-		var err error
-		objTypeDef, err := SelectReferenceTypeDef(ctx, "withObject", "name", typeName)
-		if err != nil {
-			return nil, fmt.Errorf("resolve interface implementation object type def: %w", err)
-		}
-		loadedImpl.valType, _, err = iface.mod.Self().Deps.ModTypeFor(ctx, objTypeDef.Self())
-		if err != nil {
-			return nil, fmt.Errorf("resolve interface implementation type: %w", err)
-		}
-		if loadedImpl.valType == nil {
-			ifaceTypeDef, err := SelectReferenceTypeDef(ctx, "withInterface", "name", typeName)
-			if err != nil {
-				return nil, fmt.Errorf("resolve interface implementation interface type def: %w", err)
-			}
-			loadedImpl.valType, _, err = iface.mod.Self().Deps.ModTypeFor(ctx, ifaceTypeDef.Self())
-			if err != nil {
-				return nil, fmt.Errorf("resolve interface implementation type: %w", err)
-			}
-		}
-		if loadedImpl.valType == nil {
-			return nil, fmt.Errorf("could not find object or interface type for %q", typeName)
-		}
-		loadedImplTypeRes, err := loadedImpl.valType.TypeDef(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("resolve interface implementation typedef: %w", err)
-		}
-		ifaceTypeRes, err := iface.TypeDef(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("interface typedef: %w", err)
-		}
-		if ok := loadedImplTypeRes.Self().IsSubtypeOf(ifaceTypeRes.Self(), CallerView(ctx)); !ok {
-			return nil, fmt.Errorf("type %s does not implement interface %s", typeName, iface.typeDef.Name)
-		}
-		return value, nil
-	case string:
+	if encoded, ok := value.(string); ok {
 		var id call.ID
-		if err := id.Decode(value); err != nil {
+		if err := id.Decode(encoded); err != nil {
 			return nil, fmt.Errorf("decode ID: %w", err)
 		}
-		return fromID(&id)
-	case dagql.IDable:
-		id, err := value.ID()
-		if err != nil {
-			return nil, fmt.Errorf("get interface ID: %w", err)
-		}
-		return fromID(id)
-	default:
+		value = dagql.NewAnyID(&id)
+	}
+	ref, ok := value.(dagql.IDable)
+	if !ok {
 		return nil, fmt.Errorf("unexpected interface value type for conversion from sdk result %T: %+v", value, value)
 	}
+	impl, err := iface.loadImpl(ctx, ref)
+	if err != nil {
+		return nil, fmt.Errorf("load interface implementation: %w", err)
+	}
+
+	// An SDK can supply arbitrary object IDs. Retaining the exact object
+	// doesn't exempt it from the same subtype check as an SDK handle.
+	checkType, err := impl.valType.TypeDef(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("load interface implementation typedef: %w", err)
+	}
+	ifaceType, err := iface.TypeDef(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("interface typedef: %w", err)
+	}
+	if !checkType.Self().IsSubtypeOf(ifaceType.Self(), CallerView(ctx)) {
+		return nil, fmt.Errorf("type %s does not implement interface %s", impl.val.Type().Name(), iface.typeDef.Name)
+	}
+	return impl.val, nil
 }
 
-func (iface *InterfaceType) loadImpl(ctx context.Context, id *call.ID) (*loadedIfaceImpl, error) {
+func (iface *InterfaceType) loadImpl(ctx context.Context, ref dagql.IDable) (*loadedIfaceImpl, error) {
+	id, err := ref.ID()
+	if err != nil {
+		if obj, ok := ref.(dagql.AnyObjectResult); ok {
+			// Detached objects have no handle; use the available dependency types.
+			return resolveIfaceImpl(ctx, iface.mod.Self().Deps, obj)
+		}
+		return nil, fmt.Errorf("get interface ID: %w", err)
+	}
 	query, err := CurrentQuery(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("current query: %w", err)
@@ -135,22 +82,19 @@ func (iface *InterfaceType) loadImpl(ctx context.Context, id *call.ID) (*loadedI
 	if id == nil || !id.IsHandle() || id.EngineResultID() == 0 {
 		return nil, fmt.Errorf("load interface implementation: expected attached result ID")
 	}
-	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("current client metadata: %w", err)
+	// Resolve the schema and the value from the same publication. A retained
+	// result already has its frame; an SDK ID alone is an ordinary load.
+	var frame *dagql.ResultCall
+	result, retained := ref.(dagql.AnyResult)
+	if retained {
+		frame, err = result.ResultCall()
+	} else {
+		frame, err = sdkInterfaceCall(ctx, id)
 	}
-	if clientMetadata.SessionID == "" {
-		return nil, fmt.Errorf("load interface implementation: empty session ID")
-	}
-	cache, err := dagql.EngineCache(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("engine cache: %w", err)
-	}
-	call, err := cache.ResultCallByResultID(ctx, clientMetadata.SessionID, id.EngineResultID())
 	if err != nil {
 		return nil, fmt.Errorf("load interface implementation call: %w", err)
 	}
-	deps, err := query.ModDepsForCall(ctx, call)
+	deps, err := query.ModDepsForCall(ctx, frame)
 	if err != nil {
 		return nil, fmt.Errorf("schema: %w", err)
 	}
@@ -158,11 +102,33 @@ func (iface *InterfaceType) loadImpl(ctx context.Context, id *call.ID) (*loadedI
 	if err != nil {
 		return nil, fmt.Errorf("load dependency schema: %w", err)
 	}
-	objVal, err := dag.Load(ctx, id)
+	load := dag.Load
+	if retained {
+		load = dag.LoadStoredObject
+	}
+	objVal, err := load(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("load interface implementation: %w", err)
 	}
+	return resolveIfaceImpl(ctx, deps, objVal)
+}
 
+func sdkInterfaceCall(ctx context.Context, id *call.ID) (*dagql.ResultCall, error) {
+	md, err := engine.ClientMetadataFromContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("current client metadata: %w", err)
+	}
+	if md.SessionID == "" {
+		return nil, fmt.Errorf("load interface implementation: empty session ID")
+	}
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("engine cache: %w", err)
+	}
+	return cache.ResultCallByResultID(ctx, md.SessionID, id.EngineResultID())
+}
+
+func resolveIfaceImpl(ctx context.Context, deps *SchemaBuilder, objVal dagql.AnyObjectResult) (*loadedIfaceImpl, error) {
 	typeName := objVal.ObjectType().TypeName()
 
 	var modType ModType
@@ -197,15 +163,7 @@ func (iface *InterfaceType) CollectContent(ctx context.Context, value dagql.AnyR
 		return content.CollectJSONable(nil)
 	}
 
-	id, err := value.ID()
-	if err != nil {
-		return fmt.Errorf("resolve interface implementation raw id: %w", err)
-	}
-	if id == nil {
-		return fmt.Errorf("resolve interface implementation raw id: nil")
-	}
-
-	loadedImpl, err := iface.loadImpl(ctx, id)
+	loadedImpl, err := iface.loadImpl(ctx, value)
 	if err != nil {
 		return fmt.Errorf("load interface implementation: %w", err)
 	}

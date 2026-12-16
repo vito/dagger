@@ -20,7 +20,7 @@ type LazyResultScope interface {
 
 func scopeSelectorInput(ctx context.Context, srv *Server, scope ResultScope, spec InputSpec, input Input) (Input, bool, error) {
 	if !spec.LazyRef {
-		return scopeInput(ctx, srv, scope, input)
+		return spec.scopeInput(ctx, srv, scope, input)
 	}
 	if optional, ok := input.(resultCallOptionalInput); ok {
 		value, valid := optional.resultCallOptionalValue()
@@ -91,8 +91,8 @@ func scopeObject(ctx context.Context, srv *Server, result AnyObjectResult) (AnyO
 	return result, nil
 }
 
-func scopeInput(ctx context.Context, srv *Server, scope ResultScope, input Input) (Input, bool, error) {
-	value, changed, err := scopeInputValue(ctx, srv, scope, input)
+func (spec *InputSpec) scopeInput(ctx context.Context, srv *Server, scope ResultScope, input Input) (Input, bool, error) {
+	value, changed, err := spec.scopeInputValue(ctx, srv, scope, input)
 	if err != nil || !changed {
 		return input, false, err
 	}
@@ -100,20 +100,24 @@ func scopeInput(ctx context.Context, srv *Server, scope ResultScope, input Input
 	return updated, true, err
 }
 
-func scopeInputValue(ctx context.Context, srv *Server, scope ResultScope, input Input) (any, bool, error) {
+func (spec *InputSpec) scopeInputValue(ctx context.Context, srv *Server, scope ResultScope, input Input) (any, bool, error) {
 	if optional, ok := input.(resultCallOptionalInput); ok {
 		value, valid := optional.resultCallOptionalValue()
 		if !valid {
 			return nil, false, nil
 		}
-		return scopeInputValue(ctx, srv, scope, value)
+		return spec.scopeInputValue(ctx, srv, scope, value)
 	}
 	if idable, ok := UnwrapAs[IDable](input); ok {
 		id, err := idable.ID()
 		if err != nil {
 			return nil, false, err
 		}
-		object, err := srv.Load(WithResultScope(ctx, nil), id)
+		load := srv.Load
+		if spec.PreserveHandles && id != nil && id.IsHandle() {
+			load = srv.LoadStoredObject
+		}
+		object, err := load(WithResultScope(ctx, nil), id)
 		if err != nil {
 			return nil, false, err
 		}
@@ -139,7 +143,7 @@ func scopeInputValue(ctx context.Context, srv *Server, scope ResultScope, input 
 		values := make([]any, len(items))
 		changed := false
 		for i, item := range items {
-			value, change, err := scopeInputValue(ctx, srv, scope, item)
+			value, change, err := spec.scopeInputValue(ctx, srv, scope, item)
 			if err != nil {
 				return nil, false, err
 			}
@@ -152,7 +156,7 @@ func scopeInputValue(ctx context.Context, srv *Server, scope ResultScope, input 
 		values := make(map[string]any, len(fields))
 		changed := false
 		for _, field := range fields {
-			value, change, err := scopeInputValue(ctx, srv, scope, field.value)
+			value, change, err := spec.scopeInputValue(ctx, srv, scope, field.value)
 			if err != nil {
 				return nil, false, err
 			}

@@ -126,10 +126,6 @@ func stateValueInput(val any) (dagql.Input, error) {
 // ModuleObject.Fields: object references become encoded ID strings, which
 // AttachDependencyResults resolves exactly as it does for SDK-returned state.
 func (v StateValue) sdkValue() (any, error) {
-	return v.decode(func(id *call.ID) (any, error) { return id.Encode() })
-}
-
-func (v StateValue) decode(node func(*call.ID) (any, error)) (any, error) {
 	set := 0
 	for _, valid := range []bool{v.Scalar.Valid, v.Node.Valid, v.List.Valid, v.Entries.Valid} {
 		if valid {
@@ -147,11 +143,11 @@ func (v StateValue) decode(node func(*call.ID) (any, error)) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		return node(id)
+		return id.Encode()
 	case v.List.Valid:
 		items := make([]any, 0, len(v.List.Value))
 		for i, item := range v.List.Value {
-			decoded, err := item.Value.decode(node)
+			decoded, err := item.Value.sdkValue()
 			if err != nil {
 				return nil, fmt.Errorf("item %d: %w", i, err)
 			}
@@ -161,7 +157,7 @@ func (v StateValue) decode(node func(*call.ID) (any, error)) (any, error) {
 	case v.Entries.Valid:
 		fields := make(map[string]any, len(v.Entries.Value))
 		for _, entry := range v.Entries.Value {
-			decoded, err := entry.Value.Value.Value.decode(node)
+			decoded, err := entry.Value.Value.Value.sdkValue()
 			if err != nil {
 				return nil, fmt.Errorf("key %q: %w", entry.Value.Key, err)
 			}
@@ -307,31 +303,24 @@ func (obj *ModuleObject) stateSetterField(srv *dagql.Server) (dagql.Field[*Modul
 			if !ok {
 				return nil, fmt.Errorf("invalid field value argument %T", args["value"])
 			}
+			value, err := input.Value.sdkValue()
+			if err != nil {
+				return nil, fmt.Errorf("field %q: %w", name, err)
+			}
 			recv := self.Self()
 			if c := recv.TypeDef.Collection; c != nil && c.Enabled {
 				// See WithModuleObjectFields: a collection's base is not a field.
 				return nil, fmt.Errorf("%s is a collection type: its state cannot be set field-wise", recv.TypeDef.Name)
-			}
-			srv, err := installed.forObject(ctx, self)
-			if err != nil {
-				return nil, err
-			}
-			// Give attachment the actual result. Re-encoding a handle as an SDK
-			// string would let a later load substitute a newer publication.
-			value, err := input.Value.decode(func(id *call.ID) (any, error) {
-				if id.IsHandle() {
-					return srv.LoadStoredHandle(ctx, id)
-				}
-				return id.Encode()
-			})
-			if err != nil {
-				return nil, fmt.Errorf("field %q: %w", name, err)
 			}
 			fields := maps.Clone(recv.Fields)
 			if fields == nil {
 				fields = map[string]any{}
 			}
 			fields[string(name)] = value
+			srv, err := installed.forObject(ctx, self)
+			if err != nil {
+				return nil, err
+			}
 			return dagql.NewObjectResultForCurrentCall(ctx, srv, &ModuleObject{
 				Module:  recv.Module,
 				TypeDef: recv.TypeDef,

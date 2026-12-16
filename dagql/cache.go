@@ -8295,7 +8295,17 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	if oc.val != nil {
 		if existingRes := oc.val.cacheSharedResult(); existingRes != nil && existingRes.id != 0 {
 			c.lockGraphFor(ctx, workPublication)
-			oc.res = c.canonicalEquivalentSharedResultLocked(sessionID, existingRes, time.Now().Unix(), true)
+			mode := sharedResultLookupCanonicalEquivalent
+			if req.InlineField {
+				// A stored getter must return the very row the receiver owns.
+				mode = sharedResultLookupExactForSession
+			}
+			selected, err := c.selectHandleLocked(sessionID, existingRes, mode)
+			if err != nil {
+				c.egraphMu.Unlock()
+				return err
+			}
+			oc.res = selected
 			// Take the publication handoff hold inside the same critical
 			// section as the canonical pick: the adopted result may be owned
 			// only by another session, and a concurrent session release must

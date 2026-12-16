@@ -105,6 +105,10 @@ func resultCallRefFromIDInput(ctx context.Context, id *call.ID, memo recipeCallM
 		}
 		return &ResultCallRef{Call: frame}, nil
 	}
+	return resultCallRefFromHandle(ctx, id, sharedResultLookupCanonicalEquivalent)
+}
+
+func resultCallRefFromHandle(ctx context.Context, id *call.ID, mode sharedResultLookupMode) (*ResultCallRef, error) {
 	clientMetadata, err := engine.ClientMetadataFromContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("resolve ID input %q: current client metadata: %w", idInputDebugString(id), err)
@@ -115,10 +119,6 @@ func resultCallRefFromIDInput(ctx context.Context, id *call.ID, memo recipeCallM
 	cache, err := EngineCache(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("resolve ID input %q: current dagql cache: %w", idInputDebugString(id), err)
-	}
-	mode := sharedResultLookupCanonicalEquivalent
-	if stored, _ := ctx.Value(storedArgumentKey{}).(bool); stored {
-		mode = sharedResultLookupExactForSession
 	}
 	ref, err := cache.resultCallRefByResultID(ctx, clientMetadata.SessionID, id.EngineResultID(), mode)
 	if err != nil {
@@ -272,21 +272,26 @@ func resultCallLiteralFromRecipeLiteral(ctx context.Context, lit call.Literal, m
 }
 
 func resultCallArgFromInput(ctx context.Context, name string, input Input, sensitive bool) (*ResultCallArg, error) {
+	spec := InputSpec{Name: name, Sensitive: sensitive}
+	return spec.resultCallArg(ctx, input)
+}
+
+func (spec *InputSpec) resultCallArg(ctx context.Context, input Input) (*ResultCallArg, error) {
 	if input == nil {
-		return nil, fmt.Errorf("nil input for arg %q", name)
+		return nil, fmt.Errorf("nil input for arg %q", spec.Name)
 	}
-	lit, err := resultCallLiteralFromInput(ctx, input)
+	lit, err := spec.resultCallLiteral(ctx, input)
 	if err != nil {
-		return nil, fmt.Errorf("arg %q: %w", name, err)
+		return nil, fmt.Errorf("arg %q: %w", spec.Name, err)
 	}
 	return &ResultCallArg{
-		Name:        name,
-		IsSensitive: sensitive,
+		Name:        spec.Name,
+		IsSensitive: spec.Sensitive,
 		Value:       lit,
 	}, nil
 }
 
-func resultCallLiteralFromInput(ctx context.Context, input Input) (*ResultCallLiteral, error) {
+func (spec *InputSpec) resultCallLiteral(ctx context.Context, input Input) (*ResultCallLiteral, error) {
 	if input == nil {
 		return &ResultCallLiteral{Kind: ResultCallLiteralKindNull}, nil
 	}
@@ -295,7 +300,12 @@ func resultCallLiteralFromInput(ctx context.Context, input Input) (*ResultCallLi
 		if err != nil {
 			return nil, fmt.Errorf("ID input %T is invalid: %w", input, err)
 		}
-		ref, err := resultCallRefFromIDInput(ctx, id, recipeCallMemo{})
+		var ref *ResultCallRef
+		if spec.PreserveHandles && id != nil && id.IsHandle() {
+			ref, err = resultCallRefFromHandle(ctx, id, sharedResultLookupExactForSession)
+		} else {
+			ref, err = resultCallRefFromIDInput(ctx, id, recipeCallMemo{})
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -309,13 +319,13 @@ func resultCallLiteralFromInput(ctx context.Context, input Input) (*ResultCallLi
 		if !valid {
 			return &ResultCallLiteral{Kind: ResultCallLiteralKindNull}, nil
 		}
-		return resultCallLiteralFromInput(ctx, val)
+		return spec.resultCallLiteral(ctx, val)
 	}
 	if arr, ok := input.(resultCallArrayInput); ok {
 		values := arr.resultCallArrayValues()
 		items := make([]*ResultCallLiteral, 0, len(values))
 		for _, value := range values {
-			item, err := resultCallLiteralFromInput(ctx, value)
+			item, err := spec.resultCallLiteral(ctx, value)
 			if err != nil {
 				return nil, err
 			}
@@ -333,7 +343,8 @@ func resultCallLiteralFromInput(ctx context.Context, input Input) (*ResultCallLi
 		}
 		fields := make([]*ResultCallArg, 0, len(decodedFields))
 		for _, field := range decodedFields {
-			arg, err := resultCallArgFromInput(ctx, field.name, field.value, false)
+			child := InputSpec{Name: field.name, PreserveHandles: spec.PreserveHandles}
+			arg, err := child.resultCallArg(ctx, field.value)
 			if err != nil {
 				return nil, fmt.Errorf("field %q: %w", field.name, err)
 			}

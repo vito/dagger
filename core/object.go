@@ -812,6 +812,23 @@ func attachTypedModuleObjectValue(
 
 	switch modType.Kind() {
 	case TypeDefKindObject, TypeDefKindInterface:
+		// SDK returns and __withField both encode object references as IDs.
+		// A handle in stored state is data, not a request to evaluate its
+		// recipe. Resolve it before conversion, retaining the declared type
+		// checks. Recipe IDs still go through the normal SDK replay path.
+		if encoded, ok := val.(string); ok {
+			var id call.ID
+			if err := id.Decode(encoded); err == nil && id.IsHandle() {
+				dag, err := CurrentDagqlServer(ctx)
+				if err != nil {
+					return nil, nil, err
+				}
+				val, err = dag.LoadStoredObject(ctx, &id)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+		}
 		typed, err := modType.ConvertFromSDKResult(ctx, val)
 		if err != nil {
 			return nil, nil, err
@@ -970,7 +987,7 @@ func attachModuleObjectHandleValue(
 			return nil, nil, fmt.Errorf("attach stored handle %q: no dagql server: %w", id.Display(), err)
 		}
 	}
-	res, err := dag.LoadType(ctx, id)
+	res, err := dag.LoadStoredHandle(ctx, id)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load stored handle %q: %w", id.Display(), err)
 	}

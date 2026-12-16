@@ -570,6 +570,130 @@ func TestModuleObjectWithFieldRepublishedObjectValue(t *testing.T) {
 	require.Equal(t, bID, resultID(t, live))
 }
 
+// Exercise the same-type tool return path, including attachment of the returned
+// object, diffing and rebuilding the setter chain from the original receiver.
+func TestModuleObjectRecordedPublications(t *testing.T) {
+	for _, field := range []string{"child", "impl", "items"} {
+		t.Run(field, func(t *testing.T) {
+			t.Parallel()
+			f := newModuleOwnershipTest(t)
+			ctx := f.session("holder")
+			item := moduleOwnershipTypeDef(t, f.dag, "Item", false)
+			iface := newTypeDefDetachedResult(t, f.dag, "iface", NewInterfaceTypeDef("Iface", ""))
+			impl := newTypeDefDetachedResult(t, f.dag, "impl", (&TypeDef{}).WithInterfaceTypeDef(iface))
+			list := newTypeDefDetachedResult(t, f.dag, "list", &ListTypeDef{ElementTypeDef: item})
+			items := newTypeDefDetachedResult(t, f.dag, "items", (&TypeDef{}).WithListOf(list))
+			def := NewObjectTypeDef("Tool", "", nil)
+			typ := map[string]dagql.ObjectResult[*TypeDef]{"child": item, "impl": impl, "items": items}[field]
+			def.Fields = append(def.Fields, newTypeDefDetachedResult(t, f.dag, "field", NewFieldTypeDef(field, typ, "", nil)))
+			src := newTypeDefDetachedResult(t, f.dag, "src", &ModuleSource{Kind: ModuleSourceKindDir})
+			mod := newTypeDefAttachedResult(t, ctx, f.cache, f.dag, "mod", &Module{
+				NameField: "test", OriginalName: "test", Source: dagql.NonNull(src), Deps: NewSchemaBuilder(f.root, nil),
+				ObjectDefs: dagql.ObjectResultArray[*TypeDef]{item}, InterfaceDefs: dagql.ObjectResultArray[*TypeDef]{impl},
+			})
+			f.root.Server.(*moduleObjectTestServer).defaultDeps = NewSchemaBuilder(f.root, []Mod{NewUserMod(mod)})
+			itemDef := f.install(ctx, f.dag, mod)
+			tool := &ModuleObject{Module: mod, TypeDef: def}
+			require.NoError(t, tool.Install(ctx, f.dag))
+			root := newTypeDefAttachedResult(t, ctx, f.cache, f.dag, "tool", tool)
+			var recv dagql.AnyObjectResult = root
+			if field == "items" {
+				var err error
+				recv, err = (&ArtifactView{}).Apply(ctx, f.dag, recv)
+				require.NoError(t, err)
+			}
+			publish := func(message string) dagql.AnyObjectResult {
+				t.Helper()
+				obj := &ModuleObject{Module: mod, TypeDef: itemDef, Fields: map[string]any{"message": message}}
+				frame := moduleObjectTestSyntheticCall("item", obj)
+				res, err := f.cache.GetOrInitCall(ctx, "holder", f.dag, &dagql.CallRequest{ResultCall: frame, TTL: 2}, func(context.Context) (dagql.AnyResult, error) {
+					return dagql.NewObjectResultForCall(obj, f.dag, frame)
+				})
+				require.NoError(t, err)
+				return res.(dagql.AnyObjectResult)
+			}
+			returned := func(name string, value any) dagql.AnyObjectResult {
+				t.Helper()
+				return newTypeDefAttachedResult(t, ctx, f.cache, f.dag, name, &ModuleObject{Module: mod, TypeDef: def, Fields: map[string]any{field: value}})
+			}
+			record := func(next dagql.AnyObjectResult) dagql.AnyObjectResult {
+				t.Helper()
+				state, changed, err := (&MCP{}).fieldwiseState(ctx, f.dag, recv, next)
+				require.NoError(t, err)
+				require.True(t, changed)
+				return state
+			}
+			stored := func(state dagql.AnyObjectResult) any {
+				t.Helper()
+				obj, ok := dagql.UnwrapAs[*ModuleObject](state)
+				require.True(t, ok)
+				return obj.Fields[field]
+			}
+			encode := func(obj dagql.AnyObjectResult) string {
+				t.Helper()
+				id, err := obj.ID()
+				require.NoError(t, err)
+				encoded, err := id.Encode()
+				require.NoError(t, err)
+				return encoded
+			}
+
+			a := publish("A")
+			var held dagql.AnyObjectResult
+			if field != "items" {
+				held = returned("returnA", encode(a))
+			}
+			time.Sleep(2100 * time.Millisecond)
+			b := publish("B")
+			aID, bID := resultID(t, a), resultID(t, b)
+			require.NotEqual(t, aID, bID)
+			if field == "items" {
+				// Check the SDK wire representation separately: it must reach
+				// the recorder with the same references as an attached return.
+				sdk := returned("sdk", []any{encode(b), encode(a), encode(b)})
+				if got := resultID(t, stored(sdk).([]any)[1].(dagql.AnyResult)); got != aID {
+					t.Errorf("SDK return: got %d, want %d", got, aID)
+				}
+				mixed := returned("mixed", []any{b, a, b})
+				viewed := stored(record(mixed)).([]any)
+				for i, want := range []uint64{bID, aID, bID} {
+					frame, err := viewed[i].(dagql.AnyResult).ResultCall()
+					require.NoError(t, err)
+					require.Equal(t, artifactViewField, frame.Field)
+					require.Equal(t, want, frame.Receiver.ResultID, "view source %d", i)
+				}
+				return
+			}
+			require.Equal(t, aID, resultID(t, stored(held).(dagql.AnyResult)))
+			recv = record(returned("returnB", encode(b)))
+			require.Equal(t, bID, resultID(t, stored(recv).(dagql.AnyResult)))
+			state := record(held)
+			before, err := recv.RecipeID(ctx)
+			require.NoError(t, err)
+			after, err := state.RecipeID(ctx)
+			require.NoError(t, err)
+			require.Equal(t, before.Digest(), after.Digest(), "handles are local, not part of the recipe")
+			if got := resultID(t, stored(state).(dagql.AnyResult)); got != aID {
+				t.Errorf("stored while B is live: got %d, want %d", got, aID)
+			}
+			if field == "impl" {
+				// A cache hit after B expires must not find B stored under A's key.
+				time.Sleep(2100 * time.Millisecond)
+				retry := record(held)
+				require.Equal(t, aID, resultID(t, stored(retry).(dagql.AnyResult)), "retry")
+			}
+			fields, err := moduleFunctionReceiverFields(ctx, &CallOpts{ParentTyped: state})
+			require.NoError(t, err)
+			var sdkID call.ID
+			require.NoError(t, sdkID.Decode(fields[field].(string)))
+			require.Equal(t, aID, sdkID.EngineResultID())
+			var selected dagql.AnyObjectResult
+			require.NoError(t, f.dag.Select(ctx, state, &selected, dagql.Selector{Field: field}))
+			require.Equal(t, aID, resultID(t, selected))
+		})
+	}
+}
+
 func TestModuleObjectWithFieldRequiresNodeResources(t *testing.T) {
 	t.Parallel()
 	f := newModuleOwnershipTest(t)
@@ -589,6 +713,14 @@ func TestModuleObjectWithFieldRequiresNodeResources(t *testing.T) {
 	require.ErrorContains(t, err, "has not bound the session resources")
 
 	target := f.publishExpired(ctx, shape, nil)
+	getter, err := dagql.ChildFieldCallForResult(target, "child", stored.Type())
+	require.NoError(t, err)
+	read := func() error {
+		_, err := f.cache.GetOrInitCall(other, "other", f.dag, &dagql.CallRequest{ResultCall: getter}, dagql.ValueFunc(stored))
+		return err
+	}
+	require.ErrorContains(t, read(), "has not bound the session resources")
+
 	val, err := stateValueInput(map[string]any{"nodes": []any{stored}})
 	require.NoError(t, err)
 	sel := dagql.Selector{
@@ -601,6 +733,7 @@ func TestModuleObjectWithFieldRequiresNodeResources(t *testing.T) {
 	var result dagql.ObjectResult[*ModuleObject]
 	require.ErrorContains(t, f.dag.Select(other, target, &result, sel), "has not bound the session resources")
 	require.NoError(t, f.cache.BindSessionResource(other, "other", "other", handle, true))
+	require.NoError(t, read())
 	require.NoError(t, f.dag.Select(other, target, &result, sel))
 	items := result.Self().Fields["extra"].(map[string]any)["nodes"].([]any)
 	require.Equal(t, id.EngineResultID(), resultID(t, items[0].(dagql.AnyResult)))
