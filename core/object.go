@@ -358,12 +358,7 @@ func moduleObjectListToSDKInput(ctx context.Context, modType *ListType, value an
 		items := make([]any, 0, len(value))
 		for i, item := range value {
 			itemCtx := ctx
-			if current := dagql.CurrentCall(ctx); current != nil {
-				itemCall := cloneResultCall(current)
-				itemCall.Nth = int64(i + 1)
-				if itemCall.Type != nil {
-					itemCall.Type = itemCall.Type.Elem
-				}
+			if itemCall := dagql.CurrentCall(ctx).InlineListItem(i); itemCall != nil {
 				itemCtx = dagql.ContextWithCall(ctx, itemCall)
 			}
 			updated, err := moduleObjectValueToSDKInput(itemCtx, modType.Underlying, item)
@@ -1897,6 +1892,7 @@ func objField(mod dagql.ObjectResult[*Module], field *FieldTypeDef) (dagql.Field
 		ModuleProvider:   moduleProvider,
 		DeprecatedReason: field.Deprecated,
 		Trivial:          true,
+		StoredOnReceiver: true,
 	}
 	spec.Directives = append(spec.Directives, &ast.Directive{
 		Name: trivialFieldDirectiveName,
