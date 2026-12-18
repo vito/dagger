@@ -1156,6 +1156,10 @@ type FieldSpec struct {
 	// LoadReplayable enforces it; ordinary loading and caching are unchanged.
 	NotReplayable string
 
+	// RebindsSessionResource marks a field whose selection can supply the
+	// session resource required to reuse the original recipe's result.
+	RebindsSessionResource bool
+
 	// NoTelemetry shows no span for a call of this field: the workspace main
 	// proxies, which delegate to real fields that emit their own telemetry,
 	// and a check's cached run, which the check's own span stands for.
@@ -1920,6 +1924,13 @@ func (field Field[T]) Args(args ...Argument) Field[T] {
 	}
 
 	field.Spec.Args = NewInputSpecs(newArgs...)
+	return field
+}
+
+// RebindsSessionResource asks recipe loading to retry the original cache
+// lookup after this field supplies a binding in the loading session.
+func (field Field[T]) RebindsSessionResource() Field[T] {
+	field.Spec.RebindsSessionResource = true
 	return field
 }
 
