@@ -405,6 +405,11 @@ type persistedEdge struct {
 	createdAtUnixNano int64
 	expiresAtUnix     int64
 	unpruneable       bool
+	// retained says a caller asked for the edge (RetainResult): an engine
+	// opened with crash recovery saves the edge's result while it runs
+	// (SaveRetained). It is saved with the store's metadata, not the edge's
+	// row.
+	retained bool
 }
 
 // 19: self payload envelopes are version 3: attached absent values keep
@@ -458,7 +463,15 @@ type persistedEdge struct {
 // that holds no result of its own has no row. An older store holds a row for
 // each item, and at the second level of a list of lists those rows hold the
 // items of the wrong positions, so older stores are wiped on import.
-const cachePersistenceSchemaVersion = "29"
+//
+// 30: a saved call frame names a call an argument names inline by its encoded
+// recipe ID (ResultCallLiteral.CallID), on a literal with no result reference
+// (ResultCall.savedForm). An older engine does not read the ID: it would read
+// an argument that names nothing, and find that out only where it derives a
+// digest of the frame, so stores of another version are wiped on import.
+// This also rejects the earlier megamerge version 29, which saved inline
+// calls but did not yet use upstream's nested-list format.
+const cachePersistenceSchemaVersion = "30"
 
 // blobBackedStoreFormat names the format a blob-backed cache saves its stored
 // records in (encodeStoredRow), on top of the schema: it saves in a format of
@@ -523,12 +536,20 @@ type cacheSessionLifecycle struct {
 	// released closes when the session is marked released: before its
 	// in-flight operations finish, unlike releaseDone.
 	released chan struct{}
+
+	// stats counts what the session held at most, and what releasing its
+	// owner scopes freed, for the ownership snapshot.
+	stats cacheSessionStats
 }
 
 type cacheSessionReleasePlan struct {
-	ctx               context.Context
-	sessionID         string
-	resultIDs         map[sharedResultID]struct{}
+	ctx       context.Context
+	sessionID string
+	resultIDs map[sharedResultID]struct{}
+	// scopedResultIDs are the edges of the session's owner scopes that were
+	// not released before it (ReleaseOwnerScope), one set per scope: each
+	// edge is an ownership unit of its own.
+	scopedResultIDs   []map[sharedResultID]struct{}
 	arbitraryCallKeys map[string]struct{}
 }
 
@@ -561,7 +582,7 @@ func (c *Cache) sessionLifecycle(sessionID string) *cacheSessionLifecycle {
 	if state, ok := c.sessionLifecycles.Load(sessionID); ok {
 		return state.(*cacheSessionLifecycle)
 	}
-	state := &cacheSessionLifecycle{releaseDone: make(chan struct{}), released: make(chan struct{})}
+	state := &cacheSessionLifecycle{releaseDone: make(chan struct{}), released: make(chan struct{}), stats: cacheSessionStats{startedAt: time.Now()}}
 	actual, _ := c.sessionLifecycles.LoadOrStore(sessionID, state)
 	return actual.(*cacheSessionLifecycle)
 }
@@ -786,13 +807,7 @@ func NewCache(
 	c.countsFrames = !c.blobBacked
 
 	if dbPath == "" {
-		if err := c.reconcileEmptyOwnerLeases(ctx); err != nil {
-			return nil, err
-		}
-		if c.blobBacked {
-			c.startStoredBodyWorker()
-		}
-		return c, nil
+		return c.initMemoryCache(ctx)
 	}
 
 	db, persistDB, err := prepareCacheDBs(ctx, dbPath, c.blobBacked)
@@ -837,12 +852,21 @@ func NewCache(
 		return nil, fmt.Errorf("read clean_shutdown metadata: %w", err)
 	}
 	if c.uncleanStore(found, cleanShutdownVal) {
-		c.persistenceResetReason = CachePersistenceResetUncleanShutdown
-		c.tracePersistStoreWipedUncleanShutdown(ctx, cleanShutdownVal)
-		slog.Warn("dagql persistence store marked unclean; wiping and cold-starting", "cleanShutdown", cleanShutdownVal)
 		c.readWipedCacheID(ctx)
-		if err := c.reopenWiped(ctx, dbPath, "close db before wipe", "wipe unclean persistence db"); err != nil {
-			return nil, err
+		if c.recoverRetainedStore(ctx, dbPath) {
+			// The store is now the one the previous process saved its
+			// retained results to while it ran (see the retained store):
+			// it is restored below as any store is, and a restore that
+			// fails discards everything, as it always did.
+			c.recoveredRetained = true
+			slog.Warn("dagql persistence store marked unclean; restoring only the retained results saved while the engine ran", "cleanShutdown", cleanShutdownVal)
+		} else {
+			c.persistenceResetReason = CachePersistenceResetUncleanShutdown
+			c.tracePersistStoreWipedUncleanShutdown(ctx, cleanShutdownVal)
+			slog.Warn("dagql persistence store marked unclean; wiping and cold-starting", "cleanShutdown", cleanShutdownVal)
+			if err := c.reopenWiped(ctx, dbPath, "close db before wipe", "wipe unclean persistence db"); err != nil {
+				return nil, err
+			}
 		}
 		db = c.sqlDB
 	}
@@ -869,7 +893,7 @@ func NewCache(
 		if err := runOnReleaseFuncs(context.WithoutCancel(ctx), releases); err != nil {
 			return nil, errors.Join(err, closeCacheDBs(db, persistDB))
 		}
-		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB, hasStore: true}
+		c = &Cache{traceBootID: c.traceBootID, snapshotManager: snapshotManager, snapshotGC: snapshotGC, partContentSource: c.partContentSource, storedLayers: &storedLayers{}, persistenceResetReason: CachePersistenceResetImportFailure, wipedCacheID: c.wipedCacheID, sqlDB: db, pdb: persistDB, hasStore: true, persistSeed: c.persistSeed}
 		for _, opt := range opts {
 			opt(c)
 		}
@@ -907,6 +931,18 @@ func NewCache(
 	if c.blobBacked {
 		c.startStoredBodyWorker()
 		c.queueRestoredTaughtContent()
+	}
+	c.persistDBPath = dbPath
+	c.openRetainedStore(ctx, dbPath)
+	return c, nil
+}
+
+func (c *Cache) initMemoryCache(ctx context.Context) (*Cache, error) {
+	if err := c.reconcileEmptyOwnerLeases(ctx); err != nil {
+		return nil, err
+	}
+	if c.blobBacked {
+		c.startStoredBodyWorker()
 	}
 	return c, nil
 }
@@ -1198,27 +1234,27 @@ func (c *Cache) acquireSessionResultLocked(ctx context.Context, sessionID string
 
 	wcprof.Lock(ctx, &c.sessionMu, sessionsLockIdent)
 	defer c.sessionMu.Unlock()
-	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
+	state := c.sessionLifecycle(sessionID)
+	if state.lifecycle.Load()&cacheSessionReleasedBit != 0 {
 		return false, 0, fmt.Errorf("%w: %q", ErrCacheSessionReleased, sessionID)
 	}
 	if _, found := c.resultsByID[shared.id]; !found {
 		return false, 0, fmt.Errorf("track session result %d: result is not registered", shared.id)
 	}
-	if c.sessionResultIDsBySession == nil {
-		c.sessionResultIDsBySession = make(map[string]map[sharedResultID]struct{})
+	// The edge belongs to the owner scope the claim is made under: the
+	// session's own unless the context names another (WithOwnerScope).
+	edges := c.sessionResultEdgesLocked(sessionID, ownerScope(ctx))
+	if _, found := edges[shared.id]; found {
+		return true, len(edges), nil
 	}
-	if c.sessionResultIDsBySession[sessionID] == nil {
-		c.sessionResultIDsBySession[sessionID] = make(map[sharedResultID]struct{})
-	}
-	if _, found := c.sessionResultIDsBySession[sessionID][shared.id]; found {
-		return true, len(c.sessionResultIDsBySession[sessionID]), nil
-	}
-	c.sessionResultIDsBySession[sessionID][shared.id] = struct{}{}
+	edges[shared.id] = struct{}{}
+	state.stats.noteEdgeLocked()
+	c.recordClaimSite(ctx, shared)
 	if c.testAfterSessionResultRecord != nil {
 		c.testAfterSessionResultRecord()
 	}
 	c.incrementIncomingOwnershipLocked(ctx, shared)
-	return false, len(c.sessionResultIDsBySession[sessionID]), nil
+	return false, len(edges), nil
 }
 
 // attachHold keeps the results a publication attaches alive while the
@@ -1378,12 +1414,26 @@ func (c *Cache) recomputeRequiredSessionResourcesLocked(res *sharedResult) (bool
 		}
 		reqs.Insert(handle)
 	}
+	if detached := c.detachedSessionResources[res.id]; detached != nil {
+		if reqs == nil {
+			reqs = detached.Copy()
+		} else {
+			reqs = reqs.Union(detached).(*set.TreeSet[SessionResourceHandle])
+		}
+	}
+	held := c.heldDeps[res.id]
 	for _, depID := range res.deps {
 		dep := c.resultsByID[depID]
 		if dep == nil {
 			return false, fmt.Errorf("recompute required session resources: missing dep result %d", depID)
 		}
 		if dep.requiredSessionResources == nil {
+			continue
+		}
+		if held != nil && held.has(depID) {
+			// Kept alive, not required: whoever reaches the dep through
+			// the entry checks its own session against it
+			// (SessionMayUse).
 			continue
 		}
 		if reqs == nil {
@@ -1481,6 +1531,16 @@ func (c *Cache) ReleaseSessionResource(sessionID, clientID string, handle Sessio
 	}
 }
 
+// boundSessionHandlePrefix starts the handle of a session itself
+// (boundSessionHandle).
+const boundSessionHandlePrefix = "dagql.session:"
+
+// isBoundSessionHandle reports whether handle is a session's own, which only
+// that session ever holds.
+func isBoundSessionHandle(handle SessionResourceHandle) bool {
+	return len(handle) > len(boundSessionHandlePrefix) && handle[:len(boundSessionHandlePrefix)] == boundSessionHandlePrefix
+}
+
 // boundSessionHandle returns the handle that only sessionID holds, which
 // requires a result bound to the session (BindToSession), and records that
 // the session holds it. Session release drops it with the session's other
@@ -1489,7 +1549,7 @@ func (c *Cache) boundSessionHandle(sessionID string) (SessionResourceHandle, err
 	if sessionID == "" {
 		return "", errors.New("empty session ID")
 	}
-	handle := SessionResourceHandle("dagql.session:" + sessionID)
+	handle := SessionResourceHandle(boundSessionHandlePrefix + sessionID)
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
 	if c.sessionLifecycle(sessionID).lifecycle.Load()&cacheSessionReleasedBit != 0 {
@@ -1824,22 +1884,33 @@ func spanKeyOf(spanCtx trace.SpanContext) spanKey {
 	return spanKey{traceID: spanCtx.TraceID(), spanID: spanCtx.SpanID()}
 }
 
-// sessionResultInstalls is a result's install sites in a session, one per
-// span. Most results have one, so the first is kept inline. The next few go
-// in a slice, searched in order; a result installed by more spans than that,
-// such as a shared base every call returns, keeps them in a map.
+// sessionResultInstalls is a result's install sites in an owner scope of a
+// session, one per span, oldest first. Most results have one, so the first
+// is kept inline and the next few go in a slice, searched in order.
+//
+// A result keeps only its most recent install sites, 1+maxFewInstallSpans of
+// them. One that a long-lived scope's calls keep returning, such as a module's
+// object or a shared base, would otherwise gain a site per call for as long
+// as the scope lives, and its failure would link every call that ever
+// returned it. So the table's size follows the results a scope holds and not
+// the calls it made. A failure of such a result is attributed to the latest
+// calls that returned it, the one that resumed it among them.
+//
+// Whether a result's sites are still of use is not something the cache can
+// tell, to drop them sooner: a result with nothing left to evaluate stands
+// for the lazy work of what it depends on when a span owns its closure, and
+// a caller may ask for any result's sites at any time (ResultInstallSpans).
 type sessionResultInstalls struct {
 	first sessionResultInstallSpan
 	few   []sessionResultInstallSpan
-	many  map[spanKey]sessionResultInstallSpan
 	// ownsClosure records that one of the spans owns the result's closure.
 	// An ancestor walk asks it of every result above the one resuming, and
 	// most own none.
 	ownsClosure bool
 }
 
-// maxFewInstallSpans is how many further install spans a result keeps in a
-// slice before it moves them to a map.
+// maxFewInstallSpans is how many install spans a result keeps beside its
+// first.
 const maxFewInstallSpans = 8
 
 func (installs *sessionResultInstalls) record(spanCtx trace.SpanContext, ownsClosure bool) {
@@ -1851,12 +1922,6 @@ func (installs *sessionResultInstalls) record(spanCtx trace.SpanContext, ownsClo
 	}
 	if !installs.first.spanCtx.IsValid() || spanKeyOf(installs.first.spanCtx) == key {
 		merge(&installs.first)
-		return
-	}
-	if installs.many != nil {
-		install := installs.many[key]
-		merge(&install)
-		installs.many[key] = install
 		return
 	}
 	for i := range installs.few {
@@ -1871,12 +1936,14 @@ func (installs *sessionResultInstalls) record(spanCtx trace.SpanContext, ownsClo
 		installs.few = append(installs.few, install)
 		return
 	}
-	installs.many = make(map[spanKey]sessionResultInstallSpan, len(installs.few)+1)
-	for _, few := range installs.few {
-		installs.many[spanKeyOf(few.spanCtx)] = few
+	// Full: the oldest site goes.
+	installs.first = installs.few[0]
+	copy(installs.few, installs.few[1:])
+	installs.few[len(installs.few)-1] = install
+	installs.ownsClosure = false
+	for kept := range installs.all {
+		installs.ownsClosure = installs.ownsClosure || kept.ownsClosure
 	}
-	installs.many[key] = install
-	installs.few = nil
 }
 
 func (installs *sessionResultInstalls) all(yield func(sessionResultInstallSpan) bool) {
@@ -1884,11 +1951,6 @@ func (installs *sessionResultInstalls) all(yield func(sessionResultInstallSpan) 
 		return
 	}
 	for _, install := range installs.few {
-		if !yield(install) {
-			return
-		}
-	}
-	for _, install := range installs.many {
 		if !yield(install) {
 			return
 		}
@@ -1904,17 +1966,23 @@ func (c *Cache) recordSessionResultInstallSpanLocked(ctx context.Context, sessio
 		return
 	}
 	if c.sessionResultInstallSpans == nil {
-		c.sessionResultInstallSpans = make(map[string]map[sharedResultID]*sessionResultInstalls)
+		c.sessionResultInstallSpans = make(map[string]map[string]map[sharedResultID]*sessionResultInstalls)
 	}
 	bySession := c.sessionResultInstallSpans[sessionID]
 	if bySession == nil {
-		bySession = make(map[sharedResultID]*sessionResultInstalls)
+		bySession = make(map[string]map[sharedResultID]*sessionResultInstalls)
 		c.sessionResultInstallSpans[sessionID] = bySession
 	}
-	installs := bySession[resultID]
+	scope := ownerScope(ctx)
+	byResult := bySession[scope]
+	if byResult == nil {
+		byResult = make(map[sharedResultID]*sessionResultInstalls)
+		bySession[scope] = byResult
+	}
+	installs := byResult[resultID]
 	if installs == nil {
 		installs = &sessionResultInstalls{}
-		bySession[resultID] = installs
+		byResult[resultID] = installs
 	}
 	installs.record(spanCtx, ownsClosure)
 }
@@ -2018,30 +2086,33 @@ func (c *Cache) sessionResultInstallSpanContexts(ctx context.Context, sessionID 
 
 	wcprof.Lock(ctx, &c.sessionMu, sessionsLockIdent)
 	defer c.sessionMu.Unlock()
-	byResult := c.sessionResultInstallSpans[sessionID]
-	if byResult == nil {
+	byScope := c.sessionResultInstallSpans[sessionID]
+	if len(byScope) == 0 {
 		return nil
 	}
 	seen := make(map[spanKey]struct{})
 	var out []trace.SpanContext
+	// Every live owner scope of the session contributes its installs.
 	appendInstalls := func(id sharedResultID, closureOwnersOnly bool) {
-		installs := byResult[id]
-		if installs == nil || closureOwnersOnly && !installs.ownsClosure {
-			return
-		}
-		for install := range installs.all {
-			if closureOwnersOnly && !install.ownsClosure {
+		for _, byResult := range byScope {
+			installs := byResult[id]
+			if installs == nil || closureOwnersOnly && !installs.ownsClosure {
 				continue
 			}
-			if !install.spanCtx.IsValid() {
-				continue
+			for install := range installs.all {
+				if closureOwnersOnly && !install.ownsClosure {
+					continue
+				}
+				if !install.spanCtx.IsValid() {
+					continue
+				}
+				key := spanKeyOf(install.spanCtx)
+				if _, dup := seen[key]; dup {
+					continue
+				}
+				seen[key] = struct{}{}
+				out = append(out, install.spanCtx)
 			}
-			key := spanKeyOf(install.spanCtx)
-			if _, dup := seen[key]; dup {
-				continue
-			}
-			seen[key] = struct{}{}
-			out = append(out, install.spanCtx)
 		}
 	}
 	appendInstalls(resultID, false)
@@ -2213,12 +2284,17 @@ func (c *Cache) ReleaseSession(ctx context.Context, sessionID string) error {
 
 	c.sessionMu.Lock()
 	resultIDs := maps.Clone(c.sessionResultIDsBySession[sessionID])
+	var scopedResultIDs []map[sharedResultID]struct{}
+	for _, scoped := range c.sessionScopedResultIDs[sessionID] {
+		scopedResultIDs = append(scopedResultIDs, maps.Clone(scoped))
+	}
 	arbitraryCallKeys := maps.Clone(c.sessionArbitraryCallKeysBySession[sessionID])
 	c.sessionMu.Unlock()
 	state.releasePlan = &cacheSessionReleasePlan{
 		ctx:               context.WithoutCancel(ctx),
 		sessionID:         sessionID,
 		resultIDs:         resultIDs,
+		scopedResultIDs:   scopedResultIDs,
 		arbitraryCallKeys: arbitraryCallKeys,
 	}
 	state.releaseMu.Unlock()
@@ -2302,7 +2378,8 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 	if plan == nil {
 		return nil
 	}
-	ctx := plan.ctx
+	ctx, _ := withCacheRemoval(plan.ctx, removalSessionEnd)
+	c.freed.sessionsEnded.Add(1)
 	var (
 		rerr       error
 		onReleases []OnReleaseFunc
@@ -2313,6 +2390,13 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 		var err error
 		queue, err = c.removeSessionResultLocked(ctx, plan.sessionID, resultID, len(plan.resultIDs), queue)
 		rerr = errors.Join(rerr, err)
+	}
+	for _, scoped := range plan.scopedResultIDs {
+		for resultID := range scoped {
+			var err error
+			queue, err = c.removeSessionResultLocked(ctx, plan.sessionID, resultID, len(scoped), queue)
+			rerr = errors.Join(rerr, err)
+		}
 	}
 	collectReleases, collectErr := c.collectUnownedResultsLocked(ctx, queue)
 	onReleases = append(onReleases, collectReleases...)
@@ -2350,6 +2434,8 @@ func (c *Cache) cleanupReleasedSession(plan *cacheSessionReleasePlan) error {
 
 	c.sessionMu.Lock()
 	delete(c.sessionResultIDsBySession, plan.sessionID)
+	delete(c.sessionScopedResultIDs, plan.sessionID)
+	delete(c.sessionScopePins, plan.sessionID)
 	delete(c.sessionArbitraryCallKeysBySession, plan.sessionID)
 	delete(c.sessionLazySpansBySession, plan.sessionID)
 	delete(c.sessionLazySpansProvisional, plan.sessionID)
@@ -2392,19 +2478,24 @@ func (c *Cache) snapshotSessionResultIDsCancelable(checker *pruneCancellationChe
 	if err := checker.checkNow(); err != nil {
 		return nil, err
 	}
-	if len(c.sessionResultIDsBySession) == 0 {
+	if len(c.sessionResultIDsBySession) == 0 && len(c.sessionScopedResultIDs) == 0 {
 		return nil, nil
 	}
 	roots := make(map[sharedResultID]struct{})
-	for _, resultIDs := range c.sessionResultIDsBySession {
+	var rerr error
+	c.eachSessionResultEdgesLocked(func(_, _ string, resultIDs map[sharedResultID]struct{}) bool {
 		for resultID := range resultIDs {
 			if checker != nil {
-				if err := checker.check(); err != nil {
-					return nil, err
+				if rerr = checker.check(); rerr != nil {
+					return false
 				}
 			}
 			roots[resultID] = struct{}{}
 		}
+		return true
+	})
+	if rerr != nil {
+		return nil, rerr
 	}
 	return roots, nil
 }
@@ -2528,6 +2619,137 @@ func (c *Cache) MakeResultUnpruneable(ctx context.Context, res AnyResult) error 
 	return nil
 }
 
+// RetainResult gives res a retention edge of its own, the edge the result of
+// a persistable field gets: res, and everything it depends on, then outlives
+// the sessions that hold it, and is saved with the store. The edge is an
+// ordinary one: it never expires on its own, and any prune may drop it under
+// the policies that apply to every other edge. It reports whether the edge is
+// new; a result that already had one keeps it as it was.
+//
+// This is how a caller keeps a result that no persistable field returned,
+// such as the latest value of a chain whose earlier values it has no use
+// for: it retains the newest and lets go of the one before (ReleaseRetention).
+func (c *Cache) RetainResult(ctx context.Context, res AnyResult) (created bool, _ error) {
+	if c == nil {
+		return false, fmt.Errorf("retain result: nil cache")
+	}
+	if res == nil {
+		return false, fmt.Errorf("retain result: nil result")
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return false, fmt.Errorf("retain result: result is not cache-backed")
+	}
+
+	c.lockGraphFor(ctx, workDependency)
+	defer c.egraphMu.Unlock()
+	if _, found := c.resultsByID[shared.id]; !found {
+		return false, fmt.Errorf("retain result: result %d was already collected", shared.id)
+	}
+	_, found := c.persistedEdgesByResult[shared.id]
+	if !found {
+		c.upsertPersistedEdgeLocked(ctx, shared, 0, false)
+	}
+	if edge, ok := c.persistedEdgesByResult[shared.id]; ok && !edge.retained {
+		edge.retained = true
+		c.persistedEdgesByResult[shared.id] = edge
+	}
+	return !found, nil
+}
+
+// holdDepLocked records that the entry numbered parentID only holds its
+// dependency numbered depID (Cache.heldDeps). Requires egraphMu for writing.
+func (c *Cache) holdDepLocked(parentID, depID sharedResultID) {
+	if c.heldDeps == nil {
+		c.heldDeps = make(map[sharedResultID]resultIDSet)
+	}
+	held := c.heldDeps[parentID]
+	held.add(depID)
+	c.heldDeps[parentID] = held
+}
+
+// unholdDepLocked makes the dependency numbered depID an ordinary one of the
+// entry numbered parentID, and reports whether the entry only held it.
+// Requires egraphMu for writing.
+func (c *Cache) unholdDepLocked(parentID, depID sharedResultID) bool {
+	held, any := c.heldDeps[parentID]
+	if !any || !held.remove(depID) {
+		return false
+	}
+	if len(held) == 0 {
+		delete(c.heldDeps, parentID)
+	} else {
+		c.heldDeps[parentID] = held
+	}
+	return true
+}
+
+// SessionMayUse reports whether the session may be served res: whether it has
+// bound every session resource res requires. A lookup checks this for the
+// result it returns, but not for what that result only holds
+// (DependencyResult.Held): code that reaches a held result through its
+// holder asks here before using it, and loads the result by its recipe when
+// the answer is no, so that the session's own load binds what it needs, or
+// is refused it.
+func (c *Cache) SessionMayUse(ctx context.Context, sessionID string, res AnyResult) bool {
+	if c == nil || res == nil {
+		return true
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return true
+	}
+	read := c.lookupReadLockGraph(ctx)
+	defer read.Unlock()
+	return c.sessionSatisfiesResourceRequirementsLocked(sessionID, shared)
+}
+
+// MissingSessionResources lists the resources the session would need to
+// bind to use res. Unlike a recipe lookup this includes non-transferable
+// session bindings: a holder must not assume they can be replayed.
+func (c *Cache) MissingSessionResources(ctx context.Context, sessionID string, res AnyResult) []SessionResourceHandle {
+	if c == nil || res == nil {
+		return nil
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return nil
+	}
+	read := c.lookupReadLockGraph(ctx)
+	defer read.Unlock()
+	if shared.requiredSessionResources == nil || shared.requiredSessionResources.Empty() {
+		return nil
+	}
+	c.sessionMu.Lock()
+	available := c.sessionHandlesBySession[sessionID]
+	c.sessionMu.Unlock()
+	var missing []SessionResourceHandle
+	for handle := range shared.requiredSessionResources.Items() {
+		if available == nil || !available.Contains(handle) {
+			missing = append(missing, handle)
+		}
+	}
+	return missing
+}
+
+// ReleaseRetention drops the retention edge of res, as a prune would: what
+// only that edge kept is collected, and what a session or another edge still
+// holds stays. It reports whether there was an edge to drop. A caller lets
+// go only of an edge RetainResult reported as new to it; an unpruneable
+// result's edge is never dropped.
+func (c *Cache) ReleaseRetention(ctx context.Context, res AnyResult) (bool, error) {
+	if c == nil || res == nil {
+		return false, nil
+	}
+	shared := res.cacheSharedResult()
+	if shared == nil || shared.id == 0 {
+		return false, nil
+	}
+	ctx, _ = withCacheRemoval(ctx, removalRetentionRelease)
+	_, removed, err := c.removePersistedEdge(ctx, shared.id)
+	return removed, err
+}
+
 // removePersistedEdge drops the result's retention edge, the only place a
 // prune deletes an edge, and collects what that leaves unowned. It reports
 // whether it dropped an edge, and when: the engine's clock under the graph
@@ -2582,6 +2804,10 @@ func (c *Cache) removePrunedEdge(ctx context.Context, resultID sharedResultID) (
 	c.unlockGraphAs(step)
 	if c.testAfterRetentionDrop != nil {
 		c.testAfterRetentionDrop(resultID)
+	}
+	if edge.retained {
+		// The retained store still holds it, and what only it owned.
+		c.SaveRetained()
 	}
 
 	// The entry is gone, so what it held is released even if the prune is
@@ -2670,6 +2896,12 @@ func (c *Cache) decrementIncomingOwnershipLocked(ctx context.Context, res *share
 // any other a union joined away or an operation made and never used.
 // Requires egraphMu for writing.
 func (c *Cache) collectUnownedResultsLocked(ctx context.Context, queue []*sharedResult) ([]OnReleaseFunc, error) {
+	return c.collectUnownedResultsIntoLocked(ctx, queue, nil)
+}
+
+// collectUnownedResultsIntoLocked is collectUnownedResultsLocked that also
+// appends the number of each result it removes to collected, when given.
+func (c *Cache) collectUnownedResultsIntoLocked(ctx context.Context, queue []*sharedResult, collected *[]sharedResultID) ([]OnReleaseFunc, error) {
 	if c == nil {
 		return nil, nil
 	}
@@ -2702,11 +2934,15 @@ func (c *Cache) collectUnownedResultsLocked(ctx context.Context, queue []*shared
 		}
 
 		c.removeResultFromEgraphLocked(ctx, res)
+		if collected != nil {
+			*collected = append(*collected, res.id)
+		}
 		if res.onRelease != nil {
 			onReleases = append(onReleases, res.onRelease)
 		}
 		res.deps = nil
 		c.dependencyEdges -= int64(len(res.depParents))
+		delete(c.heldDeps, res.id)
 		res.depParents = nil
 
 		for _, depID := range depIDs {
@@ -3530,6 +3766,30 @@ type Cache struct {
 	// checkpointMu or in Close after quiescence.
 	persistKept persistKept
 	persistSeed maphash.Seed
+	// heldDeps are, for the few entries that have any, the dependencies an
+	// entry only keeps alive: it owns them as it owns any dependency, and
+	// they are saved with it, but what they require of a session is not
+	// required to be served the entry (DependencyResult.Held). A dependency
+	// is held only while every edge to it is: one that is also an ordinary
+	// dependency is not here. Kept beside the entries rather than on them,
+	// whose size every entry pays. Guarded by egraphMu.
+	heldDeps map[sharedResultID]resultIDSet
+	// persistRefused are, during an engine's save, the entries whose record
+	// an earlier attempt of that save could not encode: the save reads them
+	// as invalid, which leaves out the stored roots that own them, as it
+	// does those of an entry still being attached (persistCurrentState).
+	// Only the saver writes it, between two reads of the store.
+	persistRefused map[sharedResultID]struct{}
+	// recoveryToken is the token an engine's cache was opened with
+	// (WithCrashRecovery), retained the store it then saves its retained
+	// results to while it runs, and recoveredRetained whether this start
+	// restored such a store in place of an unclean one (see the retained
+	// store, cache_retained_store.go). persistDBPath is where the cache's
+	// own store is.
+	recoveryToken     string
+	retained          *retainedStore
+	recoveredRetained bool
+	persistDBPath     string
 	// testPersistPrints are, in tests that note always, what the last save
 	// read (persistPrints). Only the saver uses them.
 	testPersistPrints *persistPrints
@@ -3729,6 +3989,12 @@ type Cache struct {
 	// Explicit retained-root edges for persisted results.
 	persistedEdgesByResult map[sharedResultID]persistedEdge
 
+	// detachedSessionResources holds, per result, the requirements of the
+	// inputs it no longer depends on (DetachReceiver): it requires them as
+	// it did while it depended on them. Kept beside the entry, since few
+	// entries have any.
+	detachedSessionResources map[sharedResultID]*set.TreeSet[SessionResourceHandle]
+
 	// per-term input provenance indicates whether each input slot was
 	// result-backed or digest-only when the term was observed
 	termInputProvenance map[egraphTermID][]egraphInputProvenanceKind
@@ -3740,7 +4006,15 @@ type Cache struct {
 	// arbitrary entries; guarded by callsMu.
 	nextArbitraryResultID uint64
 
-	sessionResultIDsBySession         map[string]map[sharedResultID]struct{}
+	sessionResultIDsBySession map[string]map[sharedResultID]struct{}
+	// sessionScopedResultIDs holds, per session and owner scope, the session
+	// edges claimed under that scope (WithOwnerScope) rather than under the
+	// session itself. Each edge is an ownership unit of its own, so a result
+	// two scopes hold outlives the release of either (ReleaseOwnerScope).
+	sessionScopedResultIDs map[string]map[string]map[sharedResultID]struct{}
+	// sessionScopePins holds, per session and owner scope, the work still
+	// running under the scope that a release of it waits for (PinOwnerScope).
+	sessionScopePins                  map[string]map[string]*ownerScopePin
 	sessionArbitraryCallKeysBySession map[string]map[string]struct{}
 	sessionLazySpansBySession         map[string]map[sharedResultID]trace.SpanContext
 	// sessionLazySpansProvisional marks the sessionLazySpansBySession entries
@@ -3755,13 +4029,25 @@ type Cache struct {
 	// module API call returns are recorded once on the returned result with
 	// ownsClosure set, and lookups resolve closure ownership on demand by
 	// walking dep edges upward via depParents.
-	sessionResultInstallSpans map[string]map[sharedResultID]*sessionResultInstalls
+	//
+	// Installs are kept per owner scope (the session's own is ""), like the
+	// session edges they are recorded beside: a released scope's installs
+	// go with it.
+	sessionResultInstallSpans map[string]map[string]map[sharedResultID]*sessionResultInstalls
 	// sessionLazyAnchors holds, per session and result, the evaluation that
 	// carries the result's cause links; see beginOTelLazyOp.
 	sessionLazyAnchors           map[string]map[sharedResultID]sessionLazyAnchor
 	sessionResourcesBySession    map[string]map[SessionResourceHandle]*sessionResourceBindings
 	sessionHandlesBySession      map[string]*set.TreeSet[SessionResourceHandle]
 	sessionVolatileVarsBySession map[string]map[string]string
+
+	// claimSites counts where sessions claim under their own scope, while
+	// the debug server asks for it (cache_debug_claims.go).
+	claimSites claimSites
+	// freed counts what left the cache, and why (cache_debug_freed.go).
+	freed cacheFreedStats
+	// upkeep keeps what the metadata prunes did (cache_debug_upkeep.go).
+	upkeep cacheUpkeepStats
 
 	sqlDB *sql.DB
 	// persistent normalized cache store (disk persistence/import).
@@ -3841,6 +4127,13 @@ type Cache struct {
 	// testAfterRetentionDrop runs after a retention edge is dropped, with no
 	// lock held.
 	testAfterRetentionDrop func(sharedResultID)
+	// testRetainedSaveWindow, when set, is the window the retained store's
+	// saves leave between them in place of retainedSaveWindow, and
+	// testRetainedSaved runs after each save they make, with when it began
+	// and ended. Both are set before the cache is opened: the saves'
+	// goroutine reads them.
+	testRetainedSaveWindow time.Duration
+	testRetainedSaved      func(began, ended time.Time)
 	// persisted-decode singleflight hooks (ensurePersistedHitValueLoaded):
 	// before acquiring the decode state's mu in the join-or-lead region, after a
 	// joiner captured the published channel, and after a leader published
@@ -5054,6 +5347,9 @@ type ongoingCall struct {
 	clientScopeLease            *engine.ClientLifecycleLease
 	releaseOperationLeaseFn     func(context.Context) error
 	releaseSharedWorkLeasesOnce sync.Once
+	// unpinOwnerScope lets the owner scope the callback runs under be
+	// released (PinOwnerScope), with the shared work's leases.
+	unpinOwnerScope func()
 	// producerClosed is set under callsMu when the callback or the result's
 	// publication failed after the session whose scope the work runs under began
 	// closing. The call is retired from ongoingCalls at the same time, so a
@@ -5232,6 +5528,9 @@ func (oc *ongoingCall) releaseSharedWorkLeases(ctx context.Context) error {
 			err = oc.releaseOperationLeaseFn(ctx)
 		}
 		oc.clientScopeLease.Release()
+		if oc.unpinOwnerScope != nil {
+			oc.unpinOwnerScope()
+		}
 	})
 	return err
 }
@@ -5541,6 +5840,12 @@ func (c *Cache) addExplicitDependency(ctx context.Context, parent AnyResult, dep
 // one egraphMu critical section, recomputing the required sets once for all
 // of them rather than once per edge.
 func (c *Cache) addExplicitDependencies(ctx context.Context, parent AnyResult, deps []AnyResult, reason string) error {
+	return c.addExplicitDependenciesHeld(ctx, parent, deps, false, reason)
+}
+
+// addExplicitDependenciesHeld is addExplicitDependencies for deps the parent
+// only keeps alive when held is set (sharedResult.heldDeps).
+func (c *Cache) addExplicitDependenciesHeld(ctx context.Context, parent AnyResult, deps []AnyResult, held bool, reason string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -5579,7 +5884,7 @@ func (c *Cache) addExplicitDependencies(ctx context.Context, parent AnyResult, d
 			return fmt.Errorf("add explicit dependency: dep result %d was already collected", depShared.id)
 		}
 	}
-	return c.addExplicitDependenciesLocked(ctx, parentShared, depShareds, reason)
+	return c.addDependenciesLocked(ctx, parentShared, depShareds, held, reason)
 }
 
 func (c *Cache) addExplicitDependencyLocked(
@@ -5597,6 +5902,20 @@ func (c *Cache) addExplicitDependenciesLocked(
 	deps []*sharedResult,
 	reason string,
 ) error {
+	return c.addDependenciesLocked(ctx, parentRes, deps, false, reason)
+}
+
+// addDependenciesLocked is addExplicitDependenciesLocked for deps the parent
+// only keeps alive when held is set (sharedResult.heldDeps). An ordinary edge
+// to a dep the parent so far only held makes it an ordinary dep: what it
+// requires becomes the parent's requirement.
+func (c *Cache) addDependenciesLocked(
+	ctx context.Context,
+	parentRes *sharedResult,
+	deps []*sharedResult,
+	held bool,
+	reason string,
+) error {
 	if parentRes == nil {
 		return nil
 	}
@@ -5607,7 +5926,13 @@ func (c *Cache) addExplicitDependenciesLocked(
 			continue
 		}
 		if !parentRes.deps.add(depRes.id) {
+			if !held && c.unholdDepLocked(parentRes.id, depRes.id) {
+				added = true
+			}
 			continue
+		}
+		if held {
+			c.holdDepLocked(parentRes.id, depRes.id)
 		}
 		parentRes.dependencyOwnershipRevision++
 		c.rememberDependencyEdgeLocked(parentRes, depRes)
@@ -7126,6 +7451,9 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			clientScopeLease.Release()
 			return fmt.Errorf("start lazy evaluation: %w", err)
 		}
+		// The attempt claims under its first waiter's owner scope and can
+		// outlive that waiter: the scope is not released from under it.
+		unpinOwnerScope := c.pinOwnerScopeOf(attemptCtx)
 		evalCtx := attemptCtx
 		lazyEval := g.eval
 		resultCall := shared.loadResultCall()
@@ -7223,6 +7551,7 @@ func (c *Cache) runLazyTask(ctx context.Context, res AnyResult, shared *sharedRe
 			spawnStep.End(nil)
 			// Finish the cache operation (including any deferred ReleaseSession
 			// cleanup) before releasing the runtime that owns this work.
+			defer unpinOwnerScope()
 			defer clientScopeLease.Release()
 			defer attemptOp.finish(false)
 			if spec != nil {
@@ -7459,6 +7788,7 @@ func (c *Cache) CloseWithShutdownError(ctx context.Context, cause error) error {
 		c.closePartPrefetch()
 		c.closeStoredBodies()
 		c.partReads.flush()
+		c.stopRetainedSaves()
 		if err := c.waitForQuiescence(ctx); err != nil {
 			slog.Error("dagql cache close failed waiting for quiescence; persistence will remain dirty", "err", err)
 			c.closeErr = errors.Join(c.closeErr, fmt.Errorf("wait for dagql cache quiescence: %w", err))
@@ -7473,6 +7803,9 @@ func (c *Cache) CloseWithShutdownError(ctx context.Context, cause error) error {
 				c.closeErr = errors.Join(c.closeErr, err)
 			}
 		}
+		// A stop that is not clean leaves the retained store for the next
+		// start; after a clean one the store below holds everything.
+		c.closeRetainedStore(c.persistDBPath, c.closeErr == nil)
 		if c.closeErr != nil {
 			if closeErr := closeCacheDBs(c.sqlDB, c.pdb); closeErr != nil {
 				slog.Error("failed to close dagql persistence databases after cache close error", "err", closeErr)
@@ -7511,6 +7844,7 @@ func (c *Cache) CloseDiscardingPersistence() error {
 		c.closeStoredBodies()
 		// Nothing is reported for a cache whose state is discarded.
 		c.stopOwedPartReports()
+		c.closeRetainedStore(c.persistDBPath, true)
 		slog.Info(
 			"discarding dagql cache without persistence",
 			"hasSQLDB", c.sqlDB != nil,
@@ -7675,6 +8009,7 @@ func (c *Cache) deleteResultLocked(res *sharedResult) {
 	c.releaseFrameLocked(res.loadResultCall())
 	deleteCounted(c.resultsByID, res.id, &c.graphSlack.resultsByID)
 	c.chargeLeftLocked(res)
+	delete(c.detachedSessionResources, res.id)
 	c.partReads.forget(res.id)
 	// An entry that leaves the cache leaves its pool, with what it held
 	// there.
@@ -8762,6 +9097,8 @@ func (c *Cache) getOrInitCallInner(
 	decline.raise = func() { c.releaseJoinersOfDeclinedReuse(oc) }
 	decline.bindRun = func() { c.bindRunToProducer(oc) }
 	borrowed.onBorrow = func() { c.releaseWaitersLackingBorrowed(oc) }
+	// Keep the producer's owner scope alive through shared publication.
+	oc.unpinOwnerScope = c.PinOwnerScope(ctx, sessionID)
 	// The call that starts the run waits on it, and is not one that joined it.
 	addWaitLocked(ctx, oc, false, nil)
 	if req.IsPersistable {
@@ -9071,6 +9408,23 @@ func (c *Cache) lookupCacheForDigests(
 	recipeDigest digest.Digest,
 	extraDigests []call.ExtraDigest,
 ) (AnyResult, bool, error) {
+	return c.lookupCacheForDigestsUnmet(ctx, sessionID, resolver, recipeDigest, extraDigests, nil)
+}
+
+// lookupCacheForDigestsUnmet is lookupCacheForDigests that also says, on a
+// miss, when the cache does hold a result for the digests and the session
+// may not use it only for want of session resources: unmet is then set to the
+// handles the session has not bound, of the result that wants the fewest. A
+// caller that can bind them (see recipeLoadState.bindRecipeSessionResources)
+// looks the digests up again.
+func (c *Cache) lookupCacheForDigestsUnmet(
+	ctx context.Context,
+	sessionID string,
+	resolver TypeResolver,
+	recipeDigest digest.Digest,
+	extraDigests []call.ExtraDigest,
+	unmet *[]SessionResourceHandle,
+) (AnyResult, bool, error) {
 	if sessionID == "" {
 		return nil, false, errors.New("lookup cache for digests: empty session ID")
 	}
@@ -9090,6 +9444,9 @@ func (c *Cache) lookupCacheForDigests(
 	c.traceLookupAttempt(ctx, recipeDigest.String(), "", nil, false)
 	hitRes := c.selectLookupCandidateForSessionLocked(sessionID, match.candidates)
 	if hitRes == nil {
+		if unmet != nil {
+			*unmet = c.unmetSessionResourcesLocked(sessionID, match.candidates)
+		}
 		c.traceLookupMissNoMatch(ctx, recipeDigest.String(), false, -1, "", 0)
 		c.egraphMu.Unlock()
 		return nil, false, nil
@@ -9134,6 +9491,13 @@ func (c *Cache) lookupCacheForDigests(
 			// lookupCacheForRequest): it is taken back, and the call runs
 			// instead.
 			c.takeBackRefused(ctx, hitShared, err)
+			return nil, false, nil
+		}
+		if errors.Is(err, ErrPersistedDecodeMiss) {
+			// The hit's saved value can no longer be rebuilt (see
+			// lookupCacheForRequest): it is taken back, and the recipe is
+			// loaded as on any miss.
+			c.takeBackRefusedMerged(ctx, hitShared)
 			return nil, false, nil
 		}
 		return nil, false, err
@@ -9493,6 +9857,10 @@ func (c *Cache) releaseOngoingCallHandoff(ctx context.Context, oc *ongoingCall) 
 		oc.pendingEdge.created = true
 	}
 	queue, decErr := c.decrementIncomingOwnershipLocked(ctx, oc.res, nil)
+	if len(queue) > 0 {
+		// Only then: a call's handoff is on every call's path.
+		ctx, _ = withCacheRemoval(ctx, removalCallHandoff)
+	}
 	collectReleases, collectErr := c.collectUnownedResultsLocked(context.WithoutCancel(ctx), queue)
 	c.egraphMu.Unlock()
 	oc.handoffHoldActive = false
@@ -9523,6 +9891,7 @@ func (c *Cache) rollbackPartialPublicationLocked(ctx context.Context, res *share
 	c.removeResultFromEgraphLocked(ctx, res)
 	res.deps = nil
 	c.dependencyEdges -= int64(len(res.depParents))
+	delete(c.heldDeps, res.id)
 	res.depParents = nil
 
 	var (
@@ -9749,6 +10118,10 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 	type resultCallDep struct {
 		resultID sharedResultID
 		path     string
+		// held says every reference to the result is in a lazy-reference
+		// argument: the row keeps it without requiring what it requires
+		// (sharedResult.heldDeps).
+		held bool
 	}
 	var resultCallDeps []resultCallDep
 	if !resWasCacheBacked {
@@ -9762,8 +10135,12 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			resultCall = req.ResultCall
 		}
 		if resultCall != nil {
-			seenResults := map[sharedResultID]struct{}{}
+			// The index of each result's dependency in resultCallDeps.
+			seenResults := map[sharedResultID]int{}
 			seenCalls := map[*ResultCall]struct{}{}
+			// lazyDepth counts the lazy-reference arguments the walk is
+			// inside.
+			lazyDepth := 0
 
 			var joinPath func(string, string) string
 			var walkFrame func(string, *ResultCall) error
@@ -9795,13 +10172,18 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 				if resultID == oc.res.id {
 					return nil
 				}
-				if _, seen := seenResults[resultID]; seen {
+				if i, seen := seenResults[resultID]; seen {
+					if lazyDepth == 0 {
+						// An ordinary reference to it too.
+						resultCallDeps[i].held = false
+					}
 					return nil
 				}
-				seenResults[resultID] = struct{}{}
+				seenResults[resultID] = len(resultCallDeps)
 				resultCallDeps = append(resultCallDeps, resultCallDep{
 					resultID: resultID,
 					path:     path,
+					held:     lazyDepth > 0,
 				})
 				return nil
 			}
@@ -9853,7 +10235,14 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 					if arg == nil {
 						continue
 					}
-					if err := walkLiteral(joinPath(path, "arg:"+arg.Name), arg.Value); err != nil {
+					if arg.lazyRef {
+						lazyDepth++
+					}
+					err := walkLiteral(joinPath(path, "arg:"+arg.Name), arg.Value)
+					if arg.lazyRef {
+						lazyDepth--
+					}
+					if err != nil {
 						return fmt.Errorf("arg %q: %w", arg.Name, err)
 					}
 				}
@@ -10138,7 +10527,13 @@ func (c *Cache) initCompletedResult(ctx context.Context, resolver TypeResolver, 
 			return failPartialPublication(fmt.Errorf("retain result call ref %d: missing cached result", depID))
 		}
 		if !oc.res.deps.add(depID) {
+			if !dep.held {
+				c.unholdDepLocked(oc.res.id, depID)
+			}
 			continue
+		}
+		if dep.held {
+			c.holdDepLocked(oc.res.id, depID)
 		}
 		oc.res.dependencyOwnershipRevision++
 		c.rememberDependencyEdgeLocked(oc.res, depRes)
@@ -10355,9 +10750,13 @@ func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, r
 		return nil
 	}
 
+	return c.linkAttachedDependencies(ctx, sessionID, parent, attachedSelf, deps)
+}
+
+func (c *Cache) linkAttachedDependencies(ctx context.Context, sessionID string, parent *sharedResult, attachedSelf AnyResult, deps []DependencyResult) error {
 	seen := make(map[sharedResultID]bool, len(deps))
 	edges := make([]AnyResult, 0, len(deps))
-	var owned []AnyResult
+	var owned, held []AnyResult
 	for _, dep := range deps {
 		if dep.Result == nil {
 			continue
@@ -10367,6 +10766,15 @@ func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, r
 			return fmt.Errorf("attach dependency result %T: unexpected detached result", dep.Result)
 		}
 		if attachedDepRes.id == parent.id {
+			continue
+		}
+		if dep.Held {
+			// Added after the ordinary edges, so one of those to the same
+			// dep wins whatever the order they were returned in.
+			held = append(held, dep.Result)
+			if dep.Owned {
+				owned = append(owned, dep.Result)
+			}
 			continue
 		}
 		if alreadyOwned, ok := seen[attachedDepRes.id]; ok {
@@ -10385,6 +10793,9 @@ func (c *Cache) attachDependencyResults(ctx context.Context, sessionID string, r
 		}
 	}
 	if err := c.addExplicitDependencies(ctx, attachedSelf, edges, "attached_dependency_result"); err != nil {
+		return err
+	}
+	if err := c.addExplicitDependenciesHeld(ctx, attachedSelf, held, true, "held_dependency_result"); err != nil {
 		return err
 	}
 	// Owned deps inherit the parent's install span — failures in their
