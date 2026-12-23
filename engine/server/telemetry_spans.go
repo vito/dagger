@@ -63,7 +63,7 @@ func (ps *PubSub) SpansQueryHandler(w http.ResponseWriter, r *http.Request, reco
 	}
 	w.Header().Set("Content-Type", enginetel.LiveContentType)
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set(enginetel.LiveFeaturesHeader, liveTelemetryFeatures)
+	record.setLiveTelemetryHeaders(w.Header())
 	if err := writeSpanQueryFrames(w, result, enginetel.MaxLivePayloadSize); err != nil {
 		// The connection failed mid-stream. Returning err would have
 		// httpHandlerFunc append a plaintext HTTP error to a binary frame.
