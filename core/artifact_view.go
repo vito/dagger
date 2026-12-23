@@ -390,6 +390,7 @@ func (obj *ModuleObject) artifactViewField() (dagql.Field[*ModuleObject], error)
 	return dagql.Field[*ModuleObject]{
 		Spec: &dagql.FieldSpec{
 			Name: artifactViewField, Type: obj, Module: module, ModuleProvider: provider,
+			StoredOnReceiver: true,
 			GetDynamicInput: func(ctx context.Context, self dagql.AnyResult, args map[string]dagql.Input, _ call.View, req *dagql.CallRequest) error {
 				// Views carry concrete installed SDK types. Equal source content
 				// under another installation name cannot reuse this result.
