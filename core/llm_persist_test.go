@@ -326,6 +326,7 @@ func TestLLMPersistsCompactionAcrossRestart(t *testing.T) {
 				return nil, err
 			}
 			llm.compaction = llmCompactionConfig{disabled: true, tokens: 12345, instructions: "keep decisions", settled: 456}
+			llm.maxAPICalls = 6
 			llm.discardedUsage = LLMTokenUsage{TotalTokens: 3}
 			return llm, nil
 		}),
@@ -342,6 +343,7 @@ func TestLLMPersistsCompactionAcrossRestart(t *testing.T) {
 	encoding, err := dagql.DefaultPersistedSelfCodec.EncodeResult(ctx, cache, leaf)
 	require.NoError(t, err)
 	require.Contains(t, string(encoding.Envelope.ObjectJSON), `"baseArchive":true`)
+	require.Contains(t, string(encoding.Envelope.ObjectJSON), `"maxSteps":6`)
 	require.NotContains(t, string(encoding.Envelope.ObjectJSON), "old answer")
 	_, err = cache.RetainResult(ctx, leaf)
 	require.NoError(t, err)
@@ -363,6 +365,7 @@ func TestLLMPersistsCompactionAcrossRestart(t *testing.T) {
 	require.Equal(t, want.MessageHistory(true), got.MessageHistory(true))
 	require.Equal(t, want.RetainedMessageCount(), got.RetainedMessageCount())
 	require.Equal(t, want.compaction, got.compaction)
+	require.Equal(t, want.maxAPICalls, got.maxAPICalls)
 	require.Equal(t, want.discardedUsage, got.discardedUsage)
 	require.Equal(t, want.archive.usage, got.archive.usage)
 }

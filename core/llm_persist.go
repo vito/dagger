@@ -47,10 +47,11 @@ type persistedLLMPayload struct {
 	Compaction     persistedLLMCompaction `json:"compaction,omitzero"`
 	DiscardedUsage LLMTokenUsage          `json:"discardedUsage,omitzero"`
 
-	Model              string   `json:"model,omitempty"`
-	Provider           string   `json:"provider,omitempty"`
-	ReasoningEffort    string   `json:"reasoningEffort,omitempty"`
-	MaxSteps           int      `json:"maxSteps,omitempty"`
+	Model           string `json:"model,omitempty"`
+	Provider        string `json:"provider,omitempty"`
+	ReasoningEffort string `json:"reasoningEffort,omitempty"`
+	// Keep the historical JSON key so saved legacy API-call caps still load.
+	MaxAPICalls        int      `json:"maxSteps,omitempty"`
 	OwnerAgentHandle   string   `json:"ownerAgentHandle,omitempty"`
 	ToolsOwnerAgent    string   `json:"toolsOwnerAgent,omitempty"`
 	ComposingExpertise []string `json:"composingExpertise,omitempty"`
@@ -188,7 +189,7 @@ func (llm *LLM) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEnc
 		Model:              llm.model,
 		Provider:           llm.provider,
 		ReasoningEffort:    llm.reasoningEffort,
-		MaxSteps:           llm.maxSteps,
+		MaxAPICalls:        llm.maxAPICalls,
 		OwnerAgentHandle:   llm.OwnerAgentHandle,
 		ToolsOwnerAgent:    m.ownerAgent,
 		ComposingExpertise: llm.ComposingExpertise,
@@ -362,7 +363,7 @@ func (*LLM) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeC
 		model:              payload.Model,
 		provider:           payload.Provider,
 		reasoningEffort:    payload.ReasoningEffort,
-		maxSteps:           payload.MaxSteps,
+		maxAPICalls:        payload.MaxAPICalls,
 		compaction:         llmCompactionConfig{disabled: payload.Compaction.Disabled, tokens: payload.Compaction.Tokens, instructions: payload.Compaction.Instructions, settled: payload.Compaction.Settled},
 		discardedUsage:     payload.DiscardedUsage,
 		mcp:                newMCP(),
