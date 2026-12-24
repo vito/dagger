@@ -532,7 +532,6 @@ func carryConversationState(old, s *LLMSession) {
 		prev.autoCompactL.Unlock()
 		a.autoCompactL.Unlock()
 		a.references = slices.Clone(prev.references)
-		a.prevContextTokens = prev.prevContextTokens
 		a.prevStepContext = prev.prevStepContext
 	}
 }

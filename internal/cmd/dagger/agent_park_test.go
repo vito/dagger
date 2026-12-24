@@ -129,7 +129,7 @@ func TestCarryConversationState(t *testing.T) {
 	prev.agentHandle = "h1"
 	prev.autoCompact = false
 	prev.references = []referenceInfo{{original: "~/notes.md", mount: ".refs/~/notes.md"}}
-	prev.prevContextTokens, prev.prevStepContext = 1200, 300
+	prev.prevStepContext = 300
 	old.agents = []*sessionAgent{prev}
 
 	s := &LLMSession{}
@@ -144,7 +144,6 @@ func TestCarryConversationState(t *testing.T) {
 
 	require.False(t, restored.ShouldAutocompact())
 	require.Equal(t, prev.references, restored.references)
-	require.Equal(t, 1200, restored.prevContextTokens)
 	require.Equal(t, 300, restored.prevStepContext)
 	require.True(t, unrelated.ShouldAutocompact(), "a conversation with no predecessor keeps its defaults")
 	require.True(t, placeholder.ShouldAutocompact())
