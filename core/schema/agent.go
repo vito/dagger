@@ -171,7 +171,8 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Reevaluate().
 			Doc(`The conversation's message history as of the last committed step, as structured messages: what snapshot's messages would return.`,
 				`The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).`,
-				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`),
+				`Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.`).
+			Args(includeCompactedArg()),
 
 		dagql.NodeFunc("transcript", s.transcript).
 			View(AfterVersion(crossSessionVersion)).
@@ -230,6 +231,12 @@ func (s agentSchema) Install(srv *dagql.Server) {
 			Args(
 				dagql.Arg("ref").Doc(`The message's short ref within this agent's runtime, e.g. "#3": the token its attribution header shows and a reply's replyTo names. A bare ordinal ("3") is accepted too.`),
 			),
+
+		dagql.NodeFunc("compact", s.compact).
+			View(AfterVersion(core.LLMCompactionVersion)).
+			Experimental("Agent APIs are likely to change.").
+			DoNotCache("Compacts the live conversation at a step boundary.").
+			Doc(`Generate a handoff as with LLM.compact, in place at the next step boundary. Preserves the mailbox and active turn, without starting or resuming the agent. Only the owning session may compact an agent.`),
 
 		dagql.NodeFunc("pause", s.pause).
 			Experimental("Agent APIs are likely to change.").
@@ -557,7 +564,7 @@ const agentConversationInput = "agentConversation"
 // stores the newer conversation's answer under the older key, which is only
 // ever asked for again if the agent is reseeded back to that very
 // conversation; a read then sees the later history until its next step.
-func agentConversationCacheKey(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}, req *dagql.CallRequest) error {
+func agentConversationCacheKey[A any](ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ A, req *dagql.CallRequest) error {
 	agents, err := agentRuntimes(ctx)
 	if err != nil {
 		return err
@@ -569,12 +576,12 @@ func agentConversationCacheKey(ctx context.Context, parent dagql.ObjectResult[*c
 	return req.SetImplicitInput(ctx, agentConversationInput, dagql.NewString(digest))
 }
 
-func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) ([]*core.LLMMessage, error) {
+func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], args llmMessagesArgs) ([]*core.LLMMessage, error) {
 	llm, err := agentConversation(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
-	return llmMessageList(llm), nil
+	return llm.MessageHistory(args.IncludeCompacted), nil
 }
 
 func (s agentSchema) transcript(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (string, error) {
@@ -803,6 +810,21 @@ func (s agentSchema) stop(ctx context.Context, parent dagql.ObjectResult[*core.A
 	// one session teardown performs on every surviving entry — the terminal
 	// telemetry record carries the difference (core.AgentStopReason).
 	if err := rt.Stop(ctx, args.Kill, nil, core.AgentStopExplicit); err != nil {
+		return res, err
+	}
+	return agentSelfID(ctx, parent)
+}
+
+func (s agentSchema) compact(ctx context.Context, parent dagql.ObjectResult[*core.Agent], _ struct{}) (res dagql.Result[core.AgentID], _ error) {
+	agents, err := agentRuntimes(ctx)
+	if err != nil {
+		return res, err
+	}
+	rt, err := agents.RequireOwned(ctx, parent, "compaction")
+	if err != nil {
+		return res, err
+	}
+	if err := rt.Compact(ctx); err != nil {
 		return res, err
 	}
 	return agentSelfID(ctx, parent)

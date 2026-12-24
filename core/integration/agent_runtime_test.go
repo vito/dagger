@@ -643,6 +643,112 @@ func (AgentRuntimeSuite) TestResumeStepsPendingSeed(ctx context.Context, t *test
 	require.Equal(t, 1, strings.Count(transcript, prompt))
 }
 
+// A recording exported from active context rejects a replay of the archive.
+// Read both views back through generated SDK IDs, not the telemetry stream.
+func (AgentRuntimeSuite) TestCompaction(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := sdkcore.NewQuery(c)
+	text := func(s string) []sdkcore.LLMContentBlockInput {
+		return []sdkcore.LLMContentBlockInput{{Kind: sdkcore.LLMContentBlockKindText, Text: s}}
+	}
+	model := cannedRecordingModel(ctx, t, c, dag.LLM().WithCompaction("current handoff").WithPrompt("continue").WithResponse(text("resumed")))
+	seed := dag.LLM(sdkcore.LLMOpts{Model: model}).
+		WithPrompt("old prompt").WithResponse(text("old reply")).
+		WithCompaction("old handoff").WithCompaction("current handoff")
+	// A recording has no catalog window. A custom threshold survives a
+	// toggle, but an explicit reset must restore the unknown-window default
+	// even in Go, where zero-valued optional arguments are omitted.
+	custom := seed.WithAutoCompaction(true, sdkcore.LLMWithAutoCompactionOpts{Threshold: 1234})
+	off := custom.WithAutoCompaction(false)
+	threshold, err := off.WithAutoCompaction(true).AutoCompactionThreshold(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 1234, threshold)
+	reset := off.WithoutAutoCompactionThreshold()
+	enabled, err := reset.AutoCompactionEnabled(ctx)
+	require.NoError(t, err)
+	require.False(t, enabled)
+	threshold, err = reset.WithAutoCompaction(true).AutoCompactionThreshold(ctx)
+	require.NoError(t, err)
+	require.Zero(t, threshold)
+
+	pending, err := seed.HasPending(ctx)
+	require.NoError(t, err)
+	require.False(t, pending)
+	// The visualizer must be able to separate retained usage from the
+	// first fresh measurement in request order, without reading the archive.
+	vizID, err := seed.WithPrompt("first").WithResponse(text("reply")).
+		WithPrompt("recent").WithResponse(text("kept")).WithCompaction("handoff").
+		WithPrompt("next").WithResponse(text("fresh")).ID(ctx)
+	require.NoError(t, err)
+	viz, err := testutil.QueryWithClient[struct {
+		Node struct{ Retained int } `json:"node"`
+	}](c, t, `query($id: ID!) { node(id: $id) { ... on LLM { retained: __retainedMessageCount } } }`,
+		&testutil.QueryOptions{Variables: map[string]any{"id": vizID}})
+	require.NoError(t, err)
+	require.Equal(t, 3, viz.Node.Retained, "handoff, recent prompt, retained response")
+	all, err := seed.Messages(ctx, sdkcore.LLMMessagesOpts{IncludeCompacted: true})
+	require.NoError(t, err)
+	require.Len(t, all, 4)
+	agent, err := seed.Spawn(ctx)
+	require.NoError(t, err)
+	msg, err := agent.Send(ctx, "continue")
+	require.NoError(t, err)
+	reply, err := msg.Response(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "resumed", reply)
+	active, err := agent.Messages(ctx)
+	require.NoError(t, err)
+	require.Len(t, active, 3)
+	role, err := active[0].Role(ctx)
+	require.NoError(t, err)
+	require.Equal(t, sdkcore.LLMMessageRoleSummary, role)
+	full, err := agent.Messages(ctx, sdkcore.AgentMessagesOpts{IncludeCompacted: true})
+	require.NoError(t, err)
+	require.Len(t, full, 6)
+	for i, msg := range full {
+		compacted, err := msg.Compacted(ctx)
+		require.NoError(t, err)
+		require.Equal(t, i < 3, compacted)
+	}
+}
+
+// The API version of whoever creates a conversation sets its auto-compaction
+// default, in either direction across a module call.
+func (AgentRuntimeSuite) TestCompactionDefaultAcrossModule(ctx context.Context, t *testctx.T) {
+	c := connect(ctx, t)
+	dag := sdkcore.NewQuery(c)
+	err := dag.Directory().
+		WithNewFile("dagger.json", `{"name":"legacy","engineVersion":"v1.0.0","sdk":"dang"}`).
+		WithNewFile("main.dang", `type Legacy {
+  make: LLM! {
+    llm(model: "test-model").withPrompt("legacy")
+  }
+
+  extend(base: LLM!): LLM! {
+    base.withPrompt("legacy")
+  }
+}`).AsModule().Serve(ctx)
+	require.NoError(t, err)
+	base, err := dag.LLM(sdkcore.LLMOpts{Model: "test-model"}).ID(ctx)
+	require.NoError(t, err)
+
+	type policy struct{ AutoCompactionEnabled bool }
+	res, err := testutil.QueryWithClient[struct {
+		LLM    policy `json:"llm"`
+		Legacy struct{ Make, Extend policy }
+	}](c, t, `query($base: ID!) {
+		llm(model: "test-model") { autoCompactionEnabled }
+		legacy {
+			make { autoCompactionEnabled }
+			extend(base: $base) { autoCompactionEnabled }
+		}
+	}`, &testutil.QueryOptions{Variables: map[string]any{"base": base}})
+	require.NoError(t, err)
+	require.True(t, res.LLM.AutoCompactionEnabled)
+	require.False(t, res.Legacy.Make.AutoCompactionEnabled)
+	require.True(t, res.Legacy.Extend.AutoCompactionEnabled)
+}
+
 // TestSendAwait covers the mailbox happy path: send opens a turn (STARTED),
 // response returns that turn's reply, the consumed message appears in the
 // snapshot's history (influence ⇔ append), and two sequential turns against

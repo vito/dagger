@@ -357,16 +357,16 @@ func (c *GenaiClient) processStreamResponse(
 		}
 
 		if len(res.Candidates) == 0 {
-			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: "no response from model"}
+			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: "no response from model", TokenUsage: tokenUsage}
 		}
 		candidate := res.Candidates[0]
 		if candidate.Content == nil {
-			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: string(candidate.FinishReason)}
+			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: string(candidate.FinishReason), TokenUsage: tokenUsage}
 		}
 		// A blocked or truncated candidate can arrive with content attached, so
 		// the finish reason is checked even when Content is set.
 		if !genaiFinishedCleanly(candidate.FinishReason) {
-			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: string(candidate.FinishReason)}
+			return contentBlocks, tokenUsage, &ModelFinishedError{Reason: string(candidate.FinishReason), TokenUsage: tokenUsage}
 		}
 
 		for _, part := range candidate.Content.Parts {
@@ -464,8 +464,8 @@ func decodeThoughtSignature(signature string) []byte {
 // (omitting the config does not necessarily disable the model's thinking).
 // Known budget-only models, such as Gemini 2.5, reject thinkingLevel; newer
 // and uncatalogued models receive the requested native level.
-func (c *GenaiClient) thinkingConfig() *genai.ThinkingConfig {
-	effort := c.endpoint.ReasoningEffort
+func (c *GenaiClient) thinkingConfig(opts *LLMCallOpts) *genai.ThinkingConfig {
+	effort := c.endpoint.effortFor(opts)
 	if effort == "" || effort == "none" || c.endpoint.ReasoningMode == LLMReasoningUnsupported {
 		return nil
 	}
@@ -559,7 +559,7 @@ func (c *GenaiClient) SendQuery(ctx context.Context, history []*LLMMessage, tool
 	config := &genai.GenerateContentConfig{
 		SystemInstruction: systemInstruction,
 		Tools:             genaiTools,
-		ThinkingConfig:    c.thinkingConfig(),
+		ThinkingConfig:    c.thinkingConfig(opts),
 	}
 	// Apply an explicit maxTokens cap; left unset, Gemini defaults to the
 	// model's maximum output tokens.
@@ -611,6 +611,7 @@ func (c *GenaiClient) SendQuery(ctx context.Context, history []*LLMMessage, tool
 		tokenHandler,
 	)
 	if err != nil {
+		opts.reportPartialUsage(ctx, tokenUsage)
 		return nil, err
 	}
 

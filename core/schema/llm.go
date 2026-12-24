@@ -20,7 +20,7 @@ var _ SchemaResolvers = &llmSchema{}
 
 func (s llmSchema) Install(srv *dagql.Server) {
 	dagql.Fields[*core.Query]{
-		dagql.NodeFunc("llm", s.llm).
+		dagql.NodeFuncWithDynamicInputs("llm", s.llm, llmInputs).
 			WithInput(llmSessionInput).
 			Experimental("LLM support is not yet stabilized").
 			Doc(`Initialize a new LLM conversation.`).
@@ -32,6 +32,11 @@ func (s llmSchema) Install(srv *dagql.Server) {
 					View(AfterVersion("v1.0.0-0")),
 				dagql.Arg("maxAPICalls").Doc("Cap the number of API calls for this LLM").
 					View(BeforeVersion("v1.0.0-0")),
+				// llm has no view filter, so the call itself resolves in the
+				// internal view: without this, the cap is silently dropped.
+				unfilteredFieldLegacyArg("maxAPICalls"),
+				// Recorded by llmInputs, and in no released schema.
+				dagql.Arg("autoCompaction").View(core.UnfilteredFieldView).Internal(),
 			),
 		dagql.Func("llmContent", s.llmContent).
 			View(AfterVersion("v1.0.0-0")).
@@ -119,9 +124,10 @@ func (s llmSchema) Install(srv *dagql.Server) {
 		// entry's module's own, by position, so replay reproduces it (see
 		// core.ComposeExpertise).
 		dagql.Func("__withContributionOwner", func(_ context.Context, llm *core.LLM, args struct {
-			Owner    string
-			Messages []int `default:"[]"`
-			Skills   []int `default:"[]"`
+			Owner       string
+			Messages    []int `default:"[]"`
+			Skills      []int `default:"[]"`
+			ActiveCount int   `default:"0"` // for checkpoint readers after compaction
 		}) (*core.LLM, error) {
 			return llm.WithContributionOwner(args.Owner, args.Messages, args.Skills)
 		}).View(AfterVersion("v1.0.0-0")),
@@ -135,9 +141,53 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			WithInput(llmSessionInput).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("The model's total context window in tokens, or null if unknown (e.g. a local or uncatalogued model)."),
+		// The CLI context visualizer needs the same calibration boundary as contextTokens.
+		dagql.Func("__retainedMessageCount", func(_ context.Context, llm *core.LLM, _ struct{}) (int, error) {
+			return llm.RetainedMessageCount(), nil
+		}).View(AfterVersion(core.LLMCompactionVersion)),
 		dagql.Func("messages", s.messages).
-			View(AfterVersion("v1.0.0-0")).
-			Doc("The full message history, as structured messages."),
+			View(core.WithinView(AfterVersion("v1.0.0-0"), BeforeVersion(core.LLMCompactionVersion))).
+			Doc("The full message history, as structured messages.").
+			Args(includeCompactedArg()),
+		dagql.Func("messages", s.messages).
+			View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("The active conversation as structured messages, in request order.").
+			Args(includeCompactedArg()),
+		dagql.NodeFunc("compact", func(ctx context.Context, parent dagql.ObjectResult[*core.LLM], _ struct{}) (dagql.ObjectResult[*core.LLM], error) {
+			return parent.Self().Compact(ctx, parent)
+		}).
+			View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Generate and install a handoff summary of older exchanges with one tool-free model pass. Does nothing if there are no eligible exchanges. Does not answer pending input."),
+		dagql.Func("withAutoCompaction", s.withAutoCompaction).
+			View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Configure automatic compaction before each step, including inside loops and spawned agents.",
+				"The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.").
+			Args(
+				dagql.Arg("enabled").Doc("Whether to compact automatically."),
+				dagql.Arg("threshold").Doc("Compact once the context occupies this many tokens, or fewer if the model's window would leave too little room for output.",
+					"After a compaction that leaves the context near or above the threshold, or fails to give a usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.",
+					"Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens. Unknown windows require a positive threshold."),
+			),
+		dagql.Func("withoutAutoCompactionThreshold", func(_ context.Context, llm *core.LLM, _ struct{}) (*core.LLM, error) {
+			return llm.WithAutoCompaction(llm.AutoCompactionEnabled(), new(int64))
+		}).View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go."),
+		dagql.Func("autoCompactionThreshold", func(ctx context.Context, llm *core.LLM, _ struct{}) (int64, error) {
+			return llm.AutoCompactionThreshold(ctx)
+		}).WithInput(llmSessionInput).View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Occupied token threshold for the current model with default output limits, or zero when disabled or unknown. The next compaction can wait for a larger context than this: see the threshold argument of withAutoCompaction."),
+		dagql.Func("autoCompactionEnabled", func(_ context.Context, llm *core.LLM, _ struct{}) (bool, error) {
+			return llm.AutoCompactionEnabled(), nil
+		}).View(AfterVersion(core.LLMCompactionVersion)).Doc("Whether automatic compaction is enabled."),
+		dagql.Func("withCompactionInstructions", func(_ context.Context, llm *core.LLM, args struct{ Instructions string }) (*core.LLM, error) {
+			return llm.WithCompactionInstructions(args.Instructions), nil
+		}).View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.").
+			Args(dagql.Arg("instructions").Doc("Additional handoff requirements, or an empty string to clear them.")),
+		dagql.FuncWithDynamicInputs("withCompaction", s.withCompaction, compactionInputs).
+			View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).").
+			Args(dagql.Arg("summary").Doc("Background for continuation, not a new request or system instruction.")),
 		dagql.Func("transcript", s.transcript).
 			View(AfterVersion("v1.0.0-0")).
 			Doc("The message history rendered as a plain-text transcript, suitable for feeding back to an LLM (e.g. for summarization)."),
@@ -374,11 +424,15 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	// The content-block message model is only visible to v1+ module views;
 	// installing the classes with a view filter also filters their generated
 	// ID/load fields and Env/Binding extensions.
-	srv.InstallObject(dagql.NewClass[*core.LLMMessage](srv).View(AfterVersion("v1.0.0-0")))
+	messageClass := srv.InstallObject(dagql.NewClass[*core.LLMMessage](srv).View(AfterVersion("v1.0.0-0"))).(dagql.Class[*core.LLMMessage])
 	srv.InstallObject(dagql.NewClass[*core.LLMContentBlock](srv).View(AfterVersion("v1.0.0-0")))
 	srv.InstallObject(dagql.NewClass[*core.LLMSkill](srv).View(AfterVersion("v1.0.0-0")))
 	srv.InstallObject(dagql.NewClass[*core.LLMMessageOrigin](srv).View(AfterVersion("v1.0.0-0")))
 	dagql.Fields[*core.LLMMessage]{
+		dagql.Func("compacted", func(_ context.Context, msg *core.LLMMessage, _ struct{}) (bool, error) {
+			return msg.Compacted, nil
+		}).View(AfterVersion(core.LLMCompactionVersion)).
+			Doc("Whether this message has been replaced by a summary and is no longer in the active context."),
 		// Origin is an explicit nullable accessor rather than field:"true":
 		// absent (the user's own prompts, model output, tool results) is the
 		// common case, and a struct-derived pointer field renders non-null.
@@ -387,7 +441,14 @@ func (s llmSchema) Install(srv *dagql.Server) {
 			Doc(`Who put this message on the record, when it arrived through an agent mailbox.`,
 				`Null for the user's own prompts and for everything the model or tools produced.`),
 	}.Install(srv)
-	dagql.Fields[*core.LLMContentBlock]{}.Install(srv)
+	installMessageAccessors(messageClass)
+	dagql.Fields[*core.LLMContentBlock]{
+		// Give the context visualizer a weight including nested media without
+		// transferring the bytes or duplicating the image estimator in the CLI.
+		dagql.Func("__estimatedTokens", func(_ context.Context, block *core.LLMContentBlock, _ struct{}) (int64, error) {
+			return block.EstimatedTokens(), nil
+		}).View(AfterVersion(core.LLMCompactionVersion)),
+	}.Install(srv)
 	dagql.Fields[*core.LLMSkill]{}.Install(srv)
 	dagql.Fields[*core.LLMMessageOrigin]{}.Install(srv)
 	core.LLMMessageRoles.Install(srv, AfterVersion("v1.0.0-0"))
@@ -395,6 +456,55 @@ func (s llmSchema) Install(srv *dagql.Server) {
 	core.LLMMessageOriginKinds.Install(srv, AfterVersion("v1.0.0-0"))
 	dagql.MustInputSpec(core.LLMContentBlockInput{}).Install(srv, AfterVersion("v1.0.0-0"))
 	dagql.MustInputSpec(core.LLMMessageOriginInput{}).Install(srv, AfterVersion("v1.0.0-0"))
+}
+
+// installMessageAccessors gates how a summary reads on the reader's view, not
+// on how it got the message: a newer client can pass one by ID to an older
+// module, whose SDK can't decode the SUMMARY role.
+//
+// Keep the fields after origin and in this order, as in released introspection
+// snapshots. Field order contributes to generated client schema digests.
+func installMessageAccessors(class dagql.Class[*core.LLMMessage]) {
+	role := func(_ context.Context, msg *core.LLMMessage, _ struct{}) (core.LLMMessageRole, error) {
+		return msg.Role, nil
+	}
+	content := func(_ context.Context, msg *core.LLMMessage, _ struct{}) ([]*core.LLMContentBlock, error) {
+		return msg.Content, nil
+	}
+	usage := func(_ context.Context, msg *core.LLMMessage, _ struct{}) (*core.LLMTokenUsage, error) {
+		if msg.TokenUsage == nil {
+			// The field is non-null, so messages that never had usage
+			// recorded (prompts, tool results) serve zeros.
+			return &core.LLMTokenUsage{}, nil
+		}
+		return msg.TokenUsage, nil
+	}
+	const (
+		roleDoc    = "The role that produced this message."
+		contentDoc = "The message's content blocks, in the order the model produced them."
+	)
+	before, after := BeforeVersion(core.LLMCompactionVersion), AfterVersion(core.LLMCompactionVersion)
+	accessors := []dagql.Field[*core.LLMMessage]{
+		dagql.Func("role", forLegacyReader(role)).View(before).Doc(roleDoc),
+		dagql.Func("role", role).View(after).Doc(roleDoc),
+		dagql.Func("content", forLegacyReader(content)).View(before).Doc(contentDoc),
+		dagql.Func("content", content).View(after).Doc(contentDoc),
+	}
+	for _, accessor := range accessors {
+		accessor.Spec.Trivial = true // like a reflected field
+	}
+	class.Install(append(accessors,
+		dagql.Func("tokenUsage", forLegacyReader(usage)).View(before).
+			Doc("Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses."),
+		dagql.Func("tokenUsage", usage).View(after).
+			Doc("Token usage reported by the provider for the API call that produced this response or summary; otherwise zero."),
+	)...)
+}
+
+func forLegacyReader[T any](get func(context.Context, *core.LLMMessage, struct{}) (T, error)) func(context.Context, *core.LLMMessage, struct{}) (T, error) {
+	return func(ctx context.Context, msg *core.LLMMessage, args struct{}) (T, error) {
+		return get(ctx, msg.ForLegacyReader(), args)
+	}
 }
 
 func (s *llmSchema) messageOrigin(_ context.Context, msg *core.LLMMessage, _ struct{}) (dagql.Nullable[*core.LLMMessageOrigin], error) {
@@ -1036,13 +1146,35 @@ var llmSessionInput = dagql.ImplicitInput{
 	},
 }
 
-func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Query], args struct {
+type llmArgs struct {
 	Model    dagql.Optional[dagql.String]
 	Provider dagql.Optional[dagql.String]
 	// Legacy cap on API calls, only exposed to pre-v1 module views; v1+
 	// callers pass maxSteps to loop() instead.
 	MaxAPICalls dagql.Optional[dagql.Int] `name:"maxAPICalls"`
-}) (inst dagql.ObjectResult[*core.LLM], _ error) {
+	// AutoCompaction is the default for the view that created the
+	// conversation; see llmInputs.
+	AutoCompaction dagql.Optional[dagql.Boolean]
+}
+
+// llmInputs binds the auto-compaction default to the API view creating the
+// conversation. The call itself has no view, so record the default as an
+// argument, before cache lookup: views never share a conversation with
+// different defaults, and whoever replays, spawns or observes this one,
+// from any view, keeps its policy.
+func llmInputs(ctx context.Context, _ dagql.ObjectResult[*core.Query], args llmArgs, req *dagql.CallRequest) error {
+	if args.AutoCompaction.Valid {
+		return nil
+	}
+	srv, err := core.CurrentDagqlServer(ctx)
+	if err != nil {
+		return err
+	}
+	enabled := AfterVersion(core.LLMCompactionVersion).Contains(srv.View)
+	return req.SetArgInput(ctx, "autoCompaction", dagql.Opt(dagql.Boolean(enabled)), false)
+}
+
+func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Query], args llmArgs) (inst dagql.ObjectResult[*core.LLM], _ error) {
 	srv, err := core.CurrentDagqlServer(ctx)
 	if err != nil {
 		return inst, err
@@ -1066,6 +1198,7 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 		case defModel != "":
 			llmArgs := []dagql.NamedInput{
 				{Name: "model", Value: dagql.Opt(dagql.NewString(defModel))},
+				{Name: "autoCompaction", Value: args.AutoCompaction},
 			}
 			if defProvider != "" {
 				llmArgs = append(llmArgs, dagql.NamedInput{
@@ -1073,20 +1206,15 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 					Value: dagql.Opt(dagql.NewString(defProvider)),
 				})
 			}
+			if args.MaxAPICalls.Valid {
+				llmArgs = append(llmArgs, dagql.NamedInput{Name: "maxAPICalls", Value: args.MaxAPICalls})
+			}
 			var pinned dagql.ObjectResult[*core.LLM]
 			if err := srv.Select(ctx, parent, &pinned, dagql.Selector{
 				Field: "llm",
 				Args:  llmArgs,
 			}); err != nil {
 				return inst, err
-			}
-			if args.MaxAPICalls.Valid && args.MaxAPICalls.Value.Int() > 0 {
-				// The legacy knob only exists in pre-v1 views while provider
-				// only exists in v1+, so no single view lets the inner call
-				// carry both. Apply it to this outer call's own result; it is
-				// deliberately not part of the durable recipe anyway.
-				llm := pinned.Self().WithMaxAPICalls(args.MaxAPICalls.Value.Int())
-				return dagql.NewObjectResultForCurrentCall(ctx, srv, llm)
 			}
 			return pinned, nil
 		}
@@ -1098,27 +1226,71 @@ func (s *llmSchema) llm(ctx context.Context, parent dagql.ObjectResult[*core.Que
 	if args.MaxAPICalls.Valid && args.MaxAPICalls.Value.Int() > 0 {
 		llm = llm.WithMaxAPICalls(args.MaxAPICalls.Value.Int())
 	}
+	if !args.AutoCompaction.GetOr(true).Bool() {
+		llm, err = llm.WithAutoCompaction(false, nil)
+		if err != nil {
+			return inst, err
+		}
+	}
 	return dagql.NewObjectResultForCurrentCall(ctx, srv, llm)
 }
 
-func (s *llmSchema) messages(_ context.Context, llm *core.LLM, _ struct{}) ([]*core.LLMMessage, error) {
-	return llmMessageList(llm), nil
+func (s *llmSchema) withAutoCompaction(_ context.Context, llm *core.LLM, args struct {
+	Enabled   bool
+	Threshold dagql.Optional[dagql.Int]
+}) (*core.LLM, error) {
+	var threshold *int64
+	if args.Threshold.Valid {
+		tokens := int64(args.Threshold.Value)
+		threshold = &tokens
+	}
+	return llm.WithAutoCompaction(args.Enabled, threshold)
 }
 
-// llmMessageList serves a conversation's history as the messages field
-// returns it (LLM.messages, Agent.messages).
-func llmMessageList(llm *core.LLM) []*core.LLMMessage {
-	// tokenUsage is a non-null field, so messages that never had usage
-	// recorded (prompts, tool results) must serve zeros rather than nil.
-	msgs := make([]*core.LLMMessage, len(llm.Messages))
-	for i, msg := range llm.Messages {
-		if msg.TokenUsage == nil {
-			msg = msg.Clone()
-			msg.TokenUsage = &core.LLMTokenUsage{}
-		}
-		msgs[i] = msg
+type withCompactionArgs struct {
+	Summary           string
+	Boundary          dagql.Optional[dagql.Int] `internal:"true"`
+	Discard           bool                      `internal:"true" default:"false"`
+	InputTokens       int64                     `internal:"true" default:"0"`
+	OutputTokens      int64                     `internal:"true" default:"0"`
+	CachedTokenReads  int64                     `internal:"true" default:"0"`
+	CachedTokenWrites int64                     `internal:"true" default:"0"`
+	TotalTokens       int64                     `internal:"true" default:"0"`
+}
+
+// Stamp supplied handoffs before cache lookup. Generated handoffs and
+// replay already carry the boundary used to produce the summary.
+func compactionInputs(ctx context.Context, parent dagql.ObjectResult[*core.LLM], args withCompactionArgs, req *dagql.CallRequest) error {
+	if args.Boundary.Valid {
+		return nil
 	}
-	return msgs
+	return req.SetArgInput(ctx, "boundary", dagql.Opt(dagql.Int(parent.Self().CompactionBoundary())), false)
+}
+
+func (s *llmSchema) withCompaction(_ context.Context, llm *core.LLM, args withCompactionArgs) (*core.LLM, error) {
+	usage := core.LLMTokenUsage{
+		InputTokens: args.InputTokens, OutputTokens: args.OutputTokens,
+		CachedTokenReads: args.CachedTokenReads, CachedTokenWrites: args.CachedTokenWrites,
+		TotalTokens: args.TotalTokens,
+	}
+	if args.Discard {
+		return llm.WithDiscardedCompaction(usage), nil
+	}
+	return llm.WithCompactionAt(args.Summary, usage, int(args.Boundary.Value))
+}
+
+type llmMessagesArgs struct {
+	IncludeCompacted bool `default:"false"`
+}
+
+func includeCompactedArg() dagql.Argument {
+	return dagql.Arg("includeCompacted").View(AfterVersion(core.LLMCompactionVersion)).Doc("Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.")
+}
+
+// messages shares the conversation's immutable messages. A following reader
+// asks for the whole archive again at every step, so don't copy its media.
+func (s *llmSchema) messages(_ context.Context, llm *core.LLM, args llmMessagesArgs) ([]*core.LLMMessage, error) {
+	return llm.MessageHistory(args.IncludeCompacted), nil
 }
 
 func (s *llmSchema) transcript(ctx context.Context, llm *core.LLM, _ struct{}) (string, error) {

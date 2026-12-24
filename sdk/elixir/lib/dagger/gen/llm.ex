@@ -65,6 +65,42 @@ defmodule Dagger.LLM do
   end
 
   @doc """
+  Whether automatic compaction is enabled.
+  """
+  @spec auto_compaction_enabled(t()) :: {:ok, boolean()} | {:error, term()}
+  def auto_compaction_enabled(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("autoCompactionEnabled")
+
+    Client.execute(llm.client, query_builder)
+  end
+
+  @doc """
+  Occupied token threshold for the current model with default output limits, or zero when disabled or unknown. The next compaction can wait for a larger context than this: see the threshold argument of withAutoCompaction.
+  """
+  @spec auto_compaction_threshold(t()) :: {:ok, integer()} | {:error, term()}
+  def auto_compaction_threshold(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("autoCompactionThreshold")
+
+    Client.execute(llm.client, query_builder)
+  end
+
+  @doc """
+  Generate and install a handoff summary of older exchanges with one tool-free model pass. Does nothing if there are no eligible exchanges. Does not answer pending input.
+  """
+  @spec compact(t()) :: Dagger.LLM.t()
+  def compact(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("compact")
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
   Run expertise on this conversation, passing it through each function in order, and record it in expertise.
 
   Composing an entry that is already recorded refreshes its module: the module's contributions are cleared, all of its recorded entries run again, and compatible tool state is kept. Other contributions are untouched.
@@ -193,12 +229,16 @@ defmodule Dagger.LLM do
   end
 
   @doc """
-  The full message history, as structured messages.
+  The active conversation as structured messages, in request order.
   """
-  @spec messages(t()) :: {:ok, [Dagger.LLMMessage.t()]} | {:error, term()}
-  def messages(%__MODULE__{} = llm) do
+  @spec messages(t(), [{:include_compacted, boolean() | nil}]) ::
+          {:ok, [Dagger.LLMMessage.t()]} | {:error, term()}
+  def messages(%__MODULE__{} = llm, optional_args \\ []) do
     query_builder =
-      llm.query_builder |> QB.select("messages") |> QB.select("id")
+      llm.query_builder
+      |> QB.select("messages")
+      |> QB.maybe_put_arg("includeCompacted", optional_args[:include_compacted])
+      |> QB.select("id")
 
     with {:ok, items} <- Client.execute(llm.client, query_builder) do
       {:ok,
@@ -393,6 +433,55 @@ defmodule Dagger.LLM do
       llm.query_builder |> QB.select("transcript")
 
     Client.execute(llm.client, query_builder)
+  end
+
+  @doc """
+  Configure automatic compaction before each step, including inside loops and spawned agents.
+
+  The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.
+  """
+  @spec with_auto_compaction(t(), boolean(), [{:threshold, integer() | nil}]) :: Dagger.LLM.t()
+  def with_auto_compaction(%__MODULE__{} = llm, enabled, optional_args \\ []) do
+    query_builder =
+      llm.query_builder
+      |> QB.select("withAutoCompaction")
+      |> QB.put_arg("enabled", enabled)
+      |> QB.maybe_put_arg("threshold", optional_args[:threshold])
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
+  Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).
+  """
+  @spec with_compaction(t(), String.t()) :: Dagger.LLM.t()
+  def with_compaction(%__MODULE__{} = llm, summary) do
+    query_builder =
+      llm.query_builder |> QB.select("withCompaction") |> QB.put_arg("summary", summary)
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
+  Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.
+  """
+  @spec with_compaction_instructions(t(), String.t()) :: Dagger.LLM.t()
+  def with_compaction_instructions(%__MODULE__{} = llm, instructions) do
+    query_builder =
+      llm.query_builder
+      |> QB.select("withCompactionInstructions")
+      |> QB.put_arg("instructions", instructions)
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
   end
 
   @doc """
@@ -632,6 +721,20 @@ defmodule Dagger.LLM do
       llm.query_builder
       |> QB.select("withWorkspace")
       |> QB.put_arg("workspace", Dagger.ID.id!(workspace))
+
+    %Dagger.LLM{
+      query_builder: query_builder,
+      client: llm.client
+    }
+  end
+
+  @doc """
+  Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go.
+  """
+  @spec without_auto_compaction_threshold(t()) :: Dagger.LLM.t()
+  def without_auto_compaction_threshold(%__MODULE__{} = llm) do
+    query_builder =
+      llm.query_builder |> QB.select("withoutAutoCompactionThreshold")
 
     %Dagger.LLM{
       query_builder: query_builder,

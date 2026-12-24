@@ -106,6 +106,13 @@ export type AddressGitRefOpts = {
   noLock?: boolean
 }
 
+export type AgentMessagesOpts = {
+  /**
+   * Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.
+   */
+  includeCompacted?: boolean
+}
+
 export type AgentNotifyOpts = {
   /**
    * The lifecycle states that fire an event. IDLE events carry the turn's final reply; FAILED events carry the loop error.
@@ -3077,6 +3084,13 @@ export type LLMLoopOpts = {
   maxTokens?: number
 }
 
+export type LLMMessagesOpts = {
+  /**
+   * Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.
+   */
+  includeCompacted?: boolean
+}
+
 export type LLMSpawnOpts = {
   /**
    * Expertise to compose into the new agent's conversation. Agent arguments receive the new agent, which cannot be used until composition completes; if composition fails, the agent is left STOPPED.
@@ -3116,6 +3130,17 @@ export type LLMStepOpts = {
    * Cap the model's output tokens for this step. Defaults to the model's maximum.
    */
   maxTokens?: number
+}
+
+export type LLMWithAutoCompactionOpts = {
+  /**
+   * Compact once the context occupies this many tokens, or fewer if the model's window would leave too little room for output.
+   *
+   * After a compaction that leaves the context near or above the threshold, or fails to give a usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.
+   *
+   * Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens. Unknown windows require a positive threshold.
+   */
+  threshold?: number
 }
 
 export type LLMWithContentOpts = {
@@ -3440,6 +3465,11 @@ export enum LLMMessageRole {
   Assistant = "ASSISTANT",
 
   /**
+   * A compaction boundary containing a handoff summary, not a user request.
+   */
+  Summary = "SUMMARY",
+
+  /**
    * A system prompt.
    */
   System = "SYSTEM",
@@ -3458,6 +3488,8 @@ export function LLMMessageRoleValueToName(value: LLMMessageRole): string {
   switch (value) {
     case LLMMessageRole.Assistant:
       return "ASSISTANT"
+    case LLMMessageRole.Summary:
+      return "SUMMARY"
     case LLMMessageRole.System:
       return "SYSTEM"
     case LLMMessageRole.User:
@@ -3475,6 +3507,8 @@ export function LLMMessageRoleNameToValue(name: string): LLMMessageRole {
   switch (name) {
     case "ASSISTANT":
       return LLMMessageRole.Assistant
+    case "SUMMARY":
+      return LLMMessageRole.Summary
     case "SYSTEM":
       return LLMMessageRole.System
     case "USER":
@@ -5136,6 +5170,7 @@ export class Address extends BaseClient {
  */
 export class Agent extends BaseClient {
   private readonly _id?: ID = undefined
+  private readonly _compact?: ID = undefined
   private readonly _error?: string = undefined
   private readonly _handle?: string = undefined
   private readonly _lastReply?: string = undefined
@@ -5156,6 +5191,7 @@ export class Agent extends BaseClient {
   constructor(
     ctx?: Context,
     _id?: ID,
+    _compact?: ID,
     _error?: string,
     _handle?: string,
     _lastReply?: string,
@@ -5173,6 +5209,7 @@ export class Agent extends BaseClient {
     super(ctx)
 
     this._id = _id
+    this._compact = _compact
     this._error = _error
     this._handle = _handle
     this._lastReply = _lastReply
@@ -5201,6 +5238,18 @@ export class Agent extends BaseClient {
     const response: Awaited<ID> = await ctx.execute()
 
     return response
+  }
+
+  /**
+   * Generate a handoff as with LLM.compact, in place at the next step boundary. Preserves the mailbox and active turn, without starting or resuming the agent. Only the owning session may compact an agent.
+   * @experimental
+   */
+  compact = async (): Promise<Agent> => {
+    const ctx = this._ctx.select("compact")
+
+    const response: Awaited<ID> = await ctx.execute()
+
+    return new Agent(ctx.copy().selectNode(response, "Agent"))
   }
 
   /**
@@ -5279,14 +5328,15 @@ export class Agent extends BaseClient {
    * The seed conversation's messages if the agent never stepped. Unlike snapshot, readable from any session that holds the agent, including one that looked it up with the top-level agent(handle:).
    *
    * Not to be confused with message(ref:), which looks up one message sent to the agent's mailbox.
+   * @param opts.includeCompacted Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.
    * @experimental
    */
-  messages = async (): Promise<LLMMessage[]> => {
+  messages = async (opts?: AgentMessagesOpts): Promise<LLMMessage[]> => {
     type messages = {
       id: ID
     }
 
-    const ctx = this._ctx.select("messages").select("id")
+    const ctx = this._ctx.select("messages", { ...opts }).select("id")
 
     const response: Awaited<messages[]> = await ctx.execute()
 
@@ -14402,6 +14452,8 @@ export class JSONValue extends BaseClient {
  */
 export class LLM extends BaseClient {
   private readonly _id?: ID = undefined
+  private readonly _autoCompactionEnabled?: boolean = undefined
+  private readonly _autoCompactionThreshold?: number = undefined
   private readonly _contextTokens?: number = undefined
   private readonly _contextWindow?: number = undefined
   private readonly _hasPending?: boolean = undefined
@@ -14420,6 +14472,8 @@ export class LLM extends BaseClient {
   constructor(
     ctx?: Context,
     _id?: ID,
+    _autoCompactionEnabled?: boolean,
+    _autoCompactionThreshold?: number,
     _contextTokens?: number,
     _contextWindow?: number,
     _hasPending?: boolean,
@@ -14435,6 +14489,8 @@ export class LLM extends BaseClient {
     super(ctx)
 
     this._id = _id
+    this._autoCompactionEnabled = _autoCompactionEnabled
+    this._autoCompactionThreshold = _autoCompactionThreshold
     this._contextTokens = _contextTokens
     this._contextWindow = _contextWindow
     this._hasPending = _hasPending
@@ -14490,6 +14546,44 @@ export class LLM extends BaseClient {
   artifacts = (opts?: LLMArtifactsOpts): Artifacts => {
     const ctx = this._ctx.select("artifacts", { ...opts })
     return new Artifacts(ctx)
+  }
+
+  /**
+   * Whether automatic compaction is enabled.
+   */
+  autoCompactionEnabled = async (): Promise<boolean> => {
+    if (this._autoCompactionEnabled) {
+      return this._autoCompactionEnabled
+    }
+
+    const ctx = this._ctx.select("autoCompactionEnabled")
+
+    const response: Awaited<boolean> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Occupied token threshold for the current model with default output limits, or zero when disabled or unknown. The next compaction can wait for a larger context than this: see the threshold argument of withAutoCompaction.
+   */
+  autoCompactionThreshold = async (): Promise<number> => {
+    if (this._autoCompactionThreshold) {
+      return this._autoCompactionThreshold
+    }
+
+    const ctx = this._ctx.select("autoCompactionThreshold")
+
+    const response: Awaited<number> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Generate and install a handoff summary of older exchanges with one tool-free model pass. Does nothing if there are no eligible exchanges. Does not answer pending input.
+   */
+  compact = (): LLM => {
+    const ctx = this._ctx.select("compact")
+    return new LLM(ctx)
   }
 
   /**
@@ -14602,14 +14696,15 @@ export class LLM extends BaseClient {
   }
 
   /**
-   * The full message history, as structured messages.
+   * The active conversation as structured messages, in request order.
+   * @param opts.includeCompacted Return all messages in original commit order, including replaced messages marked compacted and SUMMARY boundaries at the time of each compaction.
    */
-  messages = async (): Promise<LLMMessage[]> => {
+  messages = async (opts?: LLMMessagesOpts): Promise<LLMMessage[]> => {
     type messages = {
       id: ID
     }
 
-    const ctx = this._ctx.select("messages").select("id")
+    const ctx = this._ctx.select("messages", { ...opts }).select("id")
 
     const response: Awaited<messages[]> = await ctx.execute()
 
@@ -14769,6 +14864,43 @@ export class LLM extends BaseClient {
   }
 
   /**
+   * Configure automatic compaction before each step, including inside loops and spawned agents.
+   *
+   * The default is set when llm creates the conversation and stays with it, whoever runs it: enabled if its caller uses API v1.0.1 or later, disabled for earlier ones.
+   * @param enabled Whether to compact automatically.
+   * @param opts.threshold Compact once the context occupies this many tokens, or fewer if the model's window would leave too little room for output.
+   *
+   * After a compaction that leaves the context near or above the threshold, or fails to give a usable summary, the next one waits until the context has grown by a quarter of the threshold or room for output runs short, or until a model request fails.
+   *
+   * Omit to preserve the setting. Explicit zero or withoutAutoCompactionThreshold restores the default: 80% of the current window capped at 400,000 tokens. Unknown windows require a positive threshold.
+   */
+  withAutoCompaction = (
+    enabled: boolean,
+    opts?: LLMWithAutoCompactionOpts,
+  ): LLM => {
+    const ctx = this._ctx.select("withAutoCompaction", { enabled, ...opts })
+    return new LLM(ctx)
+  }
+
+  /**
+   * Install a handoff summary without calling the model. Retains system prompts, current requests and a recent suffix of complete exchanges. Replaced messages remain available via messages(includeCompacted: true).
+   * @param summary Background for continuation, not a new request or system instruction.
+   */
+  withCompaction = (summary: string): LLM => {
+    const ctx = this._ctx.select("withCompaction", { summary })
+    return new LLM(ctx)
+  }
+
+  /**
+   * Set additional guidance for manual and automatic summaries only. The default handoff instructions always apply.
+   * @param instructions Additional handoff requirements, or an empty string to clear them.
+   */
+  withCompactionInstructions = (instructions: string): LLM => {
+    const ctx = this._ctx.select("withCompactionInstructions", { instructions })
+    return new LLM(ctx)
+  }
+
+  /**
    * Queue one user message containing ordered text and media blocks.
    * @param content The ordered message content.
    * @param opts.origin The message's recorded provenance.
@@ -14921,6 +15053,14 @@ export class LLM extends BaseClient {
    */
   withWorkspace = (workspace: Workspace): LLM => {
     const ctx = this._ctx.select("withWorkspace", { workspace })
+    return new LLM(ctx)
+  }
+
+  /**
+   * Restore the model's default threshold without changing whether automatic compaction is enabled. Use this in SDKs that omit zero-valued options, including Go.
+   */
+  withoutAutoCompactionThreshold = (): LLM => {
+    const ctx = this._ctx.select("withoutAutoCompactionThreshold")
     return new LLM(ctx)
   }
 
@@ -15266,15 +15406,22 @@ export class LLMContentBlock extends BaseClient {
  */
 export class LLMMessage extends BaseClient {
   private readonly _id?: ID = undefined
+  private readonly _compacted?: boolean = undefined
   private readonly _role?: LLMMessageRole = undefined
 
   /**
    * Constructor is used for internal usage only, do not create object from it.
    */
-  constructor(ctx?: Context, _id?: ID, _role?: LLMMessageRole) {
+  constructor(
+    ctx?: Context,
+    _id?: ID,
+    _compacted?: boolean,
+    _role?: LLMMessageRole,
+  ) {
     super(ctx)
 
     this._id = _id
+    this._compacted = _compacted
     this._role = _role
   }
 
@@ -15289,6 +15436,21 @@ export class LLMMessage extends BaseClient {
     const ctx = this._ctx.select("id")
 
     const response: Awaited<ID> = await ctx.execute()
+
+    return response
+  }
+
+  /**
+   * Whether this message has been replaced by a summary and is no longer in the active context.
+   */
+  compacted = async (): Promise<boolean> => {
+    if (this._compacted) {
+      return this._compacted
+    }
+
+    const ctx = this._ctx.select("compacted")
+
+    const response: Awaited<boolean> = await ctx.execute()
 
     return response
   }
@@ -15346,7 +15508,7 @@ export class LLMMessage extends BaseClient {
   }
 
   /**
-   * Token usage reported by the provider for the API call that produced this message; all zeros except on assistant responses.
+   * Token usage reported by the provider for the API call that produced this response or summary; otherwise zero.
    */
   tokenUsage = (): LLMTokenUsage => {
     const ctx = this._ctx.select("tokenUsage")
