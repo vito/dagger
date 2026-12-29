@@ -679,6 +679,18 @@ func putVolatileInputs(spec *FieldSpec, view call.View, prepared, inputs map[str
 	}
 }
 
+func (req *CallRequest) scopeStoredField() {
+	if req.Receiver == nil || req.Receiver.ResultID == 0 {
+		return
+	}
+	// Two publications of the same recipe may hold different values,
+	// even when both started with a live TTL. Scope in-flight reads too.
+	req.InlineField = true
+	if req.ConcurrencyKey != "" {
+		req.ConcurrencyKey = fmt.Sprintf("%s:%d%s", req.ConcurrencyKey, req.Receiver.ResultID, req.storedArgumentIDs())
+	}
+}
+
 func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selector) (ObjectResult[T], *preselectResult, error) {
 	if sel.Nth != 0 {
 		// An item of a list is a result of its own only through
@@ -759,6 +771,9 @@ func (r ObjectResult[T]) preselect(ctx context.Context, srv *Server, sel Selecto
 		// session (the cache joins across sessions only while the key is the
 		// session ID).
 		req.CrossSessionJoin = true
+	}
+	if field.Spec.StoredOnReceiver {
+		req.scopeStoredField()
 	}
 	// The hook can replace arguments in place, so record the scoped
 	// selector arguments before it runs.
@@ -1098,6 +1113,10 @@ type FieldSpec struct {
 	// ViewFilter is filter that specifies under which views this field is
 	// accessible. If not view is present, the default is the "global" view.
 	ViewFilter ViewFilter
+
+	// StoredOnReceiver marks fields that read the receiver's stored data.
+	// Even when the receiver is expired, they must see that exact value.
+	StoredOnReceiver bool
 
 	// If set, the result of this field will never be cached and not have concurrent equal
 	// calls deduped. The string value is a reason why the field should not be cached.
