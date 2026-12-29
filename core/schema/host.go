@@ -163,6 +163,7 @@ func (s *hostSchema) Install(srv *dagql.Server) {
 			),
 
 		dagql.NodeFunc("service", s.service).
+			RebindsSessionResource().
 			WithInput(dagql.PerSessionInput).     // host services shouldn't cross sessions
 			WithInput(core.CachePerCallerModule). // services should be shared from different function calls in a module
 			WithInput(inertCallerInput).          // but never with a client that has no host of its own
@@ -1337,9 +1338,39 @@ func (s *hostSchema) service(ctx context.Context, parent dagql.ObjectResult[*cor
 		return inst, err
 	}
 
+	cache, err := dagql.EngineCache(ctx)
+	if err != nil {
+		return inst, err
+	}
+	// Keep fresh calls keyed per session, but give a replay of the same
+	// service in the same caller scope a stable set of socket handles.
+	// Only the session bindings hold the client ID, never the cached tool.
+	frame := dagql.CurrentCall(ctx)
+	if frame == nil {
+		return inst, errors.New("host service: missing call frame")
+	}
+	var scope string
+	for _, input := range frame.ImplicitInputs {
+		if input == nil || input.Name != core.CachePerCallerModule.Name {
+			continue
+		}
+		if input.Value != nil && input.Value.Kind == dagql.ResultCallLiteralKindString {
+			scope = input.Value.StringValue
+		}
+		break
+	}
+	if scope == "" {
+		return inst, errors.New("host service: missing caller module scope")
+	}
 	ports := collectInputsSlice(args.Ports)
-	socks := make([]*core.Socket, 0, len(ports))
-	for _, port := range ports {
+	key, err := json.Marshal([]any{scope, args.Host, ports})
+	if err != nil {
+		return inst, err
+	}
+	base := digest.FromBytes(key)
+	socks := make([]*core.Socket, len(ports))
+	bindings := make([]dagql.SessionResourceBinding, len(ports))
+	for i, port := range ports {
 		// JoinHostPort brackets an IPv6 host itself: drop any the caller
 		// gave ("[::1]"), as the URL used to be spelled with them.
 		host := strings.TrimSuffix(strings.TrimPrefix(args.Host, "["), "]")
@@ -1361,11 +1392,18 @@ func (s *hostSchema) service(ctx context.Context, parent dagql.ObjectResult[*cor
 			PortForwardVal: port,
 			SourceClientID: source,
 		}
-		socks = append(socks, sock)
+		handle := dagql.SessionResourceHandle(fmt.Sprintf("host.service:%s:%d", base, i))
+		bindings[i] = dagql.SessionResourceBinding{Handle: handle, Value: sock}
+		socks[i] = &core.Socket{Kind: core.SocketKindHostIP, Handle: handle}
 	}
-
-	svc := &core.Service{
-		HostSockets: socks,
+	if err := cache.BindSessionResources(ctx, clientMetadata.SessionID, clientMetadata.ClientID, bindings); err != nil {
+		return inst, err
 	}
-	return dagql.NewObjectResultForCurrentCall(ctx, srv, svc)
+	inst, err = dagql.NewObjectResultForCurrentCall(ctx, srv, &core.Service{HostSockets: socks})
+	if err != nil {
+		return inst, err
+	}
+	// Each handle identifies the entire ordered port list and one index.
+	// We publish them together, so one requirement covers every port.
+	return inst.WithSessionResourceHandle(ctx, socks[len(socks)-1].Handle)
 }
