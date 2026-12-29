@@ -114,6 +114,11 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 	// decline mark. An engine's saves name none.
 	run, runRan := env.Run, runRanBy(env.RunRan)
 	env.Run, env.RunRan = nil, 0
+	// Restore held dependencies before computing the entries' requirements.
+	for _, depID := range env.HeldDeps {
+		c.holdDepLocked(resultID, sharedResultID(depID))
+	}
+	env.HeldDeps = nil
 	res := &sharedResult{
 		id:                    resultID,
 		imported:              env.Imported,
