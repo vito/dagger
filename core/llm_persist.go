@@ -40,14 +40,13 @@ type persistedLLMPayload struct {
 	BaseMessages int           `json:"baseMessages,omitempty"`
 	Messages     []*LLMMessage `json:"messages,omitempty"`
 
-	Model                      string   `json:"model,omitempty"`
-	Provider                   string   `json:"provider,omitempty"`
-	ReasoningEffort            string   `json:"reasoningEffort,omitempty"`
-	DisableDefaultSystemPrompt bool     `json:"disableDefaultSystemPrompt,omitempty"`
-	MaxSteps                   int      `json:"maxSteps,omitempty"`
-	OwnerAgentHandle           string   `json:"ownerAgentHandle,omitempty"`
-	ToolsOwnerAgent            string   `json:"toolsOwnerAgent,omitempty"`
-	ComposingExpertise         []string `json:"composingExpertise,omitempty"`
+	Model              string   `json:"model,omitempty"`
+	Provider           string   `json:"provider,omitempty"`
+	ReasoningEffort    string   `json:"reasoningEffort,omitempty"`
+	MaxSteps           int      `json:"maxSteps,omitempty"`
+	OwnerAgentHandle   string   `json:"ownerAgentHandle,omitempty"`
+	ToolsOwnerAgent    string   `json:"toolsOwnerAgent,omitempty"`
+	ComposingExpertise []string `json:"composingExpertise,omitempty"`
 
 	ExpertiseResultIDs []uint64 `json:"expertiseResultIDs,omitempty"`
 	WorkspaceResultID  uint64   `json:"workspaceResultID,omitempty"`
@@ -135,15 +134,14 @@ func (llm *LLM) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEnc
 		return dagql.PersistedObjectEncoding{}, fmt.Errorf("encode persisted LLM: a standalone tool server is not saved")
 	}
 	payload := persistedLLMPayload{
-		Messages:                   llm.Messages,
-		Model:                      llm.model,
-		Provider:                   llm.provider,
-		ReasoningEffort:            llm.reasoningEffort,
-		DisableDefaultSystemPrompt: llm.disableDefaultSystemPrompt,
-		MaxSteps:                   llm.maxSteps,
-		OwnerAgentHandle:           llm.OwnerAgentHandle,
-		ToolsOwnerAgent:            m.ownerAgent,
-		ComposingExpertise:         llm.ComposingExpertise,
+		Messages:           llm.Messages,
+		Model:              llm.model,
+		Provider:           llm.provider,
+		ReasoningEffort:    llm.reasoningEffort,
+		MaxSteps:           llm.maxSteps,
+		OwnerAgentHandle:   llm.OwnerAgentHandle,
+		ToolsOwnerAgent:    m.ownerAgent,
+		ComposingExpertise: llm.ComposingExpertise,
 	}
 
 	m.mu.Lock()
@@ -293,16 +291,15 @@ func (*LLM) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeC
 	}
 
 	llm := &LLM{
-		Messages:                   payload.Messages,
-		ComposingExpertise:         payload.ComposingExpertise,
-		OwnerAgentHandle:           payload.OwnerAgentHandle,
-		model:                      payload.Model,
-		provider:                   payload.Provider,
-		reasoningEffort:            payload.ReasoningEffort,
-		disableDefaultSystemPrompt: payload.DisableDefaultSystemPrompt,
-		maxSteps:                   payload.MaxSteps,
-		mcp:                        newMCP(),
-		endpointMtx:                &sync.Mutex{},
+		Messages:           payload.Messages,
+		ComposingExpertise: payload.ComposingExpertise,
+		OwnerAgentHandle:   payload.OwnerAgentHandle,
+		model:              payload.Model,
+		provider:           payload.Provider,
+		reasoningEffort:    payload.ReasoningEffort,
+		maxSteps:           payload.MaxSteps,
+		mcp:                newMCP(),
+		endpointMtx:        &sync.Mutex{},
 	}
 	llm.mcp.ownerAgent = payload.ToolsOwnerAgent
 
