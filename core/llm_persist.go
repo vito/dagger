@@ -40,6 +40,13 @@ type persistedLLMPayload struct {
 	BaseMessages int           `json:"baseMessages,omitempty"`
 	Messages     []*LLMMessage `json:"messages,omitempty"`
 
+	// Positions accompany only Messages; the shared prefix keeps its positions.
+	Positions      []int                  `json:"positions,omitempty"`
+	BaseArchive    bool                   `json:"baseArchive,omitempty"`
+	Archive        *persistedLLMArchive   `json:"archive,omitempty"`
+	Compaction     persistedLLMCompaction `json:"compaction,omitzero"`
+	DiscardedUsage LLMTokenUsage          `json:"discardedUsage,omitzero"`
+
 	Model              string   `json:"model,omitempty"`
 	Provider           string   `json:"provider,omitempty"`
 	ReasoningEffort    string   `json:"reasoningEffort,omitempty"`
@@ -56,6 +63,49 @@ type persistedLLMPayload struct {
 	Tools      []persistedLLMTool      `json:"tools,omitempty"`
 	SkillDirs  []persistedLLMSkillDir  `json:"skillDirs,omitempty"`
 	MCPServers []persistedLLMMCPServer `json:"mcpServers,omitempty"`
+}
+
+// Archive messages carry positions separately because those are intentionally
+// private in the public message JSON. A shared receiver archive is referenced
+// through BaseResultID instead of rewriting history on every ordinary step.
+type persistedLLMArchive struct {
+	Messages  []*LLMMessage `json:"messages,omitempty"`
+	Positions []int         `json:"positions,omitempty"`
+	End       int           `json:"end"`
+	Usage     LLMTokenUsage `json:"usage"`
+}
+
+type persistedLLMCompaction struct {
+	Disabled     bool   `json:"disabled,omitempty"`
+	Tokens       int64  `json:"tokens,omitempty"`
+	Instructions string `json:"instructions,omitempty"`
+	Settled      int64  `json:"settled,omitempty"`
+}
+
+func persistedLLMPositions(messages []*LLMMessage) []int {
+	positions := make([]int, len(messages))
+	for i, message := range messages {
+		positions[i] = message.position
+	}
+	return positions
+}
+
+func restoreLLMPositions(messages []*LLMMessage, positions []int, end int) error {
+	if len(positions) != 0 && len(positions) != len(messages) {
+		return fmt.Errorf("message position count %d does not match %d messages", len(positions), len(messages))
+	}
+	for i, message := range messages {
+		if message == nil {
+			return fmt.Errorf("message %d is null", i)
+		}
+		if len(positions) != 0 {
+			if positions[i] < 0 || positions[i] > end {
+				return fmt.Errorf("message %d position %d exceeds archive end %d", i, positions[i], end)
+			}
+			message.position = positions[i]
+		}
+	}
+	return nil
 }
 
 // persistedLLMTool is one tool binding. A bound object that was loaded is
@@ -142,6 +192,8 @@ func (llm *LLM) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEnc
 		OwnerAgentHandle:   llm.OwnerAgentHandle,
 		ToolsOwnerAgent:    m.ownerAgent,
 		ComposingExpertise: llm.ComposingExpertise,
+		Compaction:         persistedLLMCompaction{Disabled: llm.compaction.disabled, Tokens: llm.compaction.tokens, Instructions: llm.compaction.instructions, Settled: llm.compaction.settled},
+		DiscardedUsage:     llm.discardedUsage,
 	}
 
 	m.mu.Lock()
@@ -165,9 +217,22 @@ func (llm *LLM) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEnc
 			if sameTools && len(tools) > 0 {
 				payload.BaseTools = true
 			}
-			if payload.BaseMessages > 0 || payload.BaseTools {
+			payload.BaseArchive = llm.archive != nil && llm.archive == base.archive
+			if payload.BaseMessages > 0 || payload.BaseTools || payload.BaseArchive {
 				payload.BaseResultID = recvID
 			}
+		}
+	}
+
+	if llm.archive != nil {
+		payload.Positions = persistedLLMPositions(payload.Messages)
+		if !payload.BaseArchive {
+			archive := &persistedLLMArchive{End: llm.archive.end, Usage: llm.archive.usage}
+			for chunk := llm.archive; chunk != nil; chunk = chunk.previous {
+				archive.Messages = append(archive.Messages, chunk.removed...)
+			}
+			archive.Positions = persistedLLMPositions(archive.Messages)
+			payload.Archive = archive
 		}
 	}
 
@@ -298,6 +363,8 @@ func (*LLM) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeC
 		provider:           payload.Provider,
 		reasoningEffort:    payload.ReasoningEffort,
 		maxSteps:           payload.MaxSteps,
+		compaction:         llmCompactionConfig{disabled: payload.Compaction.Disabled, tokens: payload.Compaction.Tokens, instructions: payload.Compaction.Instructions, settled: payload.Compaction.Settled},
+		discardedUsage:     payload.DiscardedUsage,
 		mcp:                newMCP(),
 		endpointMtx:        &sync.Mutex{},
 	}
@@ -313,6 +380,34 @@ func (*LLM) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeC
 		if base == nil || base.mcp == nil {
 			return nil, fmt.Errorf("receiver row %d holds no conversation", payload.BaseResultID)
 		}
+	}
+	if payload.BaseArchive {
+		if base == nil || base.archive == nil || payload.Archive != nil {
+			return nil, fmt.Errorf("invalid shared conversation archive")
+		}
+		llm.archive = base.archive
+	} else if a := payload.Archive; a != nil {
+		if a.End < 0 || len(a.Positions) != len(a.Messages) {
+			return nil, fmt.Errorf("invalid conversation archive")
+		}
+		if err := restoreLLMPositions(a.Messages, a.Positions, a.End); err != nil {
+			return nil, err
+		}
+		seen := make(map[int]bool, len(a.Messages))
+		for _, message := range a.Messages {
+			if message.position == 0 || seen[message.position] {
+				return nil, fmt.Errorf("invalid archived message position %d", message.position)
+			}
+			seen[message.position] = true
+		}
+		llm.archive = &llmArchive{removed: a.Messages, end: a.End, usage: a.Usage}
+	}
+	var archiveEnd int
+	if llm.archive != nil {
+		archiveEnd = llm.archive.end
+	}
+	if err := restoreLLMPositions(payload.Messages, payload.Positions, archiveEnd); err != nil {
+		return nil, err
 	}
 	if payload.BaseMessages != 0 {
 		if base == nil || payload.BaseMessages < 0 || payload.BaseMessages > len(base.Messages) {
