@@ -777,10 +777,12 @@ func (fe *frontendPlain) writeStep(out *termenv.Output, span *dagui.Span, spanDt
 	r.indent(out, depth)
 	if spanCall := span.Call(); spanCall != nil {
 		call := &callpbv1.Call{
+			Digest:         spanCall.Digest,
 			Field:          spanCall.Field,
 			Args:           spanCall.Args,
 			Type:           spanCall.Type,
 			ReceiverDigest: spanCall.ReceiverDigest,
+			Nth:            spanCall.Nth,
 		}
 		if done {
 			call.Args = nil
