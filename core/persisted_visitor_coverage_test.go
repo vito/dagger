@@ -61,6 +61,7 @@ var persistedVisitorPayloadTypes = map[string]any{
 	"core.CurrentModule":                 persistedCurrentModulePayload{},
 	"core.WorkspaceMigration":            persistedWorkspaceMigrationPayload{},
 	"core.WorkspaceMigrationStep":        persistedWorkspaceMigrationStepPayload{},
+	"core.LLM":                           persistedLLMPayload{},
 }
 
 // persistedVisitorCoverageExempt are the families with references that the

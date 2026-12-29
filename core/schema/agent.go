@@ -546,7 +546,7 @@ func (s agentSchema) snapshot(ctx context.Context, parent dagql.ObjectResult[*co
 		// session resources.
 		return res, fmt.Errorf("%w; read its messages or transcript instead", core.ErrForeignAgent("snapshot"))
 	}
-	return rt.ComposedSnapshot()
+	return rt.ComposedSnapshot(ctx)
 }
 
 // agentConversation is the agent's committed conversation for the data-only
@@ -583,15 +583,11 @@ func agentConversationCacheKey[A any](ctx context.Context, parent dagql.ObjectRe
 	if err != nil {
 		return err
 	}
-	conversation, err := agents.Conversation(ctx, parent)
+	digest, err := agents.ConversationDigest(ctx, parent)
 	if err != nil {
 		return err
 	}
-	digest, err := conversation.RecipeDigest(ctx)
-	if err != nil {
-		return fmt.Errorf("agent %q conversation digest: %w", parent.Self().Name, err)
-	}
-	return req.SetImplicitInput(ctx, agentConversationInput, dagql.NewString(digest.String()))
+	return req.SetImplicitInput(ctx, agentConversationInput, dagql.NewString(digest))
 }
 
 func (s agentSchema) messages(ctx context.Context, parent dagql.ObjectResult[*core.Agent], args llmHistoryArgs) ([]*core.LLMMessage, error) {
