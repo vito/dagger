@@ -304,3 +304,65 @@ func TestLLMDetachedConversationPersistsOnItsOwn(t *testing.T) {
 		})
 	}
 }
+
+// Retained conversations must keep compaction history and policy across a
+// restart, including the message positions omitted from public message JSON.
+func TestLLMPersistsCompactionAcrossRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "cache.db")
+	cache, err := dagql.NewCache(t.Context(), path, nil, nil)
+	require.NoError(t, err)
+	ctx, srv, _ := llmPersistTestServer(t, "source", cache)
+	dagql.Fields[*LLM]{
+		dagql.Func("compactedFixture", func(_ context.Context, llm *LLM, _ struct{}) (*LLM, error) {
+			llm = llm.WithSystemPrompt("keep instructions").WithPrompt("old request").
+				WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: "old answer"}}, LLMTokenUsage{TotalTokens: 11}).
+				WithPrompt("current request")
+			llm, err := llm.WithCompaction("first summary", LLMTokenUsage{TotalTokens: 7})
+			if err != nil {
+				return nil, err
+			}
+			llm, err = llm.WithCompaction("second summary", LLMTokenUsage{TotalTokens: 9})
+			if err != nil {
+				return nil, err
+			}
+			llm.compaction = llmCompactionConfig{disabled: true, tokens: 12345, instructions: "keep decisions", settled: 456}
+			llm.discardedUsage = LLMTokenUsage{TotalTokens: 3}
+			return llm, nil
+		}),
+	}.Install(srv)
+	var leaf dagql.ObjectResult[*LLM]
+	require.NoError(t, srv.Select(ctx, srv.Root(), &leaf,
+		dagql.Selector{Field: "llm", Args: []dagql.NamedInput{{Name: "model", Value: dagql.NewString("test-model")}}},
+		dagql.Selector{Field: "compactedFixture"},
+		dagql.Selector{Field: "withPrompt", Args: []dagql.NamedInput{{Name: "prompt", Value: dagql.NewString("later request")}}},
+	))
+	want := leaf.Self()
+	recipe, err := leaf.RecipeID(ctx)
+	require.NoError(t, err)
+	encoding, err := dagql.DefaultPersistedSelfCodec.EncodeResult(ctx, cache, leaf)
+	require.NoError(t, err)
+	require.Contains(t, string(encoding.Envelope.ObjectJSON), `"baseArchive":true`)
+	require.NotContains(t, string(encoding.Envelope.ObjectJSON), "old answer")
+	_, err = cache.RetainResult(ctx, leaf)
+	require.NoError(t, err)
+	require.NoError(t, cache.ReleaseSession(ctx, "source"))
+	require.NoError(t, cache.WaitSessionRelease(ctx, "source"))
+	require.NoError(t, cache.Close(ctx))
+
+	cache, err = dagql.NewCache(t.Context(), path, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cache.Close(context.Background())) })
+	ctx, srv, ran := llmPersistTestServer(t, "resumed", cache)
+	// The fixture resolver is deliberately absent: restoring must not replay it.
+	loaded, err := srv.Load(ctx, recipe)
+	require.NoError(t, err)
+	require.Zero(t, *ran)
+	got, ok := dagql.UnwrapAs[*LLM](loaded)
+	require.True(t, ok)
+	require.Equal(t, want.Messages, got.Messages)
+	require.Equal(t, want.MessageHistory(true), got.MessageHistory(true))
+	require.Equal(t, want.RetainedMessageCount(), got.RetainedMessageCount())
+	require.Equal(t, want.compaction, got.compaction)
+	require.Equal(t, want.discardedUsage, got.discardedUsage)
+	require.Equal(t, want.archive.usage, got.archive.usage)
+}
