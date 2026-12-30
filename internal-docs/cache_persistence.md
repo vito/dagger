@@ -321,7 +321,8 @@ reference is given as a recipe (`LLM.withTools` on a replayed conversation).
 An engine's save writes such a call as its encoded recipe ID instead of nested
 JSON (`ResultCall.savedForm`): the argument's literal carries
 `"callID": "<encoded ID>"` and no `resultRef`. The form came with schema
-version 28, so an engine that does not read `callID` wipes the store at import
+version 36 in this integration, alongside upstream version 35's run and
+value identities, so an engine that does not read `callID` wipes the store at import
 rather than reading an argument that names nothing. The ID holds each call
 once, whatever the recipe shares, and the import reads the call back from it
 with its frames shared again (`ResultCall.loadCallIDs`). The save
