@@ -4966,6 +4966,9 @@ func (s *callPayloadDeliveryStore) CallPayloadClosureCovered(digest string) bool
 func (s *callPayloadDeliveryStore) frameState(digest string) (delivered, writing bool) {
 	s.session.callPayloadMu.Lock()
 	defer s.session.callPayloadMu.Unlock()
+	if s.session.callPayloadsRetired {
+		return true, false
+	}
 	states := s.session.callPayloadTargets[digest]
 	delivered = true
 	for _, target := range s.targets {
