@@ -184,6 +184,7 @@ func (llm *LLM) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEnc
 		// belongs to the client it serves.
 		return dagql.PersistedObjectEncoding{}, fmt.Errorf("encode persisted LLM: a standalone tool server is not saved")
 	}
+	compaction := llm.compactionConfig()
 	payload := persistedLLMPayload{
 		Messages:           llm.Messages,
 		Model:              llm.model,
@@ -193,7 +194,7 @@ func (llm *LLM) EncodePersistedObject(ctx context.Context, enc *dagql.PersistEnc
 		OwnerAgentHandle:   llm.OwnerAgentHandle,
 		ToolsOwnerAgent:    m.ownerAgent,
 		ComposingExpertise: llm.ComposingExpertise,
-		Compaction:         persistedLLMCompaction{Disabled: llm.compaction.disabled, Tokens: llm.compaction.tokens, Instructions: llm.compaction.instructions, Settled: llm.compaction.settled},
+		Compaction:         persistedLLMCompaction{Disabled: compaction.disabled, Tokens: compaction.tokens, Instructions: compaction.instructions, Settled: compaction.settled},
 		DiscardedUsage:     llm.discardedUsage,
 	}
 
