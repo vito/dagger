@@ -17,6 +17,15 @@ const (
 	// MetaKeyNextResultID is the next result number the cache allocates,
 	// saved with its state so a restored cache never reuses a number.
 	MetaKeyNextResultID = "next_result_id"
+	// MetaKeyRetainedRoots is the numbers, as a JSON list, of the stored
+	// roots a caller asked the cache to keep for their own sake
+	// (Cache.RetainResult), which an engine also saves while it runs.
+	MetaKeyRetainedRoots = "retained_roots"
+	// MetaKeyRecoveryToken is, in the store an engine saves its retained
+	// roots to while it runs, the token the engine was opened with
+	// (WithCrashRecovery): the state of what the store's rows refer to
+	// outside the store.
+	MetaKeyRecoveryToken = "recovery_token"
 )
 
 const selectMeta = `SELECT key, value FROM meta WHERE key = ?`

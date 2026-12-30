@@ -51,11 +51,17 @@ type persistResultSnapshot struct {
 	persistedEnvelope     *PersistedResultEnvelope
 	snapshotOwnerLinks    []PersistedSnapshotRefLink
 	row                   persistdb.MirrorResult
-	resultDeps            []persistdb.MirrorResultDep
-	outputEqClasses       []persistdb.MirrorResultOutputEqClass
-	edge                  *persistdb.MirrorPersistedEdge
-	resultSnapshotLinks   []persistdb.MirrorResultSnapshotLink
-	write                 persistEntryWrites
+	// recordDeps are the entry's dependencies, for a record the save
+	// checks as a start reads it (checkSavedRecord).
+	recordDeps []sharedResultID
+	// heldDeps are those of the entry's dependencies it only holds, which
+	// its saved envelope names (PersistedResultEnvelope.HeldDeps).
+	heldDeps            []uint64
+	resultDeps          []persistdb.MirrorResultDep
+	outputEqClasses     []persistdb.MirrorResultOutputEqClass
+	edge                *persistdb.MirrorPersistedEdge
+	resultSnapshotLinks []persistdb.MirrorResultSnapshotLink
+	write               persistEntryWrites
 	// kept is the entry's place in the save's next kept table, whose
 	// record fingerprint the write fills once it encodes the record. held
 	// says whether the database holds the entry, and keptRecord is then the
@@ -97,6 +103,16 @@ type persistClassSnapshot struct {
 	held    bool
 }
 
+// framesTooLargeErr says which entries the save left out for their frames
+// (framesTooLarge), if it left any.
+func (snapshot *persistStateSnapshot) framesTooLargeErr() error {
+	if len(snapshot.framesTooLarge) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d result(s) whose call frames name calls inline that take more than %d bytes to write, the first result %d",
+		len(snapshot.framesTooLarge), maxSavedInlineCallBytes, snapshot.framesTooLarge[0])
+}
+
 // persistStateSnapshot is what a save writes: the units that changed or are
 // new, the numbers of those the store no longer holds, and the fingerprints
 // of everything the store holds, which the database holds once the save
@@ -123,6 +139,18 @@ type persistStateSnapshot struct {
 	importedLayerByBlob   []persistdb.MirrorImportedLayerBlobIndex
 	importedLayerByDiff   []persistdb.MirrorImportedLayerDiffIndex
 	next                  persistKept
+	// retainedRoots are the stored roots the save keeps that a caller asked
+	// for (RetainResult), saved with the store's metadata, and
+	// retainedLeftOut those it leaves out, with what they own, because an
+	// entry they own cannot be saved now.
+	retainedRoots   []uint64
+	retainedLeftOut []sharedResultID
+	// framesTooLarge are the entries the save leaves out, with what owns
+	// them, because their frames name more calls inline than a save writes
+	// (maxSavedInlineCallBytes).
+	framesTooLarge []sharedResultID
+	// walk is how the save's read of the store went (readStore).
+	walk persistWalk
 	// written is how many entries the save wrote, once it has committed.
 	written int
 	// full is, while a test checks saves (testPersistFullSave), the

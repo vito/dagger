@@ -58,6 +58,14 @@ type PersistedResultEnvelope struct {
 	// the value, after a restart or in a cache a record reaches. A transfer
 	// leaves bound values out (holdTransferClosure).
 	BoundSession SessionResourceHandle `json:"boundSession,omitempty"`
+	// HeldDeps are those of the entry's dependencies it only holds
+	// (sharedResult.heldDeps): what they require of a session is not
+	// required to be served the entry. Like PersistDeclined, only a saved
+	// envelope carries it: restore takes it back onto the entry before it
+	// works out what each entry requires, and no record sent to another
+	// cache carries it, where each dependency then counts as an ordinary
+	// one. A store saved before entries held dependencies names none.
+	HeldDeps []uint64 `json:"heldDeps,omitempty"`
 	// Run is, in a saved record, the run the entry holds that isn't its own
 	// (sharedResult.run): restore takes it back onto the entry. No record sent to
 	// another cache carries it here, since a bundle names a run beside the record

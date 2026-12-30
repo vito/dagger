@@ -14,6 +14,27 @@ import (
 	"github.com/dagger/dagger/engine/slog"
 )
 
+// persistRefusedAttempts is how many times an engine's save starts over
+// without the entries it could not encode (persistRefusedRecords) before it
+// fails as a save that cannot encode a record always did. One attempt finds
+// every record the save cannot encode, so the second writes; the third covers
+// a record that stopped encoding in between.
+const persistRefusedAttempts = 3
+
+// persistRefusedRecords is the error of a save that could not encode the
+// records of some entries: nothing was written. An engine's save starts over
+// without them and what owns them (persistCurrentState).
+type persistRefusedRecords struct {
+	ids  []sharedResultID
+	errs []error
+}
+
+func (e *persistRefusedRecords) Error() string {
+	return fmt.Sprintf("persist: %d record(s) could not be encoded, the first: %v", len(e.ids), e.errs[0])
+}
+
+func (e *persistRefusedRecords) Unwrap() []error { return e.errs }
+
 func (c *Cache) persistCurrentState(ctx context.Context) error {
 	if c.sqlDB == nil || c.pdb == nil {
 		return nil
@@ -22,12 +43,40 @@ func (c *Cache) persistCurrentState(ctx context.Context) error {
 	// A save holds what is found by the V an adopted entry now has.
 	c.renameAboveAdopted(ctx)
 	c.prepareMergedPayloadsForSave(ctx)
-	snapshot, err := c.snapshotPersistState(ctx)
-	if err != nil {
-		return err
+	// An entry whose record cannot be encoded now, such as a value with no
+	// persisted encoding or one a reader still holds, must not cost the
+	// engine everything else it holds: a save that fails leaves the store
+	// dirty, and a dirty store is discarded whole at the next start. So the
+	// engine's save leaves such an entry out, with the stored roots that own
+	// it, exactly as it leaves out an entry still being attached: those
+	// roots are simply not there after a restart, and their calls run again.
+	defer func() { c.persistRefused = nil }()
+	var snapshot persistStateSnapshot
+	for attempt := 1; ; attempt++ {
+		var err error
+		snapshot, err = c.snapshotPersistState(ctx)
+		if err != nil {
+			return err
+		}
+		err = c.applyPersistStateSnapshot(ctx, c.sqlDB, c.pdb, &snapshot)
+		if err == nil {
+			break
+		}
+		var refused *persistRefusedRecords
+		if attempt >= persistRefusedAttempts || !errors.As(err, &refused) {
+			return err
+		}
+		if c.persistRefused == nil {
+			c.persistRefused = make(map[sharedResultID]struct{}, len(refused.ids))
+		}
+		for i, id := range refused.ids {
+			c.persistRefused[id] = struct{}{}
+			slog.Warn("dagql save leaves out a result it cannot encode, and the stored roots that own it",
+				"resultID", id, "err", refused.errs[i])
+		}
 	}
-	if err := c.applyPersistStateSnapshot(ctx, c.sqlDB, c.pdb, &snapshot); err != nil {
-		return err
+	if err := snapshot.framesTooLargeErr(); err != nil {
+		slog.Warn("dagql save leaves out results it cannot write, and the stored roots that own them", "err", err)
 	}
 	// The database holds what this save wrote: the next save compares with
 	// it.
@@ -137,7 +186,11 @@ func (c *Cache) encodePersistedResultRow(ctx context.Context, resultSnapshot *pe
 		return fmt.Errorf("persist result %d payload: %w", resultSnapshot.resultID, err)
 	}
 	if resultSnapshot.frame != nil {
-		callFrameJSON, err := json.Marshal(resultSnapshot.frame)
+		written, err := resultSnapshot.frame.savedForm(ctx)
+		if err != nil {
+			return fmt.Errorf("persist result %d call frame: %w", resultSnapshot.resultID, err)
+		}
+		callFrameJSON, err := json.Marshal(written)
 		if err != nil {
 			return fmt.Errorf("persist result %d call frame JSON: %w", resultSnapshot.resultID, err)
 		}
@@ -145,6 +198,64 @@ func (c *Cache) encodePersistedResultRow(ctx context.Context, resultSnapshot *pe
 	}
 	resultSnapshot.row.SelfPayload = payload
 	resultSnapshot.resultSnapshotLinks, err = resultSnapshotLinkRows(resultSnapshot.resultID, encoding.SnapshotLinks)
+	if err != nil {
+		return err
+	}
+	if err := checkSavedRecord(resultSnapshot, &encoding, runningSave(ctx)); err != nil {
+		return fmt.Errorf("persist result %d: %w", resultSnapshot.resultID, err)
+	}
+	return nil
+}
+
+// checkSavedRecord checks a record an engine's save is about to write as the
+// next start checks every record it reads (validateStoredOwnership): its
+// payloads are of known families that account for their storage roles, and
+// every row its payloads and its call name is one of the entry's
+// dependencies. A start that finds one record failing this discards the whole
+// store, and everything the engine holds with it. A record that fails it here
+// is left out of the save instead, with the stored roots that own it
+// (persistCurrentState): those roots are values no persistable field
+// returned, kept by a caller (RetainResult), whose dependencies were never
+// saved before.
+//
+// A save made while the engine runs (immutableOnly) also refuses a record
+// that owns local mutable storage, a cache volume's or a mirror's: such a
+// save is what a start after a crash keeps, and what was being written when
+// the engine died is not to be kept.
+func checkSavedRecord(result *persistResultSnapshot, encoding *PersistedResultEncoding, immutableOnly bool) error {
+	env := encoding.Envelope
+	for _, offer := range env.PendingOffers {
+		if err := validateOfferReferences(offer); err != nil {
+			return err
+		}
+	}
+	env.PendingOffers = nil
+	frame := result.frame
+	if frame == nil {
+		// A frame held in a stored body is a blob-backed cache's.
+		return nil
+	}
+	_, err := VisitEncodedReferences(PersistedRecord{
+		ResultID:      uint64(result.resultID),
+		Envelope:      env,
+		Call:          frame,
+		SnapshotLinks: encoding.SnapshotLinks,
+	}, func(ref *PersistedRef) error {
+		if ref.RecipeID != nil {
+			return nil
+		}
+		switch ref.Kind {
+		case PersistedRefChild, PersistedRefCall:
+			if !slices.Contains(result.recordDeps, sharedResultID(ref.ResultID)) {
+				return fmt.Errorf("reference %s to %d is not a direct dependency", ref.Path, ref.ResultID)
+			}
+		case PersistedRefLocalBacking:
+			if immutableOnly {
+				return fmt.Errorf("%w: storage role %q at %s", errMutableStorage, ref.Role, ref.Path)
+			}
+		}
+		return nil
+	})
 	return err
 }
 
@@ -185,6 +296,13 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 	}
 	if err := q.UpsertMeta(ctx, persistdb.MetaKeyNextResultID, strconv.FormatUint(uint64(snapshot.nextResultID), 10)); err != nil {
 		return fmt.Errorf("save next result ID: %w", err)
+	}
+	retained, err := json.Marshal(snapshot.retainedRoots)
+	if err != nil {
+		return fmt.Errorf("save retained roots: %w", err)
+	}
+	if err := q.UpsertMeta(ctx, persistdb.MetaKeyRetainedRoots, string(retained)); err != nil {
+		return fmt.Errorf("save retained roots: %w", err)
 	}
 
 	// What the store no longer holds goes, the rows that name a unit
@@ -270,6 +388,17 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 	// written, and its encoding and the snapshot's copies of its call frame
 	// and value are let go once it is: the save holds one record's encoding
 	// at a time, not every record's until the commit.
+	// A record that cannot be encoded doesn't end the pass: every such
+	// record is found in it, and the save then fails with all of them
+	// (persistRefusedRecords), having written nothing.
+	var refused *persistRefusedRecords
+	refuse := func(result *persistResultSnapshot, err error) {
+		if refused == nil {
+			refused = &persistRefusedRecords{}
+		}
+		refused.ids = append(refused.ids, result.resultID)
+		refused.errs = append(refused.errs, err)
+	}
 	for i := range snapshot.results {
 		result := &snapshot.results[i]
 		if result.write&persistWriteRecord == 0 {
@@ -277,11 +406,22 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		}
 		if result.frame == nil {
 			if result.self == nil || result.self.Type() == nil || result.self.Type().Name() != "Query" {
-				return fmt.Errorf("persist result %d: missing result call frame", result.resultID)
+				err := fmt.Errorf("persist result %d: missing result call frame", result.resultID)
+				refuse(result, err)
+				continue
 			}
 		}
 		if err := c.encodePersistedResultRow(ctx, result); err != nil {
-			return err
+			refuse(result, err)
+			continue
+		}
+		if refused != nil {
+			// Nothing is committed: the rest is only encoded, to find
+			// every record the save must leave out.
+			result.row.SelfPayload = nil
+			result.row.CallFrameJSON = ""
+			result.resultSnapshotLinks = nil
+			continue
 		}
 		var links rowsPrint
 		for _, row := range result.resultSnapshotLinks {
@@ -309,6 +449,9 @@ func (c *Cache) applyPersistStateSnapshot(ctx context.Context, db *sql.DB, pdb *
 		result.row.CallFrameJSON = ""
 		result.frame = nil
 		result.self = nil
+	}
+	if refused != nil {
+		return refused
 	}
 	for _, term := range snapshot.terms {
 		if err := q.UpsertMirrorTerm(ctx, term.row); err != nil {
@@ -468,6 +611,7 @@ func (c *Cache) persistResultEnvelope(ctx context.Context, snapshot *persistResu
 			encoding.Envelope.CompletedElsewhere = snapshot.completedElsewhere
 			encoding.Envelope.PersistDeclined = snapshot.persistDeclined
 			encoding.Envelope.BoundSession = snapshot.boundSession
+			encoding.Envelope.HeldDeps = snapshot.heldDeps
 			encoding.Envelope.Run = snapshot.run
 			encoding.Envelope.RunOfImage = snapshot.runOfImage
 			encoding.Envelope.PendingOffers, rerr = clonePartOffers(snapshot.pendingOffers)
@@ -484,8 +628,11 @@ func (c *Cache) persistResultEnvelope(ctx context.Context, snapshot *persistResu
 	}
 	// Shutdown has drained cache operations, but diagnostic readers can still
 	// briefly hold object latches. This permission belongs only to the persister,
-	// never to live capture through the same codec.
-	ctx = context.WithValue(ctx, quiescentPersistKey{}, true)
+	// never to live capture through the same codec, nor to a save made while
+	// the engine runs (SaveRetained), which leaves out what is in use.
+	if !runningSave(ctx) {
+		ctx = context.WithValue(ctx, quiescentPersistKey{}, true)
+	}
 	if !snapshot.hasValue || snapshot.self == nil {
 		// A row without a value is an attached absent value: it keeps its
 		// identity and recorded call so restart restores the same row. The

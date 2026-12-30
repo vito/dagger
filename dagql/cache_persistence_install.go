@@ -78,6 +78,11 @@ func (c *Cache) installResultLocked(ctx context.Context, importRunID string, row
 	// The run the entry names goes onto it like the marks.
 	run, runOfImage := env.Run, env.RunOfImage
 	env.Run, env.RunOfImage = nil, false
+	// Restore held dependencies before computing the entries' requirements.
+	for _, depID := range env.HeldDeps {
+		c.holdDepLocked(resultID, sharedResultID(depID))
+	}
+	env.HeldDeps = nil
 	res := &sharedResult{
 		id:                    resultID,
 		imported:              env.Imported,

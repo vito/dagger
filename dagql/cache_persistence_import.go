@@ -80,6 +80,22 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 	// A plan is made again from its steps and must have the digest it was
 	// saved under, which takes no lock of the cache's.
 	readPlans := c.decodeReadPlans(readPlanRows)
+	// The stored roots a caller asked for (RetainResult) are named by the
+	// store's metadata. A store saved before they were has none, and a list
+	// that can't be read only costs their being saved while the engine runs.
+	retainedRoots := map[sharedResultID]struct{}{}
+	if val, found, err := c.pdb.SelectMetaValue(ctx, persistdb.MetaKeyRetainedRoots); err != nil {
+		return fmt.Errorf("read the retained roots: %w", err)
+	} else if found {
+		var ids []uint64
+		if err := json.Unmarshal([]byte(val), &ids); err != nil {
+			slog.Warn("dagql persistence: the saved retained roots can't be read", "err", err)
+		}
+		for _, id := range ids {
+			retainedRoots[sharedResultID(id)] = struct{}{}
+		}
+	}
+
 	var eagerDecodeResultIDs []sharedResultID
 
 	c.egraphMu.Lock()
@@ -114,6 +130,10 @@ func (c *Cache) importPersistedStateFrom(ctx context.Context, q *persistdb.Queri
 			if err := c.installPersistedEdgeLocked(ctx, row); err != nil {
 				return err
 			}
+			resultID := sharedResultID(row.ResultID)
+			edge := c.persistedEdgesByResult[resultID]
+			_, edge.retained = retainedRoots[resultID]
+			c.persistedEdgesByResult[resultID] = edge
 		}
 
 		if err := c.installTermsLocked(termRows, termInputRows); err != nil {
@@ -459,8 +479,12 @@ func (row *importedResultRow) decode(seed maphash.Seed) {
 		row.frame = &ResultCall{}
 		row.frameErr = json.Unmarshal([]byte(row.CallFrameJSON), row.frame)
 		if row.frameErr == nil {
-			// The cache counts the frames it holds, and counts this one here,
-			// outside the lock that registers it.
+			// The calls an engine's save wrote as IDs
+			// (ResultCall.savedForm).
+			row.frameErr = row.frame.loadCallIDs()
+		}
+		if row.frameErr == nil {
+			// Count the expanded frame outside the lock that registers it.
 			row.frame.sealBytes()
 		}
 	}
@@ -472,7 +496,7 @@ func (row *importedResultRow) decode(seed maphash.Seed) {
 		// The fields as the saved envelope carries them, before the import
 		// moves any onto the entry. Offers that can't be fingerprinted keep
 		// 0, so the save compares the record.
-		row.recordInputs, _ = recordInputsPrint(seed, row.env.PersistDeclined, row.env.BoundSession, row.env.Run, row.env.RunOfImage, row.env.PendingOffers)
+		row.recordInputs, _ = recordInputsPrint(seed, row.env.PersistDeclined, row.env.BoundSession, row.env.Run, row.env.RunOfImage, row.env.PendingOffers, row.env.HeldDeps)
 	}
 	row.SelfPayload = nil
 	row.CallFrameJSON = ""

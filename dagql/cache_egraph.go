@@ -288,6 +288,75 @@ func (c *Cache) selectValueCandidateLocked(sessionID string, value digest.Digest
 	return cmp.Or(made.best, held.best, equal.best)
 }
 
+// unmetSessionResourcesLocked returns, for candidates none of which the
+// session may use, the session resources it would have to bind to use one:
+// the required handles it has not bound, of the candidate that wants the
+// fewest. It returns nothing when no candidate is kept from the session by
+// resources alone: one that is not servable, or is bound to another session
+// (BindToSession), which no later session can ever use. Requires egraphMu.
+func (c *Cache) unmetSessionResourcesLocked(sessionID string, candidates []*sharedResult) []SessionResourceHandle {
+	if candidates == nil {
+		return nil
+	}
+	c.sessionMu.Lock()
+	available := c.sessionHandlesBySession[sessionID]
+	c.sessionMu.Unlock()
+	var fewest []SessionResourceHandle
+	for res := range candidates {
+		if res.boundSession != "" || !c.servableLocked(res) || res.requiredSessionResources == nil {
+			continue
+		}
+		var unmet []SessionResourceHandle
+		bound := false
+		for handle := range res.requiredSessionResources.Items() {
+			if available != nil && available.Contains(handle) {
+				continue
+			}
+			if isBoundSessionHandle(handle) {
+				// It depends on a value bound to another session.
+				bound = true
+				break
+			}
+			unmet = append(unmet, handle)
+		}
+		if bound || len(unmet) == 0 {
+			continue
+		}
+		if fewest == nil || len(unmet) < len(fewest) {
+			fewest = unmet
+		}
+	}
+	return fewest
+}
+
+// sessionResourceHandlesOfDigests returns the session resource handles the
+// results the cache holds for the digests carry themselves, as a Secret or a
+// Socket does: not what they require through their dependencies. A recipe
+// vertex with such a result is one whose call binds that handle for the
+// session making it.
+func (c *Cache) sessionResourceHandlesOfDigests(ctx context.Context, recipeDigest digest.Digest, extraDigests []call.ExtraDigest) []SessionResourceHandle {
+	if c == nil || recipeDigest == "" {
+		return nil
+	}
+	read := c.lookupReadLockGraph(ctx)
+	defer read.Unlock()
+	digests := []digest.Digest{recipeDigest}
+	for _, extra := range extraDigests {
+		digests = append(digests, extra.Digest)
+	}
+	candidates := c.foundByDigestsLocked(c.clockNow().Unix(), digests...)
+	if len(candidates) == 0 {
+		return nil
+	}
+	var handles []SessionResourceHandle
+	for res := range candidates {
+		if handle := res.sessionResourceHandle; handle != "" && !slices.Contains(handles, handle) {
+			handles = append(handles, handle)
+		}
+	}
+	return handles
+}
+
 // holdValue has the session hold the result a lookup of value by it would find
 // (selectValueCandidateLocked), and returns its number, or none where there is
 // no such result.
@@ -766,11 +835,8 @@ func (c *Cache) lookupCacheForRequest(
 	requestInputRefs []ResultCallStructuralInputRef,
 	missInputs *[][]digest.Digest,
 ) (AnyResult, bool, error) {
-	if sessionID == "" {
-		return nil, false, errors.New("lookup cache for request: empty session ID")
-	}
-	if resolver == nil {
-		return nil, false, errors.New("lookup cache for request: type resolver is nil")
+	if err := validateLookupCaller(sessionID, resolver); err != nil {
+		return nil, false, err
 	}
 	hit, found, err := c.selectAndClaim(ctx, sessionID, req, requestKey, ownKey, requestSelf, requestInputs, requestInputRefs, missInputs)
 	if err != nil || !found {
@@ -893,6 +959,13 @@ func (c *Cache) finishHit(
 			c.takeBackRefused(ctx, hitShared, err)
 			return nil, false, nil
 		}
+		if errors.Is(err, ErrPersistedDecodeMiss) {
+			// The hit's saved value can no longer be rebuilt, or one it
+			// is built on can't: the entry is taken back, and the call
+			// runs instead.
+			c.takeBackRefusedMerged(ctx, hitShared)
+			return nil, false, nil
+		}
 		return nil, false, err
 	}
 	if c.testBeforeServeRequirementRecheck != nil {
@@ -936,6 +1009,16 @@ func (c *Cache) finishHit(
 		c.traceSessionResultTracked(ctx, sessionID, loadedHit, true, hit.trackedCount)
 	}
 	return loadedHit, true, nil
+}
+
+func validateLookupCaller(sessionID string, resolver TypeResolver) error {
+	if sessionID == "" {
+		return errors.New("lookup cache for request: empty session ID")
+	}
+	if resolver == nil {
+		return errors.New("lookup cache for request: type resolver is nil")
+	}
+	return nil
 }
 
 func (c *Cache) TeachCallEquivalentToResult(ctx context.Context, sessionID string, frame *ResultCall, res AnyResult) error {
@@ -1382,6 +1465,9 @@ func indexedValue(res *sharedResult, frame *ResultCall) (digest.Digest, error) {
 func (c *Cache) removeResultFromEgraphLocked(ctx context.Context, res *sharedResult) {
 	if res == nil {
 		return
+	}
+	if c.resultsByID[res.id] == res {
+		c.noteRemovedLocked(ctx, res)
 	}
 	c.unindexRecipesLocked(res)
 	// The calls this result answered are not answered by it any more.

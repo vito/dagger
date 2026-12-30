@@ -200,6 +200,9 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 	report.TargetEstimatedBytes = targetBytes
 	defer func() {
 		report.Duration = time.Since(started)
+		if c != nil {
+			c.noteMetadataPrune(started, report, rerr)
+		}
 		if report.Triggered && c != nil {
 			c.traceMetadataPruneFinished(ctx, report, rerr)
 			metadataPruneLog(ctx, report, rerr)
@@ -245,7 +248,7 @@ func (c *Cache) PruneMetadataEstimate(ctx context.Context, maximumBytes, targetB
 	if c.pruneBeforeSnapshot != nil {
 		c.pruneBeforeSnapshot()
 	}
-	pruneCtx := withMetadataPruneContext(ctx)
+	pruneCtx, _ := withCacheRemoval(withMetadataPruneContext(ctx), removalMetadataPrune)
 	checker := newPruneCancellationChecker(pruneCtx)
 	activeRoots, err := c.snapshotSessionResultIDsCancelable(checker)
 	if err != nil {
@@ -575,6 +578,7 @@ func (c *Cache) Prune(ctx context.Context, policies []CachePrunePolicy) (CachePr
 	if len(policies) == 0 {
 		return report, nil
 	}
+	ctx, _ = withCacheRemoval(ctx, removalDiskPrune)
 
 	now := time.Now()
 	var (

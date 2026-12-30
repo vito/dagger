@@ -40,6 +40,16 @@ const DirectoryWorkspaceAddressScheme = "directory://"
 // It is a digest that is made of the results the workspace holds, each counted by
 // digests (dagql.Result.WithDigestOver).
 func (ws *Workspace) ContentIdentity(ctx context.Context, digests dagql.InputDigests) (_ digest.Digest, ok bool, _ error) {
+	return ws.contentIdentity(ctx, digests, true)
+}
+
+// BaseContentIdentity names the workspace without pending edits, using the
+// same input-digest rules as the caller's content identity.
+func (ws *Workspace) BaseContentIdentity(ctx context.Context, digests dagql.InputDigests) (_ digest.Digest, ok bool, _ error) {
+	return ws.contentIdentity(ctx, digests, false)
+}
+
+func (ws *Workspace) contentIdentity(ctx context.Context, digests dagql.InputDigests, withEdits bool) (_ digest.Digest, ok bool, _ error) {
 	if ws == nil || !contentIdentifiableSource(ws.source) {
 		return "", false, nil
 	}
@@ -76,6 +86,9 @@ func (ws *Workspace) ContentIdentity(ctx context.Context, digests dagql.InputDig
 			parts = append(parts, label, "directory")
 			return addResult(label+".root", src.Root, src.Root.Self() != nil)
 		case *WorkspaceSourceOverlay:
+			if !withEdits {
+				return addSource(label, src.Base)
+			}
 			parts = append(parts, label, "overlay")
 			if err := addSource(label+".base", src.Base); err != nil {
 				return err
