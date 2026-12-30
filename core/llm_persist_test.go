@@ -317,15 +317,15 @@ func TestLLMPersistsCompactionAcrossRestart(t *testing.T) {
 			llm = llm.WithSystemPrompt("keep instructions").WithPrompt("old request").
 				WithResponse([]*LLMContentBlock{{Kind: LLMContentText, Text: "old answer"}}, LLMTokenUsage{TotalTokens: 11}).
 				WithPrompt("current request")
-			llm, err := llm.WithCompaction("first summary", LLMTokenUsage{TotalTokens: 7})
+			llm, err := llm.WithCompactionSummary("first summary", LLMTokenUsage{TotalTokens: 7})
 			if err != nil {
 				return nil, err
 			}
-			llm, err = llm.WithCompaction("second summary", LLMTokenUsage{TotalTokens: 9})
+			llm, err = llm.WithCompactionSummary("second summary", LLMTokenUsage{TotalTokens: 9})
 			if err != nil {
 				return nil, err
 			}
-			llm.compaction = llmCompactionConfig{disabled: true, tokens: 12345, instructions: "keep decisions", settled: 456}
+			llm.compaction = llmCompactionConfig{disabled: true, tokens: 12345, instructions: []ownedInstructions{{Text: "keep decisions"}, {Owner: "reviewer", Text: "keep review findings"}}, settled: 456}
 			llm.maxAPICalls = 6
 			llm.discardedUsage = LLMTokenUsage{TotalTokens: 3}
 			return llm, nil

@@ -77,10 +77,11 @@ type persistedLLMArchive struct {
 }
 
 type persistedLLMCompaction struct {
-	Disabled     bool   `json:"disabled,omitempty"`
-	Tokens       int64  `json:"tokens,omitempty"`
-	Instructions string `json:"instructions,omitempty"`
-	Settled      int64  `json:"settled,omitempty"`
+	Disabled           bool                `json:"disabled,omitempty"`
+	Tokens             int64               `json:"tokens,omitempty"`
+	Instructions       []ownedInstructions `json:"ownedInstructions,omitempty"`
+	LegacyInstructions string              `json:"instructions,omitempty"`
+	Settled            int64               `json:"settled,omitempty"`
 }
 
 func persistedLLMPositions(messages []*LLMMessage) []int {
@@ -357,6 +358,12 @@ func (*LLM) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeC
 		return nil, fmt.Errorf("payload: %w", err)
 	}
 
+	instructions := payload.Compaction.Instructions
+	if len(instructions) == 0 && payload.Compaction.LegacyInstructions != "" {
+		// Older megamerges stored one unowned instruction string.
+		instructions = []ownedInstructions{{Text: payload.Compaction.LegacyInstructions}}
+	}
+
 	llm := &LLM{
 		Messages:           payload.Messages,
 		ComposingExpertise: payload.ComposingExpertise,
@@ -365,7 +372,7 @@ func (*LLM) DecodePersistedObject(ctx context.Context, dec *dagql.PersistDecodeC
 		provider:           payload.Provider,
 		reasoningEffort:    payload.ReasoningEffort,
 		maxAPICalls:        payload.MaxAPICalls,
-		compaction:         llmCompactionConfig{disabled: payload.Compaction.Disabled, tokens: payload.Compaction.Tokens, instructions: payload.Compaction.Instructions, settled: payload.Compaction.Settled},
+		compaction:         llmCompactionConfig{disabled: payload.Compaction.Disabled, tokens: payload.Compaction.Tokens, instructions: instructions, settled: payload.Compaction.Settled},
 		discardedUsage:     payload.DiscardedUsage,
 		mcp:                newMCP(),
 		endpointMtx:        &sync.Mutex{},
